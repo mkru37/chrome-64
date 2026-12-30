@@ -22,7 +22,7 @@ permissions:
 
 jobs:
   build-windows-x64:
-    runs-on: windows-latest
+    runs-on: windows-2022
     env:
       SDL3_VERSION: '3.2.8'
       ODE_VERSION: '0.16.6'
