@@ -1,0 +1,75 @@
+#pragma once
+
+#include "env/env_types.h"
+#include "renderer/vulkan_types.h"
+
+#include <cstdint>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+namespace chrome::env {
+
+// Per-frame underwater camera update output
+// SRC: ChromeEngine2.c:38456-38464 (10 cm surface guard), 38610-38625 (FOV wave), 38810-38960 (UnderwaterChanged)
+struct WaterCameraEval {
+    bool isUnderwater = false;
+    bool environmentChanged = false;
+    int32_t newEnvironment = 0; // 2 = underwater, 0 = above water (Module.OnCameraEnvironmentChange)
+    float adjustedCamY = 0.0f;
+    float fovWaveScaleX = 0.0f; // sin(dt * speedLR) * amp
+    float fovWaveScaleY = 0.0f; // sin(dt * speedTB) * amp
+};
+
+// Runtime water plane & underwater effects manager (x86 counterpart: CWater)
+// SRC: ChromeEngine2.c:23830-23865, 37658-37760 (FUN_10037390), 38100-38790, 38810-38960
+class RuntimeWaterSystem {
+public:
+    RuntimeWaterSystem() = default;
+
+    void Clear();
+
+    // Parses water script (e.g. Data/materials/water/Level00_Water.mat) for $TERRAINSIZE & $TEXTUREBORDER
+    // SRC: Original/Data/materials/water/Level00_Water.mat:1-5, ChromeEngine2.c:37658-37760
+    bool LoadWater(const std::string& scriptPath,
+                   float waterLevel,
+                   const std::filesystem::path& dataDir);
+
+    void SetWaterLevel(float level) { state_.waterLevel = level; }
+    float GetWaterLevel() const { return state_.waterLevel; }
+
+    void SetWaterTreeLOD(int32_t lod) { state_.treeLod = lod; }
+    int32_t GetWaterTreeLOD() const { return state_.treeLod; }
+
+    void EnableWater(bool enabled) { state_.enabled = enabled; }
+    bool IsWaterEnabled() const { return state_.enabled; }
+    bool IsWaterLoaded() const { return state_.loaded; }
+
+    // Underwater camera & fog parameters
+    // SRC: JavaChromeEngine/Module.java:400-450, ChromeEngine2.c:37735-37758
+    void SetUnderWaterFOVWave(float speedLR, float speedTB, float amplitude);
+    void SetUnderWaterFog(bool enable, float r, float g, float b, float nearD, float farD);
+    void SetUnderWaterParams(float r, float g, float b, float a, bool skyVisible);
+
+    // Evaluates camera immersion, +-10 cm surface guard, FOV wave and environment transitions
+    // SRC: ChromeEngine2.c:38456-38464, 38610-38625, 38810-38960
+    WaterCameraEval EvaluateCamera(float camY, float elapsedTimeSec);
+
+    // Builds subdivided water surface mesh at Y = waterLevel with animated noise UV0 and border UV1
+    // SRC: Original/Data/materials/Templates/_Water.mtt:1-447
+    void BuildWaterSurfaceMesh(float minX,
+                               float maxX,
+                               float minZ,
+                               float maxZ,
+                               float timeSec,
+                               std::vector<chrome::renderer::GpuVertex3D>& outVerts,
+                               std::vector<uint32_t>& outIndices) const;
+
+    const RuntimeWaterState& State() const { return state_; }
+    RuntimeWaterState& MutableState() { return state_; }
+
+private:
+    RuntimeWaterState state_{};
+};
+
+} // namespace chrome::env

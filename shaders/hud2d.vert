@@ -1,0 +1,19 @@
+#version 450
+// SRC: Data/materials/sprites/mask.mat:9-14 (position + texcoord0 + texcoord1)
+// Reference GLSL matching scripts/build_shaders_spv.py :: build_hud2d_vert()
+
+layout(location = 0) in vec2 inPos;
+layout(location = 1) in vec2 inUv;
+layout(location = 2) in vec4 inColor;
+layout(location = 3) in vec2 inMaskUv;
+
+layout(location = 0) out vec2 outUv;
+layout(location = 1) out vec4 outColor;
+layout(location = 2) out vec2 outMaskUv;
+
+void main() {
+    gl_Position = vec4(inPos, 0.0, 1.0);
+    outUv = inUv;
+    outColor = inColor;
+    outMaskUv = inMaskUv;
+}

@@ -1,0 +1,58 @@
+# Build & release staging outputs
+build/
+dist/
+out/
+cmake-build-*/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+install_manifest.txt
+
+# Downloaded third-party SDKs / source trees (fetched in CI or manually)
+third_party/SDL3-*/
+third_party/ode/
+
+# Never commit original game files or saves
+Data/
+Save/
+jre/
+jre64/
+*.pak
+*.map
+*.height
+*.3da
+*.3DA
+*.skn
+*.tex
+*.lmap
+*.fnt
+*.avi
+*.ogg
+*.wav
+
+# Compiled binaries & MSVC artifacts
+*.exe
+*.dll
+*.lib
+*.pdb
+*.ilk
+*.exp
+*.obj
+*.o
+*.pch
+*.idb
+*.tlog
+*.lastbuildstate
+*.suo
+*.user
+*.ipch
+
+# IDE / OS / Logs
+.vs/
+.vscode/
+.idea/
+*.log
+*.dmp
+*.tmp
+Thumbs.db
+.DS_Store

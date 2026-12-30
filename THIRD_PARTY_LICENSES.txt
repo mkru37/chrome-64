@@ -1,0 +1,33 @@
+Chrome64 — Third-Party Licenses & Notices
+==========================================
+
+Chrome64 uses the following open-source third-party components:
+
+1. SDL3 (Simple DirectMedia Layer 3.2.8)
+   - License: zlib License
+   - Copyright (C) 1997-2025 Sam Lantinga <slouken@libsdl.org>
+   - https://github.com/libsdl-org/SDL
+
+2. ODE (Open Dynamics Engine 0.16.6)
+   - License: BSD-3-Clause (dual-licensed LGPL-2.1-or-later / BSD-3-Clause; used under BSD-3-Clause)
+   - Copyright (C) 2001-2025 Russell L. Smith and ODE contributors
+   - https://www.ode.org/
+
+3. stb_vorbis (Ogg Vorbis decoder)
+   - License: Public Domain (Unlicense) / MIT License
+   - Copyright (C) Sean Barrett and contributors
+   - https://github.com/nothings/stb
+
+4. Vulkan-Headers (vulkan_core.h)
+   - License: Apache License 2.0
+   - Copyright (C) The Khronos Group Inc.
+   - https://github.com/KhronosGroup/Vulkan-Headers
+
+5. Eclipse Temurin OpenJDK 21 Runtime (bundled jre64/ in full release archive)
+   - License: GNU General Public License, version 2, with the Classpath Exception
+   - https://adoptium.net/
+
+Original Game Notice:
+   Chrome (2003) and all of its original game assets, scripts, audio, textures,
+   levels, and compiled bytecode (code.pak) are copyright Techland.
+   Chrome64 contains NO original game assets; you must own a legal copy of Chrome (2003).

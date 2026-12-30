@@ -1,0 +1,2153 @@
+#include "fx/fx_manager.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
+namespace chrome::fx {
+
+namespace {
+
+constexpr float kPi = 3.14159265358979323846f;
+constexpr float kDegToRad = kPi / 180.0f;
+
+inline float VecLen3(const float v[3]) {
+    return std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+}
+
+inline void Normalize3(float v[3], const float fallback[3]) {
+    const float len = VecLen3(v);
+    if (len > 1e-6f) {
+        const float inv = 1.0f / len;
+        v[0] *= inv;
+        v[1] *= inv;
+        v[2] *= inv;
+    } else {
+        v[0] = fallback[0];
+        v[1] = fallback[1];
+        v[2] = fallback[2];
+    }
+}
+
+inline float Dot3(const float a[3], const float b[3]) {
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+inline void Cross3(const float a[3], const float b[3], float out[3]) {
+    out[0] = a[1] * b[2] - a[2] * b[1];
+    out[1] = a[2] * b[0] - a[0] * b[2];
+    out[2] = a[0] * b[1] - a[1] * b[0];
+}
+
+inline uint32_t PackRgba8(float r, float g, float b, float a) {
+    const uint32_t rb = static_cast<uint32_t>(std::clamp(r, 0.0f, 1.0f) * 255.0f + 0.5f);
+    const uint32_t gb = static_cast<uint32_t>(std::clamp(g, 0.0f, 1.0f) * 255.0f + 0.5f);
+    const uint32_t bb = static_cast<uint32_t>(std::clamp(b, 0.0f, 1.0f) * 255.0f + 0.5f);
+    const uint32_t ab = static_cast<uint32_t>(std::clamp(a, 0.0f, 1.0f) * 255.0f + 0.5f);
+    return (rb & 0xFFu) | ((gb & 0xFFu) << 8u) | ((bb & 0xFFu) << 16u) | ((ab & 0xFFu) << 24u);
+}
+
+inline void TransformLocalVec(const float local[3],
+                              const float right[3],
+                              const float up[3],
+                              const float forward[3],
+                              float out[3]) {
+    out[0] = right[0] * local[0] + up[0] * local[1] + forward[0] * local[2];
+    out[1] = right[1] * local[0] + up[1] * local[1] + forward[1] * local[2];
+    out[2] = right[2] * local[0] + up[2] * local[1] + forward[2] * local[2];
+}
+
+} // namespace
+
+// Builds an orthonormal basis from normal matching CFXManager::MakeMatrixFromPosNormal.
+// Fallback Up=(1,0,0) when |dot(Up, N)| > 0.997.
+// SRC: ChromeEngine2.c:173308-173358 (FUN_10163670)
+void MakeBasisFromNormal(const float normal[3],
+                         float outRight[3],
+                         float outUp[3],
+                         float outForward[3]) {
+    const float defFwd[3] = {0.0f, 1.0f, 0.0f};
+    outForward[0] = normal[0];
+    outForward[1] = normal[1];
+    outForward[2] = normal[2];
+    Normalize3(outForward, defFwd);
+
+    float refUp[3] = {0.0f, 1.0f, 0.0f};
+    if (std::fabs(Dot3(refUp, outForward)) > 0.997f) {
+        refUp[0] = 1.0f;
+        refUp[1] = 0.0f;
+        refUp[2] = 0.0f;
+    }
+
+    Cross3(refUp, outForward, outRight);
+    const float defRight[3] = {1.0f, 0.0f, 0.0f};
+    Normalize3(outRight, defRight);
+
+    Cross3(outForward, outRight, outUp);
+    const float defUp[3] = {0.0f, 0.0f, 1.0f};
+    Normalize3(outUp, defUp);
+}
+
+RuntimeFxManager::RuntimeFxManager(RuntimeFxRegistry* registry)
+    : registry_(registry) {}
+
+void RuntimeFxManager::ClearActiveInstances() {
+    sequences_.clear();
+    particleSystems_.clear();
+    traces_.clear();
+    lensFlares_.clear();
+    blinds_.clear();
+    rains_.clear();
+    terrainTraces_.clear();
+    lastLevelTimeMs_ = 0.0f;
+}
+
+float RuntimeFxManager::RandUnit() {
+    std::uniform_real_distribution<float> dist(0.0f, 1.0f);
+    return dist(rng_);
+}
+
+float RuntimeFxManager::RandRange(float lo, float hi) {
+    if (hi < lo) std::swap(lo, hi);
+    return lo + (hi - lo) * RandUnit();
+}
+
+float RuntimeFxManager::EvalDynScalar(const FxDynScalar& s, const FxDynFieldResolver* r) const {
+    if (s.isDyn && r && r->readFloat && !s.dynField.empty()) {
+        float val = s.value;
+        if (r->readFloat(s.dynField, val)) {
+            return val;
+        }
+    }
+    return s.value;
+}
+
+int32_t RuntimeFxManager::EvalDynInt(const FxDynInt& s, const FxDynFieldResolver* r) const {
+    if (s.isDyn && r && r->readFloat && !s.dynField.empty()) {
+        float val = static_cast<float>(s.value);
+        if (r->readFloat(s.dynField, val)) {
+            return static_cast<int32_t>(std::lround(val));
+        }
+    }
+    return s.value;
+}
+
+std::string RuntimeFxManager::EvalDynString(const FxDynString& s, const FxDynFieldResolver* r) const {
+    if (s.isDyn && r && r->readString && !s.dynField.empty()) {
+        std::string val;
+        if (r->readString(s.dynField, val)) {
+            return val;
+        }
+    }
+    return s.value;
+}
+
+void RuntimeFxManager::EvalDynVec3(const FxDynVec3& s, const FxDynFieldResolver* r, float out[3]) const {
+    out[0] = s.value[0];
+    out[1] = s.value[1];
+    out[2] = s.value[2];
+    if (s.isDyn && r && r->readFloat) {
+        for (int i = 0; i < 3; ++i) {
+            if (!s.dynFields[i].empty()) {
+                float v = out[i];
+                if (r->readFloat(s.dynFields[i], v)) {
+                    out[i] = v;
+                }
+            }
+        }
+    }
+}
+
+template <size_t N>
+std::vector<std::array<float, N>> RuntimeFxManager::EvaluateChannel(const RuntimeFxAnimChannel<N>& ch,
+                                                                    const FxDynFieldResolver* r,
+                                                                    const std::array<float, N>& defaultVal,
+                                                                    bool isSizeChannel) {
+    // Evaluates static/animated, Random*, RandomAnim*, and *Dyn channels at FX spawn time.
+    // SRC: ChromeEngine2.c:159890-159960 (FUN_10143490), 165180-165350 (FUN_101497a0),
+    //      docs/re/RE-031-fx-and-particles.md §3.1 (RandomSize single pair => square)
+    std::vector<std::array<float, N>> raw;
+    raw.reserve(ch.keys.size());
+    for (const auto& k : ch.keys) {
+        std::array<float, N> v = k.val;
+        if (k.isDyn && r && r->readFloat) {
+            for (size_t i = 0; i < N; ++i) {
+                if (!k.dynFields[i].empty()) {
+                    float fv = v[i];
+                    if (r->readFloat(k.dynFields[i], fv)) {
+                        v[i] = fv;
+                    }
+                }
+            }
+        }
+        raw.push_back(v);
+    }
+
+    if (raw.empty()) {
+        return {defaultVal};
+    }
+
+    if (ch.mode == FxChannelMode::Random) {
+        // Special case: RandomSize with 1 pair v(min, max) => square (sizeX = sizeY = rand(min, max))
+        // SRC: JavaChromeGame/FX/FXBlood.java:56, docs/re/RE-031-fx-and-particles.md §3.1
+        if constexpr (N == 2) {
+            if (isSizeChannel && raw.size() == 1) {
+                const float s = RandRange(raw[0][0], raw[0][1]);
+                return {{s, s}};
+            }
+        }
+        if (raw.size() >= 2) {
+            std::array<float, N> picked{};
+            for (size_t i = 0; i < N; ++i) {
+                picked[i] = RandRange(raw[0][i], raw[1][i]);
+            }
+            return {picked};
+        }
+        return {raw[0]};
+    }
+
+    if (ch.mode == FxChannelMode::RandomAnim) {
+        std::vector<std::array<float, N>> out;
+        for (size_t i = 0; i + 1 < raw.size(); i += 2) {
+            std::array<float, N> picked{};
+            for (size_t c = 0; c < N; ++c) {
+                picked[c] = RandRange(raw[i][c], raw[i + 1][c]);
+            }
+            out.push_back(picked);
+        }
+        if (out.empty()) out.push_back(raw[0]);
+        return out;
+    }
+
+    return raw;
+}
+
+RuntimeFxManager::EvaluatedExpl RuntimeFxManager::EvaluateExplDef(const RuntimeFxExplDef& def,
+                                                                  const FxDynFieldResolver* r) {
+    EvaluatedExpl out{};
+    if (!def.textureNames.empty()) {
+        // Random texture pick from registered Texture() entries
+        // SRC: ChromeEngine2.c:165315
+        const size_t idx = (def.textureNames.size() == 1)
+            ? 0u
+            : static_cast<size_t>(rng_() % def.textureNames.size());
+        out.textureName = def.textureNames[idx];
+    }
+    out.delayMs = def.delayMs;
+    out.durationMs = std::max(1.0f, EvalDynScalar(def.durationMs, r));
+    out.repeatMs = std::max(0.0f, EvalDynScalar(def.repeatMs, r));
+    out.textureRepeat = (def.textureRepeat > 0.0f) ? def.textureRepeat : 1.0f;
+    out.blendMode = static_cast<uint8_t>(std::clamp(EvalDynInt(def.blendMode, r), 0, 2));
+    out.drawPriority = def.drawPriority;
+    out.symCoords = (EvalDynInt(def.symCoords, r) != 0);
+    out.towardsToCamera = (EvalDynInt(def.towardsToCamera, r) != 0);
+    out.depthTestDisable = def.depthTestDisable;
+    out.noFog = def.noFog;
+
+    out.posKeys = EvaluateChannel<3>(def.position, r, {0.0f, 0.0f, 0.0f});
+    out.offsetKeys = EvaluateChannel<3>(def.offset, r, {0.0f, 0.0f, 0.0f});
+    out.rotKeys = EvaluateChannel<3>(def.rotation, r, {0.0f, 0.0f, 0.0f});
+    if (std::fabs(def.randomRotationFactorMin - 1.0f) > 1e-5f ||
+        std::fabs(def.randomRotationFactorMax - 1.0f) > 1e-5f) {
+        const float factor = RandRange(def.randomRotationFactorMin, def.randomRotationFactorMax);
+        for (auto& rk : out.rotKeys) {
+            rk[0] *= factor;
+            rk[1] *= factor;
+            rk[2] *= factor;
+        }
+    }
+    out.sizeKeys = EvaluateChannel<2>(def.size, r, {50.0f, 50.0f}, true);
+    out.alphaKeys = EvaluateChannel<1>(def.alpha, r, {1.0f});
+    return out;
+}
+
+// ============================================================================
+// ExecuteFX / DeleteFXSequence / RelinkFX
+// SRC: ChromeEngine2.c:173008-173090 (CFXManager::ExecuteSeq)
+// ============================================================================
+
+int32_t RuntimeFxManager::ExecuteFX(const std::string& seqName,
+                                    const float pos[3],
+                                    const float* normal,
+                                    uint32_t attachObjHandle,
+                                    int32_t attachElemIdx,
+                                    const std::string& attachElemName,
+                                    const FxDynFieldResolver* dynResolver) {
+    if (!registry_) return -1;
+    const auto* def = registry_->FindSequence(seqName);
+    if (!def) {
+        // Fallback: some scripts invoke ParticleSystem or Trace by name through ExecuteFX
+        if (registry_->FindParticleSystem(seqName)) {
+            const float defNorm[3] = {0.0f, 1.0f, 0.0f};
+            return ExecuteParticleSystem(seqName, pos, normal ? normal : defNorm,
+                                         nullptr, nullptr, attachObjHandle, attachElemIdx, attachElemName, dynResolver);
+        }
+        return -1;
+    }
+
+    ActiveSequence seq{};
+    seq.id = AllocId();
+    seq.localPos[0] = pos[0];
+    seq.localPos[1] = pos[1];
+    seq.localPos[2] = pos[2];
+    seq.worldPos[0] = pos[0];
+    seq.worldPos[1] = pos[1];
+    seq.worldPos[2] = pos[2];
+    if (normal) {
+        MakeBasisFromNormal(normal, seq.localRight, seq.localUp, seq.localForward);
+        std::memcpy(seq.basisRight, seq.localRight, sizeof(seq.basisRight));
+        std::memcpy(seq.basisUp, seq.localUp, sizeof(seq.basisUp));
+        std::memcpy(seq.basisForward, seq.localForward, sizeof(seq.basisForward));
+    }
+    seq.attachObjHandle = attachObjHandle;
+    seq.attachElemIdx = attachElemIdx;
+    seq.attachElemName = attachElemName;
+
+    // Immediately resolve attached ControlObject/mesh-element transform on spawn (FUN_10162210)
+    // SRC: ChromeEngine2.c:172319-172395 (CFXObject::GetWorldMatrix: M_world = M_parent * M_local)
+    if (attachObjHandle != 0 && defaultTransformResolver_) {
+        FxObjectTransform tr{};
+        if (defaultTransformResolver_(attachObjHandle, attachElemIdx, attachElemName, tr) && tr.valid) {
+            float off[3]{};
+            TransformLocalVec(seq.localPos, tr.right, tr.up, tr.forward, off);
+            seq.worldPos[0] = tr.pos[0] + off[0];
+            seq.worldPos[1] = tr.pos[1] + off[1];
+            seq.worldPos[2] = tr.pos[2] + off[2];
+            TransformLocalVec(seq.localRight, tr.right, tr.up, tr.forward, seq.basisRight);
+            TransformLocalVec(seq.localUp, tr.right, tr.up, tr.forward, seq.basisUp);
+            TransformLocalVec(seq.localForward, tr.right, tr.up, tr.forward, seq.basisForward);
+            seq.alwaysOnTop = tr.alwaysOnTop;
+        }
+    }
+
+    const float seqDurMs = EvalDynScalar(def->seqDurationMs, dynResolver);
+    float maxEndMs = seqDurMs;
+    for (const auto& explDef : def->expls) {
+        EvaluatedExpl ev = EvaluateExplDef(explDef, dynResolver);
+        maxEndMs = std::max(maxEndMs, ev.delayMs + ev.durationMs);
+        seq.expls.push_back(std::move(ev));
+    }
+    // Evaluate CFXLightObject (0xA009) dynamic lights inside FX Sequence
+    // SRC: ChromeEngine2.c:168090-168150, 172045-172220 (FUN_10161db0 / FUN_10156190)
+    for (const auto& lightDef : def->lights) {
+        EvaluatedLight el{};
+        el.delayMs = std::max(0.0f, lightDef.delayMs);
+        el.durationMs = std::max(1.0f, EvalDynScalar(lightDef.durationMs, dynResolver));
+        el.repeatMs = std::max(0.0f, EvalDynScalar(lightDef.repeatMs, dynResolver));
+        el.range = std::max(10.0f, EvalDynScalar(lightDef.range, dynResolver));
+        el.posKeys = EvaluateChannel<3>(lightDef.position, dynResolver, {0.0f, 0.0f, 0.0f});
+        el.colorKeys = EvaluateChannel<3>(lightDef.color, dynResolver, {1.0f, 1.0f, 1.0f});
+        maxEndMs = std::max(maxEndMs, el.delayMs + el.durationMs);
+        seq.lights.push_back(std::move(el));
+    }
+    for (const auto& subDef : def->subExecs) {
+        ActiveSubExec sub{};
+        sub.delayMs = subDef.delayMs;
+        sub.isTrace = subDef.isTrace;
+        sub.targetName = EvalDynString(subDef.targetName, dynResolver);
+        maxEndMs = std::max(maxEndMs, sub.delayMs + 1.0f);
+        seq.subExecs.push_back(std::move(sub));
+    }
+    // When SeqDuration() is explicitly specified (> 0), CFXSeqObject::IsFinished terminates
+    // the sequence and destroys all child Expl objects once elapsedMs > SeqDuration, even if
+    // a child Expl omitted Duration() (e.g. FXGrzebienRifle, FXGrzebienRifleShort).
+    // SRC: ChromeEngine2.c:162683-162699 (FUN_10145f10), 162849-162872 (FUN_10146290),
+    //      JavaChromeGame/FX/FXWeaponGrzebienie/FXGrzebienR.java:115-206
+    seq.totalDurationMs = (seqDurMs > 0.0f) ? seqDurMs : std::max(maxEndMs, 1.0f);
+
+    const int32_t id = seq.id;
+    sequences_.push_back(std::move(seq));
+    return id;
+}
+
+bool RuntimeFxManager::DeleteFXSequence(int32_t id) {
+    auto it = std::find_if(sequences_.begin(), sequences_.end(),
+                           [id](const ActiveSequence& s) { return s.id == id; });
+    if (it != sequences_.end()) {
+        sequences_.erase(it);
+        return true;
+    }
+    auto pit = std::find_if(particleSystems_.begin(), particleSystems_.end(),
+                            [id](const ActiveParticleSystem& p) { return p.id == id; });
+    if (pit != particleSystems_.end()) {
+        particleSystems_.erase(pit);
+        return true;
+    }
+    return false;
+}
+
+void RuntimeFxManager::RelinkFX(uint32_t fromObjHandle, uint32_t toObjHandle) {
+    if (fromObjHandle == 0) return;
+    for (auto& s : sequences_) {
+        if (s.attachObjHandle == fromObjHandle) s.attachObjHandle = toObjHandle;
+    }
+    for (auto& p : particleSystems_) {
+        if (p.attachObjHandle == fromObjHandle) p.attachObjHandle = toObjHandle;
+    }
+    for (auto& t : traces_) {
+        if (t.attachObjHandle == fromObjHandle) t.attachObjHandle = toObjHandle;
+    }
+    for (auto& f : lensFlares_) {
+        if (f.attachObjHandle == fromObjHandle) f.attachObjHandle = toObjHandle;
+    }
+}
+
+void RuntimeFxManager::DeleteAttachedFXes(uint32_t objHandle) {
+    if (objHandle == 0) return;
+    sequences_.erase(std::remove_if(sequences_.begin(), sequences_.end(),
+        [objHandle](const ActiveSequence& s) { return s.attachObjHandle == objHandle; }), sequences_.end());
+    particleSystems_.erase(std::remove_if(particleSystems_.begin(), particleSystems_.end(),
+        [objHandle](const ActiveParticleSystem& p) { return p.attachObjHandle == objHandle; }), particleSystems_.end());
+    traces_.erase(std::remove_if(traces_.begin(), traces_.end(),
+        [objHandle](const ActiveTrace& t) { return t.attachObjHandle == objHandle; }), traces_.end());
+    lensFlares_.erase(std::remove_if(lensFlares_.begin(), lensFlares_.end(),
+        [objHandle](const ActiveLensFlare& f) { return f.attachObjHandle == objHandle; }), lensFlares_.end());
+}
+
+// ============================================================================
+// ExecuteParticleSystem
+// SRC: ChromeEngine2.c:173215-173251, 177920-178080, 179405-179725
+// ============================================================================
+
+void RuntimeFxManager::SpawnParticleInSystem(ActiveParticleSystem& ps) {
+    LiveParticle p{};
+    p.ageMs = 0.0f;
+    p.lifeMs = std::max(1.0f, ps.particleLifeMs);
+    p.alive = true;
+
+    // Random spawn position inside emiterSizeX x emiterSizeY plane
+    const float rx = (ps.emiterSizeX > 0.0f) ? RandRange(-0.5f * ps.emiterSizeX, 0.5f * ps.emiterSizeX) : 0.0f;
+    const float ry = (ps.emiterSizeY > 0.0f) ? RandRange(-0.5f * ps.emiterSizeY, 0.5f * ps.emiterSizeY) : 0.0f;
+    p.pos[0] = ps.worldPos[0] + ps.basisRight[0] * rx + ps.basisUp[0] * ry;
+    p.pos[1] = ps.worldPos[1] + ps.basisRight[1] * rx + ps.basisUp[1] * ry;
+    p.pos[2] = ps.worldPos[2] + ps.basisRight[2] * rx + ps.basisUp[2] * ry;
+
+    // Direction variation (-angleX/2..+angleX/2, -angleY/2..+angleY/2) around basisForward
+    // SRC: JavaChromeEngine/FX.java:280-284
+    const float axRad = RandRange(-0.5f * ps.dirVarXDeg, 0.5f * ps.dirVarXDeg) * kDegToRad;
+    const float ayRad = RandRange(-0.5f * ps.dirVarYDeg, 0.5f * ps.dirVarYDeg) * kDegToRad;
+    float localDir[3] = {
+        std::sin(axRad) * std::cos(ayRad),
+        std::sin(ayRad),
+        std::cos(axRad) * std::cos(ayRad)
+    };
+    float worldDir[3]{};
+    TransformLocalVec(localDir, ps.basisRight, ps.basisUp, ps.basisForward, worldDir);
+    Normalize3(worldDir, ps.basisForward);
+
+    // ParticleVelocity values in FX scripts (e.g. FXBlood.java:113 500..800, FXExplosions.java:105 1000)
+    // are authored directly in engine world units (cm/s); only ParticleForce is scaled by 100.0f/mass (ChromeEngine2.c:177954).
+    const float speedCmS = RandRange(ps.velMin, ps.velMax);
+    p.vel[0] = worldDir[0] * speedCmS + ps.extraVel[0];
+    p.vel[1] = worldDir[1] * speedCmS + ps.extraVel[1];
+    p.vel[2] = worldDir[2] * speedCmS + ps.extraVel[2];
+
+    // SRC: ChromeEngine2.c:177665-177673 (FUN_1016dc30), 179150-179164 (FUN_101705e0)
+    if (ps.particleType == FxParticleType::Quad) {
+        p.expl = EvaluateExplDef(ps.particleExplDef, nullptr);
+        p.expl.durationMs = p.lifeMs;
+    }
+    if (ps.trailLength > 0) {
+        p.trailPoints.push_back({p.pos[0], p.pos[1], p.pos[2]});
+    }
+
+    ps.particles.push_back(std::move(p));
+    ++ps.spawnedTotal;
+}
+
+int32_t RuntimeFxManager::ExecuteParticleSystem(const std::string& psName,
+                                                const float pos[3],
+                                                const float normal[3],
+                                                const float* extraVel,
+                                                const float* extraForce,
+                                                uint32_t attachObjHandle,
+                                                int32_t attachElemIdx,
+                                                const std::string& attachElemName,
+                                                const FxDynFieldResolver* dynResolver) {
+    if (!registry_) return -1;
+    const auto* def = registry_->FindParticleSystem(psName);
+    if (!def) return -1;
+
+    ActiveParticleSystem ps{};
+    ps.id = AllocId();
+    ps.defName = def->name;
+    ps.localPos[0] = pos[0];
+    ps.localPos[1] = pos[1];
+    ps.localPos[2] = pos[2];
+    ps.worldPos[0] = pos[0];
+    ps.worldPos[1] = pos[1];
+    ps.worldPos[2] = pos[2];
+    MakeBasisFromNormal(normal, ps.localRight, ps.localUp, ps.localForward);
+    std::memcpy(ps.basisRight, ps.localRight, sizeof(ps.basisRight));
+    std::memcpy(ps.basisUp, ps.localUp, sizeof(ps.basisUp));
+    std::memcpy(ps.basisForward, ps.localForward, sizeof(ps.basisForward));
+    ps.attachObjHandle = attachObjHandle;
+    ps.attachElemIdx = attachElemIdx;
+    ps.attachElemName = attachElemName;
+    // SRC: ChromeEngine2.c:172319-172395 (FUN_10162210)
+    if (attachObjHandle != 0 && defaultTransformResolver_) {
+        FxObjectTransform tr{};
+        if (defaultTransformResolver_(attachObjHandle, attachElemIdx, attachElemName, tr) && tr.valid) {
+            float off[3]{};
+            TransformLocalVec(ps.localPos, tr.right, tr.up, tr.forward, off);
+            ps.worldPos[0] = tr.pos[0] + off[0];
+            ps.worldPos[1] = tr.pos[1] + off[1];
+            ps.worldPos[2] = tr.pos[2] + off[2];
+            TransformLocalVec(ps.localRight, tr.right, tr.up, tr.forward, ps.basisRight);
+            TransformLocalVec(ps.localUp, tr.right, tr.up, tr.forward, ps.basisUp);
+            TransformLocalVec(ps.localForward, tr.right, tr.up, tr.forward, ps.basisForward);
+            ps.alwaysOnTop = tr.alwaysOnTop;
+        }
+    }
+
+    ps.emiterSizeX = EvalDynScalar(def->emiterSizeX, dynResolver);
+    ps.emiterSizeY = EvalDynScalar(def->emiterSizeY, dynResolver);
+    ps.emiterLifeMs = std::max(1.0f, EvalDynScalar(def->emiterLifeTimeMs, dynResolver));
+    ps.particleCount = std::max(0, EvalDynInt(def->emiterParticleCount, dynResolver));
+    ps.continuous = (EvalDynInt(def->emiterContinuous, dynResolver) != 0);
+    ps.particleLifeMs = std::max(1.0f, EvalDynScalar(def->particleLifeTimeMs, dynResolver));
+    ps.dirVarXDeg = EvalDynScalar(def->dirVariationX, dynResolver);
+    ps.dirVarYDeg = EvalDynScalar(def->dirVariationY, dynResolver);
+    ps.massKg = std::max(0.001f, EvalDynScalar(def->massKg, dynResolver));
+    ps.velMin = EvalDynScalar(def->velocityMin, dynResolver);
+    ps.velMax = def->hasRandomVelocity ? EvalDynScalar(def->velocityMax, dynResolver) : ps.velMin;
+    EvalDynVec3(def->force, dynResolver, ps.force);
+    if (extraForce) {
+        ps.force[0] += extraForce[0];
+        ps.force[1] += extraForce[1];
+        ps.force[2] += extraForce[2];
+    }
+    if (extraVel) {
+        ps.extraVel[0] = extraVel[0];
+        ps.extraVel[1] = extraVel[1];
+        ps.extraVel[2] = extraVel[2];
+    }
+
+    ps.traceName = EvalDynString(def->traceName, dynResolver);
+    ps.traceEvery = def->traceEvery;
+    ps.reflectionTraceEvery = def->reflectionTraceEvery;
+    ps.reflectionSpeedAtten = def->reflectionSpeedAttenuation;
+
+    ps.trailLength = def->trailLength;
+    ps.trailWidth = def->trailWidth;
+    ps.trailTexture = def->trailTexture;
+    ps.trailBlendMode = static_cast<uint8_t>(std::clamp(def->trailBlendMode, 0, 2));
+
+    ps.hasTail = def->hasTail;
+    ps.tailRepeatMs = std::max(10.0f, EvalDynScalar(def->tailRepeatMs, dynResolver));
+    ps.tailExplDef = def->tailExplDef;
+    ps.particleType = def->particleType;
+    ps.particleExplDef = def->particleExplDef;
+
+    // Non-continuous (burst) emitter spawns all particles immediately
+    // SRC: JavaChromeEngine/FX.java:269-273
+    if (!ps.continuous) {
+        ps.particles.reserve(static_cast<size_t>(ps.particleCount));
+        for (int32_t i = 0; i < ps.particleCount; ++i) {
+            SpawnParticleInSystem(ps);
+        }
+    }
+
+    const int32_t id = ps.id;
+    particleSystems_.push_back(std::move(ps));
+    return id;
+}
+
+// ============================================================================
+// ExecuteFXTrace / DeleteFXTrace
+// SRC: ChromeEngine2.c:173095-173168 (CFXManager::ExecuteTrace)
+// ============================================================================
+
+int32_t RuntimeFxManager::ExecuteFXTrace(const std::string& traceName,
+                                         const float pos[3],
+                                         const float normal[3],
+                                         uint32_t attachObjHandle,
+                                         int32_t attachElemIdx,
+                                         const std::string& attachElemName,
+                                         const FxDynFieldResolver* dynResolver,
+                                         const chrome::scene::RuntimeCollisionWorld* collision,
+                                         const chrome::scene::RuntimeTerrainSampler* terrain) {
+    if (!registry_) return -1;
+    const auto* def = registry_->FindTrace(traceName);
+    if (!def) return -1;
+
+    ActiveTrace tr{};
+    tr.id = AllocId();
+    tr.kind = def->kind;
+    MakeBasisFromNormal(normal, tr.localRight, tr.localUp, tr.localForward);
+    std::memcpy(tr.basisRight, tr.localRight, sizeof(tr.basisRight));
+    std::memcpy(tr.basisUp, tr.localUp, sizeof(tr.basisUp));
+    std::memcpy(tr.basisForward, tr.localForward, sizeof(tr.basisForward));
+    tr.normal[0] = tr.basisForward[0];
+    tr.normal[1] = tr.basisForward[1];
+    tr.normal[2] = tr.basisForward[2];
+
+    // Normal offset (+0.5 cm) to prevent Z-fighting on wall/terrain decals
+    // SRC: ChromeEngine2.c:191106 (FUN_101817d0: +0.5f cm normal offset)
+    constexpr float kDecalNormalOffsetCm = 0.5f;
+    tr.localPos[0] = pos[0] + tr.normal[0] * kDecalNormalOffsetCm;
+    tr.localPos[1] = pos[1] + tr.normal[1] * kDecalNormalOffsetCm;
+    tr.localPos[2] = pos[2] + tr.normal[2] * kDecalNormalOffsetCm;
+    std::memcpy(tr.worldPos, tr.localPos, sizeof(tr.worldPos));
+    tr.attachObjHandle = attachObjHandle;
+    tr.attachElemIdx = attachElemIdx;
+    tr.attachElemName = attachElemName;
+    if (attachObjHandle != 0 && defaultTransformResolver_) {
+        FxObjectTransform xform{};
+        if (defaultTransformResolver_(attachObjHandle, attachElemIdx, attachElemName, xform) && xform.valid) {
+            float off[3]{};
+            TransformLocalVec(tr.localPos, xform.right, xform.up, xform.forward, off);
+            tr.worldPos[0] = xform.pos[0] + off[0];
+            tr.worldPos[1] = xform.pos[1] + off[1];
+            tr.worldPos[2] = xform.pos[2] + off[2];
+            TransformLocalVec(tr.localRight, xform.right, xform.up, xform.forward, tr.basisRight);
+            TransformLocalVec(tr.localUp, xform.right, xform.up, xform.forward, tr.basisUp);
+            TransformLocalVec(tr.localForward, xform.right, xform.up, xform.forward, tr.basisForward);
+        }
+    }
+    tr.expl = EvaluateExplDef(def->explDef, dynResolver);
+    tr.expl.towardsToCamera = false;
+
+    // Geometry projection & OBB clipping for CFXTraceClipped (0xA028) & CFXTraceProjected (0xA02B)
+    // SRC: ChromeEngine2.c:191100-191300 (FUN_101817d0/1840/1a80/1c90: depth = 10.0f cm, offset = +0.5f cm)
+    if ((tr.kind == FxTraceKind::Clipped || tr.kind == FxTraceKind::Projected) &&
+        ((collision && !collision->Empty()) || (terrain && terrain->IsValid()))) {
+        const auto sz = EvaluateLinearKeys<2>(tr.expl.sizeKeys, 0.0f);
+        const float halfW = std::max(1.0f, 0.5f * sz[0]);
+        const float halfH = std::max(1.0f, 0.5f * sz[1]);
+        constexpr float kHalfDepthCm = 5.0f; // depth = 10.0f cm (ChromeEngine2.c:191109, +0xF4)
+
+        // Build world AABB enclosing the OBB
+        const float extX = std::fabs(tr.basisRight[0]) * halfW + std::fabs(tr.basisUp[0]) * halfH + std::fabs(tr.basisForward[0]) * kHalfDepthCm;
+        const float extY = std::fabs(tr.basisRight[1]) * halfW + std::fabs(tr.basisUp[1]) * halfH + std::fabs(tr.basisForward[1]) * kHalfDepthCm;
+        const float extZ = std::fabs(tr.basisRight[2]) * halfW + std::fabs(tr.basisUp[2]) * halfH + std::fabs(tr.basisForward[2]) * kHalfDepthCm;
+        const chrome::scene::Vec3 aabbMin{pos[0] - extX, pos[1] - extY, pos[2] - extZ};
+        const chrome::scene::Vec3 aabbMax{pos[0] + extX, pos[1] + extY, pos[2] + extZ};
+
+        std::vector<chrome::scene::WorldTriangle> tris;
+        if (collision && !collision->Empty()) {
+            collision->CollectTrianglesInAabb(aabbMin, aabbMax, tris);
+        }
+        if (tris.empty() && terrain && terrain->IsValid()) {
+            // Sample local terrain patch triangles under the decal AABB
+            constexpr float kStep = 25.0f;
+            const int nx = std::clamp(static_cast<int>(std::ceil((aabbMax.x - aabbMin.x) / kStep)), 1, 8);
+            const int nz = std::clamp(static_cast<int>(std::ceil((aabbMax.z - aabbMin.z) / kStep)), 1, 8);
+            const float sx = (aabbMax.x - aabbMin.x) / static_cast<float>(nx);
+            const float szStep = (aabbMax.z - aabbMin.z) / static_cast<float>(nz);
+            for (int iz = 0; iz < nz; ++iz) {
+                for (int ix = 0; ix < nx; ++ix) {
+                    const float x0 = aabbMin.x + ix * sx;
+                    const float x1 = x0 + sx;
+                    const float z0 = aabbMin.z + iz * szStep;
+                    const float z1 = z0 + szStep;
+                    chrome::scene::Vec3 p00{x0, terrain->SampleHeight(x0, z0), z0};
+                    chrome::scene::Vec3 p10{x1, terrain->SampleHeight(x1, z0), z0};
+                    chrome::scene::Vec3 p01{x0, terrain->SampleHeight(x0, z1), z1};
+                    chrome::scene::Vec3 p11{x1, terrain->SampleHeight(x1, z1), z1};
+                    auto addTerrTri = [&](const chrome::scene::Vec3& a, const chrome::scene::Vec3& b, const chrome::scene::Vec3& c) {
+                        chrome::scene::WorldTriangle wt{};
+                        wt.v0 = a; wt.v1 = b; wt.v2 = c;
+                        const float e1[3] = {b.x - a.x, b.y - a.y, b.z - a.z};
+                        const float e2[3] = {c.x - a.x, c.y - a.y, c.z - a.z};
+                        float n[3] = {e1[1]*e2[2] - e1[2]*e2[1], e1[2]*e2[0] - e1[0]*e2[2], e1[0]*e2[1] - e1[1]*e2[0]};
+                        const float defUp[3] = {0.0f, 1.0f, 0.0f};
+                        Normalize3(n, defUp);
+                        wt.normal = {n[0], n[1], n[2]};
+                        tris.push_back(wt);
+                    };
+                    addTerrTri(p00, p01, p10);
+                    addTerrTri(p10, p01, p11);
+                }
+            }
+        }
+
+        // Sutherland-Hodgman clipping against the 6 OBB planes in OBB local space
+        struct PolyV { float x, y, z; };
+        auto clipPlane = [](const std::vector<PolyV>& in, int axis, float sign, float limit) {
+            std::vector<PolyV> out;
+            if (in.empty()) return out;
+            auto eval = [&](const PolyV& p) -> float {
+                const float v = (axis == 0) ? p.x : ((axis == 1) ? p.y : p.z);
+                return limit - sign * v;
+            };
+            PolyV prev = in.back();
+            float prevD = eval(prev);
+            for (const auto& cur : in) {
+                const float curD = eval(cur);
+                const bool prevIn = prevD >= 0.0f;
+                const bool curIn = curD >= 0.0f;
+                if (prevIn != curIn) {
+                    const float t = prevD / (prevD - curD);
+                    out.push_back({
+                        prev.x + (cur.x - prev.x) * t,
+                        prev.y + (cur.y - prev.y) * t,
+                        prev.z + (cur.z - prev.z) * t
+                    });
+                }
+                if (curIn) out.push_back(cur);
+                prev = cur;
+                prevD = curD;
+            }
+            return out;
+        };
+
+        for (const auto& wt : tris) {
+            // Back-face rejection against trace normal (RE-032 §3.5: dot(triN, traceN) <= 0.1f)
+            const float nDot = wt.normal.x * tr.basisForward[0] +
+                               wt.normal.y * tr.basisForward[1] +
+                               wt.normal.z * tr.basisForward[2];
+            if (nDot <= 0.1f) continue;
+
+            auto toLocal = [&](const chrome::scene::Vec3& p) -> PolyV {
+                const float dx = p.x - pos[0];
+                const float dy = p.y - pos[1];
+                const float dz = p.z - pos[2];
+                return {
+                    dx * tr.basisRight[0]   + dy * tr.basisRight[1]   + dz * tr.basisRight[2],
+                    dx * tr.basisUp[0]      + dy * tr.basisUp[1]      + dz * tr.basisUp[2],
+                    dx * tr.basisForward[0] + dy * tr.basisForward[1] + dz * tr.basisForward[2]
+                };
+            };
+
+            std::vector<PolyV> poly = {toLocal(wt.v0), toLocal(wt.v1), toLocal(wt.v2)};
+            poly = clipPlane(poly, 0,  1.0f, halfW);
+            poly = clipPlane(poly, 0, -1.0f, halfW);
+            poly = clipPlane(poly, 1,  1.0f, halfH);
+            poly = clipPlane(poly, 1, -1.0f, halfH);
+            poly = clipPlane(poly, 2,  1.0f, kHalfDepthCm);
+            poly = clipPlane(poly, 2, -1.0f, kHalfDepthCm);
+            if (poly.size() < 3u) continue;
+
+            // Fan-triangulate clipped polygon back to world space + normal offset (+0.5 cm)
+            auto emitVert = [&](const PolyV& pv, float outP[3], float outUv[2]) {
+                outP[0] = pos[0] + tr.basisRight[0] * pv.x + tr.basisUp[0] * pv.y + tr.basisForward[0] * (pv.z + kDecalNormalOffsetCm);
+                outP[1] = pos[1] + tr.basisRight[1] * pv.x + tr.basisUp[1] * pv.y + tr.basisForward[1] * (pv.z + kDecalNormalOffsetCm);
+                outP[2] = pos[2] + tr.basisRight[2] * pv.x + tr.basisUp[2] * pv.y + tr.basisForward[2] * (pv.z + kDecalNormalOffsetCm);
+                outUv[0] = std::clamp((pv.x / (2.0f * halfW)) + 0.5f, 0.0f, 1.0f);
+                outUv[1] = std::clamp(0.5f - (pv.y / (2.0f * halfH)), 0.0f, 1.0f);
+            };
+            for (size_t pi = 1; pi + 1 < poly.size(); ++pi) {
+                ProjectedTraceTri pt{};
+                emitVert(poly[0],      pt.pos[0], pt.uv[0]);
+                emitVert(poly[pi],     pt.pos[1], pt.uv[1]);
+                emitVert(poly[pi + 1], pt.pos[2], pt.uv[2]);
+                tr.projectedTris.push_back(pt);
+            }
+            if (tr.projectedTris.size() >= 64u) break;
+        }
+    }
+
+    const int32_t id = tr.id;
+    traces_.push_back(std::move(tr));
+    return id;
+}
+
+bool RuntimeFxManager::DeleteFXTrace(int32_t id) {
+    auto it = std::find_if(traces_.begin(), traces_.end(),
+                           [id](const ActiveTrace& t) { return t.id == id; });
+    if (it != traces_.end()) {
+        traces_.erase(it);
+        return true;
+    }
+    return false;
+}
+
+// ============================================================================
+// ExecuteFXLensFlare / DeleteFXLensFlare
+// SRC: ChromeEngine2.c:171158-171460 (CFXLensFlareObject), 173172-173210
+// ============================================================================
+
+int32_t RuntimeFxManager::ExecuteFXLensFlare(const std::string& flareName,
+                                             const float pos[3],
+                                             uint32_t attachObjHandle,
+                                             int32_t attachElemIdx,
+                                             const std::string& attachElemName,
+                                             const FxDynFieldResolver* dynResolver) {
+    if (!registry_) return -1;
+    const auto* def = registry_->FindLensFlare(flareName);
+    if (!def) return -1;
+
+    ActiveLensFlare lf{};
+    lf.id = AllocId();
+    lf.textureName = def->textureName;
+    lf.firstLenTexture = def->firstLenTexture;
+    lf.lensCount = def->lensCount;
+    lf.fadeInMs = def->fadeInMs;
+    lf.fadeOutMs = def->fadeOutMs;
+    lf.range = def->range;
+    lf.attenuationRange = def->attenuationRange;
+    lf.lensSize = def->lensSize;
+    lf.lensSizeAdd = def->lensSizeAdd;
+    lf.firstLenSize = def->firstLenSize;
+    lf.noRaytrace = def->noRaytrace;
+    lf.localPos[0] = pos[0];
+    lf.localPos[1] = pos[1];
+    lf.localPos[2] = pos[2];
+    lf.worldPos[0] = pos[0];
+    lf.worldPos[1] = pos[1];
+    lf.worldPos[2] = pos[2];
+    lf.attachObjHandle = attachObjHandle;
+    lf.attachElemIdx = attachElemIdx;
+    lf.attachElemName = attachElemName;
+    if (attachObjHandle != 0 && defaultTransformResolver_) {
+        FxObjectTransform xform{};
+        if (defaultTransformResolver_(attachObjHandle, attachElemIdx, attachElemName, xform) && xform.valid) {
+            float off[3]{};
+            TransformLocalVec(lf.localPos, xform.right, xform.up, xform.forward, off);
+            lf.worldPos[0] = xform.pos[0] + off[0];
+            lf.worldPos[1] = xform.pos[1] + off[1];
+            lf.worldPos[2] = xform.pos[2] + off[2];
+        }
+    }
+    if (def->glowExpl.has_value()) {
+        lf.glowExpl = EvaluateExplDef(*def->glowExpl, dynResolver);
+    }
+
+    const int32_t id = lf.id;
+    lensFlares_.push_back(std::move(lf));
+    return id;
+}
+
+bool RuntimeFxManager::DeleteFXLensFlare(int32_t id) {
+    auto it = std::find_if(lensFlares_.begin(), lensFlares_.end(),
+                           [id](const ActiveLensFlare& f) { return f.id == id; });
+    if (it != lensFlares_.end()) {
+        lensFlares_.erase(it);
+        return true;
+    }
+    return false;
+}
+
+// ============================================================================
+// ExecuteFXBlind / DeleteFXBlind
+// SRC: ChromeEngine2.c:154244-154520 (CFXBlindManager), 173255-173296
+// ============================================================================
+
+int32_t RuntimeFxManager::ExecuteFXBlind(const std::string& blindName,
+                                         float delaySec,
+                                         const FxDynFieldResolver* dynResolver) {
+    if (!registry_) return -1;
+    const auto* def = registry_->FindBlind(blindName);
+    if (!def) return -1;
+
+    ActiveBlind b{};
+    b.id = AllocId();
+    b.blendType = def->blendType;
+    b.renderLast = def->renderLast;
+    b.delayMs = std::max(0.0f, delaySec * 1000.0f);
+    b.durationMs = std::max(1.0f, EvalDynScalar(def->durationMs, dynResolver));
+    b.colorKeys = EvaluateChannel<4>(def->blindColor, dynResolver, {1.0f, 1.0f, 1.0f, 1.0f});
+
+    const int32_t id = b.id;
+    blinds_.push_back(std::move(b));
+    return id;
+}
+
+bool RuntimeFxManager::DeleteFXBlind(int32_t id) {
+    auto it = std::find_if(blinds_.begin(), blinds_.end(),
+                           [id](const ActiveBlind& b) { return b.id == id; });
+    if (it != blinds_.end()) {
+        blinds_.erase(it);
+        return true;
+    }
+    return false;
+}
+
+// ============================================================================
+// Terrain Traces (CFXTerrainTraceManager)
+// SRC: ChromeEngine2.c:185970-186280
+// ============================================================================
+
+int32_t RuntimeFxManager::TerrainTraceBegin(const std::string& texName, float width, float fadeTimeSec) {
+    ActiveTerrainTrace tr{};
+    tr.id = AllocId();
+    if (registry_) {
+        if (const auto* texDef = registry_->FindTexture(texName)) {
+            tr.textureFilePath = texDef->filePath;
+        }
+    }
+    if (tr.textureFilePath.empty()) {
+        tr.textureFilePath = texName;
+    }
+    tr.width = (width > 0.0f) ? width : 30.0f;
+    tr.fadeTimeSec = (fadeTimeSec > 0.0f) ? fadeTimeSec : 10.0f;
+    const int32_t id = tr.id;
+    terrainTraces_.push_back(std::move(tr));
+    return id;
+}
+
+void RuntimeFxManager::TerrainTraceEnd(int32_t id) {
+    for (auto& tr : terrainTraces_) {
+        if (tr.id == id) {
+            tr.ended = true;
+            return;
+        }
+    }
+}
+
+void RuntimeFxManager::TerrainTraceAddPoint(int32_t id, const float pos[3]) {
+    for (auto& tr : terrainTraces_) {
+        if (tr.id == id) {
+            TerrainTracePoint pt{};
+            pt.pos[0] = pos[0];
+            pt.pos[1] = pos[1];
+            pt.pos[2] = pos[2];
+            pt.ageSec = 0.0f;
+            tr.points.push_back(pt);
+            if (terrainTraceCapacity_ > 1 &&
+                static_cast<int32_t>(tr.points.size()) > terrainTraceCapacity_) {
+                tr.points.erase(tr.points.begin());
+            }
+            return;
+        }
+    }
+}
+
+void RuntimeFxManager::TerrainTraceClearAll() {
+    terrainTraces_.clear();
+}
+
+void RuntimeFxManager::TerrainTraceSetWidth(int32_t id, float width) {
+    for (auto& tr : terrainTraces_) {
+        if (tr.id == id) {
+            tr.width = std::max(0.1f, width);
+            return;
+        }
+    }
+}
+
+void RuntimeFxManager::TerrainTraceSetColor(int32_t id, float r, float g, float b, float a) {
+    for (auto& tr : terrainTraces_) {
+        if (tr.id == id) {
+            tr.color[0] = r;
+            tr.color[1] = g;
+            tr.color[2] = b;
+            tr.color[3] = a;
+            return;
+        }
+    }
+}
+
+void RuntimeFxManager::TerrainTraceSetURemap(int32_t id, float uRemap) {
+    for (auto& tr : terrainTraces_) {
+        if (tr.id == id) {
+            tr.uRemap = uRemap;
+            return;
+        }
+    }
+}
+
+void RuntimeFxManager::TerrainTraceSetVRemap(int32_t id, float vRemap) {
+    for (auto& tr : terrainTraces_) {
+        if (tr.id == id) {
+            tr.vRemap = vRemap;
+            return;
+        }
+    }
+}
+
+void RuntimeFxManager::TerrainTraceSetCapacity(int32_t capacity) {
+    terrainTraceCapacity_ = std::max(2, capacity);
+}
+
+// ============================================================================
+// Rain / Weather System (CFXRainManager)
+// SRC: ChromeEngine2.c:180650-182640
+// ============================================================================
+
+RuntimeFxManager::ActiveRain* RuntimeFxManager::FindOrCreateRain(const std::string& name) {
+    const std::string key = RuntimeFxRegistry::NormalizeKey(name);
+    auto it = rains_.find(key);
+    if (it != rains_.end()) {
+        return &it->second;
+    }
+    ActiveRain ar{};
+    ar.name = name;
+    if (registry_) {
+        if (const auto* def = registry_->FindRain(name)) {
+            ar.config = *def;
+        }
+    }
+    auto [inserted, _] = rains_.emplace(key, std::move(ar));
+    return &inserted->second;
+}
+
+void RuntimeFxManager::AddRain(const std::string& rainName) {
+    FindOrCreateRain(rainName);
+}
+
+void RuntimeFxManager::StartRain(const std::string& rainName) {
+    if (auto* r = FindOrCreateRain(rainName)) {
+        r->active = true;
+    }
+}
+
+void RuntimeFxManager::StopRain(const std::string& rainName) {
+    const std::string key = RuntimeFxRegistry::NormalizeKey(rainName);
+    auto it = rains_.find(key);
+    if (it != rains_.end()) {
+        it->second.active = false;
+        it->second.drops.clear();
+        it->second.initialized = false;
+    }
+}
+
+float RuntimeFxManager::RainHMapGetHeight(float x, float z,
+                                          const chrome::scene::RuntimeTerrainSampler* terrain) const {
+    // SRC: ChromeEngine2.c:180650 (FXHeightMap FUN_1015dee0)
+    if (terrain && terrain->IsValid()) {
+        return terrain->SampleHeight(x, z);
+    }
+    return 0.0f;
+}
+
+float RuntimeFxManager::RainHMapGetMinimalHeight(float x0, float z0, float x1, float z1,
+                                                 const chrome::scene::RuntimeTerrainSampler* terrain) const {
+    if (!terrain || !terrain->IsValid()) return 0.0f;
+    float minH = terrain->SampleHeight(x0, z0);
+    const float xs[3] = {x0, 0.5f * (x0 + x1), x1};
+    const float zs[3] = {z0, 0.5f * (z0 + z1), z1};
+    for (float x : xs) {
+        for (float z : zs) {
+            minH = std::min(minH, terrain->SampleHeight(x, z));
+        }
+    }
+    return minH;
+}
+
+void RuntimeFxManager::RainSetSortDrops(const std::string& name, bool sort) {
+    if (auto* r = FindOrCreateRain(name)) r->config.sortDrops = sort;
+}
+void RuntimeFxManager::RainSetMinVelocity(const std::string& name, double v) {
+    if (auto* r = FindOrCreateRain(name)) r->config.minVelocity.value = static_cast<float>(v);
+}
+void RuntimeFxManager::RainSetMaxVelocity(const std::string& name, double v) {
+    if (auto* r = FindOrCreateRain(name)) r->config.maxVelocity.value = static_cast<float>(v);
+}
+void RuntimeFxManager::RainSetMaterial(const std::string& name, const std::string& mat) {
+    if (auto* r = FindOrCreateRain(name)) r->config.textureName = mat;
+}
+void RuntimeFxManager::RainSetDrawMode(const std::string& name, int32_t mode) {
+    if (auto* r = FindOrCreateRain(name)) {
+        r->config.rainType = (mode == 1) ? FxRainMode::DirectedQuads : FxRainMode::SquareSprites;
+    }
+}
+void RuntimeFxManager::RainSetTextureFrames(const std::string& name, int32_t fx, int32_t fy) {
+    if (auto* r = FindOrCreateRain(name)) {
+        r->config.texFramesX = std::max(1, fx);
+        r->config.texFramesY = std::max(1, fy);
+    }
+}
+void RuntimeFxManager::RainSetFadeDistanceStart(const std::string& name, double dist) {
+    if (auto* r = FindOrCreateRain(name)) r->config.fadeDistanceStart = static_cast<float>(dist);
+}
+void RuntimeFxManager::RainSetDensity(const std::string& name, double density) {
+    if (auto* r = FindOrCreateRain(name)) r->config.density.value = std::clamp(static_cast<float>(density), 0.0f, 100.0f);
+}
+void RuntimeFxManager::RainSetCapacity(const std::string& name, int32_t cap) {
+    if (auto* r = FindOrCreateRain(name)) {
+        r->config.capacity.value = std::max(0, cap);
+        r->initialized = false;
+    }
+}
+void RuntimeFxManager::RainSetTurbulencySpeed(const std::string& name, double speed) {
+    if (auto* r = FindOrCreateRain(name)) r->config.turbulencySpeed.value = static_cast<float>(speed);
+}
+void RuntimeFxManager::RainSetTurbulencyAmplitude(const std::string& name, double amp) {
+    if (auto* r = FindOrCreateRain(name)) r->config.turbulencyAmplitude.value = static_cast<float>(amp);
+}
+void RuntimeFxManager::RainSetSplashProbability(const std::string& name, double prob) {
+    if (auto* r = FindOrCreateRain(name)) r->config.splashProbability = std::clamp(static_cast<float>(prob), 0.0f, 1.0f);
+}
+void RuntimeFxManager::RainSetDirVariationAngle(const std::string& name, double angle) {
+    if (auto* r = FindOrCreateRain(name)) r->config.dirVariationAngle.value = static_cast<float>(angle);
+}
+void RuntimeFxManager::RainSetDirection(const std::string& name, const float dir[3]) {
+    if (auto* r = FindOrCreateRain(name)) {
+        r->config.direction.value[0] = dir[0];
+        r->config.direction.value[1] = dir[1];
+        r->config.direction.value[2] = dir[2];
+    }
+}
+void RuntimeFxManager::RainSetAlpha(const std::string& name, double alpha) {
+    if (auto* r = FindOrCreateRain(name)) r->config.alpha = std::clamp(static_cast<float>(alpha), 0.0f, 1.0f);
+}
+void RuntimeFxManager::RainSetDropSize(const std::string& name, double sx, double sy) {
+    if (auto* r = FindOrCreateRain(name)) {
+        r->config.dropSizeX = static_cast<float>(sx);
+        r->config.dropSizeY = static_cast<float>(sy);
+    }
+}
+void RuntimeFxManager::RainSetCubeSize(const std::string& name, double size) {
+    if (auto* r = FindOrCreateRain(name)) r->config.cubeSize.value = std::max(10.0f, static_cast<float>(size));
+}
+void RuntimeFxManager::RainSetWaterSplash(const std::string& name, const std::string& fxName) {
+    if (auto* r = FindOrCreateRain(name)) r->config.waterSplashFx = fxName;
+}
+void RuntimeFxManager::RainSetConcreteSplash(const std::string& name, const std::string& fxName) {
+    if (auto* r = FindOrCreateRain(name)) r->config.concreteSplashFx = fxName;
+}
+void RuntimeFxManager::RainSetDropsRotation(const std::string& name, double rMin, double rMax) {
+    if (auto* r = FindOrCreateRain(name)) {
+        r->config.dropRotMin = static_cast<float>(rMin);
+        r->config.dropRotMax = static_cast<float>(rMax);
+    }
+}
+
+// ============================================================================
+// Per-Frame Simulation (Update)
+// SRC: ChromeEngine2.c:173000 (fxTimeMs = levelTimeSec * 1000), 177954, 179405, 171345, 182475
+// ============================================================================
+
+void RuntimeFxManager::Update(float dtSec,
+                              const float cameraPos[3],
+                              float levelTimeSec,
+                              const chrome::scene::RuntimeTerrainSampler* terrain,
+                              const chrome::scene::RuntimeCollisionWorld* collision,
+                              const FxTransformResolver& transformResolver) {
+    // SRC: ChromeEngine2.c:173000-173004 (FUN_10162ea0: fxTimeMs = levelTimeSec * 1000.0f)
+    lastLevelTimeMs_ = levelTimeSec * 1000.0f;
+    if (dtSec <= 0.0f) return;
+    const float clampedDt = std::min(dtSec, 0.25f);
+    const float dtMs = clampedDt * 1000.0f;
+
+    const auto& activeResolver = transformResolver ? transformResolver : defaultTransformResolver_;
+    auto updateAttachmentLocal = [&](uint32_t objH, int32_t elemIdx, const std::string& elemName,
+                                     const float localP[3], const float localR[3], const float localU[3], const float localF[3],
+                                     float pos[3], float right[3], float up[3], float fwd[3], bool* outAlwaysOnTop) {
+        if (objH == 0 || !activeResolver) return;
+        FxObjectTransform tr{};
+        if (activeResolver(objH, elemIdx, elemName, tr) && tr.valid) {
+            if (localP) {
+                float off[3]{};
+                TransformLocalVec(localP, tr.right, tr.up, tr.forward, off);
+                pos[0] = tr.pos[0] + off[0];
+                pos[1] = tr.pos[1] + off[1];
+                pos[2] = tr.pos[2] + off[2];
+            } else {
+                std::memcpy(pos, tr.pos, sizeof(float) * 3u);
+            }
+            if (right && up && fwd) {
+                if (localR && localU && localF) {
+                    TransformLocalVec(localR, tr.right, tr.up, tr.forward, right);
+                    TransformLocalVec(localU, tr.right, tr.up, tr.forward, up);
+                    TransformLocalVec(localF, tr.right, tr.up, tr.forward, fwd);
+                } else {
+                    std::memcpy(right, tr.right, sizeof(float) * 3u);
+                    std::memcpy(up, tr.up, sizeof(float) * 3u);
+                    std::memcpy(fwd, tr.forward, sizeof(float) * 3u);
+                }
+            }
+            if (outAlwaysOnTop) *outAlwaysOnTop = tr.alwaysOnTop;
+        }
+    };
+
+    // 1. Update Sequences & trigger nested ExecuteFX / ExecuteFXTrace
+    std::vector<std::tuple<bool, std::string, std::array<float, 3>, std::array<float, 3>>> deferredSpawns;
+    for (auto& seq : sequences_) {
+        updateAttachmentLocal(seq.attachObjHandle, seq.attachElemIdx, seq.attachElemName,
+                              seq.localPos, seq.localRight, seq.localUp, seq.localForward,
+                              seq.worldPos, seq.basisRight, seq.basisUp, seq.basisForward, &seq.alwaysOnTop);
+        seq.elapsedMs += dtMs;
+        for (auto& sub : seq.subExecs) {
+            if (!sub.triggered && seq.elapsedMs >= sub.delayMs) {
+                sub.triggered = true;
+                if (!sub.targetName.empty()) {
+                    deferredSpawns.push_back({
+                        sub.isTrace,
+                        sub.targetName,
+                        {seq.worldPos[0], seq.worldPos[1], seq.worldPos[2]},
+                        {seq.basisForward[0], seq.basisForward[1], seq.basisForward[2]}
+                    });
+                }
+            }
+        }
+    }
+    sequences_.erase(std::remove_if(sequences_.begin(), sequences_.end(),
+        [](const ActiveSequence& s) { return s.elapsedMs >= s.totalDurationMs; }), sequences_.end());
+
+    for (const auto& [isTrace, name, p, n] : deferredSpawns) {
+        if (isTrace) ExecuteFXTrace(name, p.data(), n.data());
+        else ExecuteFX(name, p.data(), n.data());
+    }
+
+    // 2. Update Particle Systems (physics + collisions + trails)
+    // SRC: ChromeEngine2.c:177954 (accel = force * 100.0f / mass), 179405-179725 (reflection)
+    for (auto& ps : particleSystems_) {
+        updateAttachmentLocal(ps.attachObjHandle, ps.attachElemIdx, ps.attachElemName,
+                              ps.localPos, ps.localRight, ps.localUp, ps.localForward,
+                              ps.worldPos, ps.basisRight, ps.basisUp, ps.basisForward, &ps.alwaysOnTop);
+        ps.elapsedMs += dtMs;
+
+        if (ps.continuous && ps.elapsedMs < ps.emiterLifeMs && ps.particleCount > 0) {
+            const float ratePerMs = static_cast<float>(ps.particleCount) / std::max(1.0f, ps.particleLifeMs);
+            ps.spawnAccum += ratePerMs * dtMs;
+            while (ps.spawnAccum >= 1.0f) {
+                SpawnParticleInSystem(ps);
+                ps.spawnAccum -= 1.0f;
+            }
+        }
+
+        const float invMass = 100.0f / std::max(0.001f, ps.massKg);
+        const float ax = ps.force[0] * invMass;
+        const float ay = ps.force[1] * invMass;
+        const float az = ps.force[2] * invMass;
+
+        for (auto& p : ps.particles) {
+            if (!p.alive) continue;
+            p.ageMs += dtMs;
+            if (p.ageMs >= p.lifeMs) {
+                p.alive = false;
+                continue;
+            }
+
+            const float prevPos[3] = {p.pos[0], p.pos[1], p.pos[2]};
+            p.vel[0] += ax * clampedDt;
+            p.vel[1] += ay * clampedDt;
+            p.vel[2] += az * clampedDt;
+            p.pos[0] += p.vel[0] * clampedDt;
+            p.pos[1] += p.vel[1] * clampedDt;
+            p.pos[2] += p.vel[2] * clampedDt;
+
+            // Optional collision / reflection with world geometry or terrain
+            bool hit = false;
+            float hitPos[3] = {p.pos[0], p.pos[1], p.pos[2]};
+            float hitNorm[3] = {0.0f, 1.0f, 0.0f};
+            if (ps.reflectionTraceEvery > 0 || ps.traceEvery > 0) {
+                if (collision && !collision->Empty()) {
+                    float hitT = 0.0f;
+                    const chrome::scene::Vec3 vStart{prevPos[0], prevPos[1], prevPos[2]};
+                    const chrome::scene::Vec3 vEnd{p.pos[0], p.pos[1], p.pos[2]};
+                    chrome::scene::Vec3 vHp{}, vHn{};
+                    if (collision->Raycast(vStart, vEnd, vHp, vHn, hitT)) {
+                        hit = true;
+                        hitPos[0] = vHp.x; hitPos[1] = vHp.y; hitPos[2] = vHp.z;
+                        hitNorm[0] = vHn.x; hitNorm[1] = vHn.y; hitNorm[2] = vHn.z;
+                    }
+                }
+                if (!hit && terrain && terrain->IsValid()) {
+                    const float th = terrain->SampleHeight(p.pos[0], p.pos[2]);
+                    if (p.pos[1] <= th) {
+                        hit = true;
+                        hitPos[0] = p.pos[0];
+                        hitPos[1] = th;
+                        hitPos[2] = p.pos[2];
+                        hitNorm[0] = 0.0f;
+                        hitNorm[1] = 1.0f;
+                        hitNorm[2] = 0.0f;
+                    }
+                }
+            }
+
+            if (hit) {
+                ++p.bounceCount;
+                p.pos[0] = hitPos[0];
+                p.pos[1] = hitPos[1];
+                p.pos[2] = hitPos[2];
+                // v' = (v - 2*(v·n)*n) * reflectionSpeedAttenuation (ChromeEngine2.c:179405-179725)
+                const float vn = Dot3(p.vel, hitNorm);
+                p.vel[0] = (p.vel[0] - 2.0f * vn * hitNorm[0]) * ps.reflectionSpeedAtten;
+                p.vel[1] = (p.vel[1] - 2.0f * vn * hitNorm[1]) * ps.reflectionSpeedAtten;
+                p.vel[2] = (p.vel[2] - 2.0f * vn * hitNorm[2]) * ps.reflectionSpeedAtten;
+
+                if (!ps.traceName.empty() && ps.traceEvery > 0 && (p.bounceCount % ps.traceEvery) == 0) {
+                    ExecuteFXTrace(ps.traceName, hitPos, hitNorm);
+                }
+            }
+
+            if (ps.trailLength > 0) {
+                p.trailPoints.push_back({p.pos[0], p.pos[1], p.pos[2]});
+                while (static_cast<int32_t>(p.trailPoints.size()) > ps.trailLength) {
+                    p.trailPoints.erase(p.trailPoints.begin());
+                }
+            }
+        }
+
+        ps.particles.erase(std::remove_if(ps.particles.begin(), ps.particles.end(),
+            [](const LiveParticle& lp) { return !lp.alive; }), ps.particles.end());
+    }
+    particleSystems_.erase(std::remove_if(particleSystems_.begin(), particleSystems_.end(),
+        [](const ActiveParticleSystem& ps) {
+            return ps.elapsedMs >= ps.emiterLifeMs && ps.particles.empty();
+        }), particleSystems_.end());
+
+    // 3. Update Traces
+    for (auto& tr : traces_) {
+        updateAttachmentLocal(tr.attachObjHandle, tr.attachElemIdx, tr.attachElemName,
+                              tr.localPos, tr.localRight, tr.localUp, tr.localForward,
+                              tr.worldPos, tr.basisRight, tr.basisUp, tr.basisForward, nullptr);
+        tr.elapsedMs += dtMs;
+    }
+    traces_.erase(std::remove_if(traces_.begin(), traces_.end(),
+        [](const ActiveTrace& t) { return t.elapsedMs >= t.expl.durationMs; }), traces_.end());
+
+    // 4. Update LensFlares (raycast visibility + range attenuation + fadeIn/fadeOut)
+    // SRC: ChromeEngine2.c:171158-171460 (FUN_1015f9a0, FUN_101607b0, FUN_10160bf0: +55 cm offset, 55 cm tolerance)
+    for (auto& lf : lensFlares_) {
+        updateAttachmentLocal(lf.attachObjHandle, lf.attachElemIdx, lf.attachElemName,
+                              lf.localPos, nullptr, nullptr, nullptr,
+                              lf.worldPos, nullptr, nullptr, nullptr, nullptr);
+        lf.elapsedMs += dtMs;
+
+        float dx = lf.worldPos[0] - cameraPos[0];
+        float dy = lf.worldPos[1] - cameraPos[1];
+        float dz = lf.worldPos[2] - cameraPos[2];
+        const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+
+        bool vis = true;
+        lf.distAtten = 1.0f;
+        if (lf.range > 0.0f) {
+            if (dist > lf.range + lf.attenuationRange) {
+                vis = false;
+                lf.distAtten = 0.0f;
+            } else if (dist > lf.range && lf.attenuationRange > 1e-3f) {
+                lf.distAtten = std::clamp(1.0f - (dist - lf.range) / lf.attenuationRange, 0.0f, 1.0f);
+            }
+        }
+        if (vis && !lf.noRaytrace && dist > 55.0f) {
+            const float invD = 1.0f / dist;
+            const chrome::scene::Vec3 vRayStart{
+                cameraPos[0] + dx * invD * 55.0f,
+                cameraPos[1] + dy * invD * 55.0f,
+                cameraPos[2] + dz * invD * 55.0f
+            };
+            const chrome::scene::Vec3 vRayEnd{lf.worldPos[0], lf.worldPos[1], lf.worldPos[2]};
+            chrome::scene::Vec3 vHp{}, vHn{};
+            float hitT = 0.0f;
+            if (collision && !collision->Empty() &&
+                collision->Raycast(vRayStart, vRayEnd, vHp, vHn, hitT)) {
+                const float hdx = lf.worldPos[0] - vHp.x;
+                const float hdy = lf.worldPos[1] - vHp.y;
+                const float hdz = lf.worldPos[2] - vHp.z;
+                const float remDistSq = hdx * hdx + hdy * hdy + hdz * hdz;
+                // Tolerance 55 cm (sqrt(3025) from FUN_101607b0)
+                if (remDistSq > 3025.0f) {
+                    vis = false;
+                }
+            }
+            // Also test occlusion against terrain heightmap (.height) so flares behind hills do not shine through
+            // SRC: ChromeEngine2.c:171345-171370 (FUN_10010ab0 traces both world meshes and terrain)
+            if (vis && terrain && terrain->IsValid() &&
+                terrain->TraceTerrain(vRayStart, vRayEnd, vHp, vHn, hitT)) {
+                const float hdx = lf.worldPos[0] - vHp.x;
+                const float hdy = lf.worldPos[1] - vHp.y;
+                const float hdz = lf.worldPos[2] - vHp.z;
+                const float remDistSq = hdx * hdx + hdy * hdy + hdz * hdz;
+                if (remDistSq > 3025.0f) {
+                    vis = false;
+                }
+            }
+        }
+        lf.visible = vis;
+
+        if (vis) {
+            const float step = (lf.fadeInMs > 1.0f) ? (dtMs / lf.fadeInMs) : 1.0f;
+            lf.fadeAlpha = std::min(1.0f, lf.fadeAlpha + step);
+        } else {
+            const float step = (lf.fadeOutMs > 1.0f) ? (dtMs / lf.fadeOutMs) : 1.0f;
+            lf.fadeAlpha = std::max(0.0f, lf.fadeAlpha - step);
+        }
+    }
+
+    // 5. Update Blinds (CFXBlindManager)
+    for (auto& b : blinds_) {
+        b.elapsedMs += dtMs;
+    }
+    blinds_.erase(std::remove_if(blinds_.begin(), blinds_.end(),
+        [](const ActiveBlind& b) { return b.elapsedMs >= (b.delayMs + b.durationMs); }), blinds_.end());
+
+    // 6. Update Active Rain systems (cube around cameraPos, spiral turbulence, terrain clipping)
+    // SRC: ChromeEngine2.c:180650-182640 (CFXRainManager / CFXRainObject)
+    for (auto& [key, rain] : rains_) {
+        if (!rain.active) continue;
+        const float cubeSize = std::max(10.0f, rain.config.cubeSize.value);
+        const float halfCube = 0.5f * cubeSize;
+        const int32_t targetCount = static_cast<int32_t>(
+            std::round(static_cast<float>(std::max(0, rain.config.capacity.value)) *
+                       std::clamp(rain.config.density.value, 0.0f, 100.0f) * 0.01f));
+
+        float dir[3] = {
+            rain.config.direction.value[0],
+            rain.config.direction.value[1],
+            rain.config.direction.value[2]
+        };
+        const float defDown[3] = {0.0f, -1.0f, 0.0f};
+        Normalize3(dir, defDown);
+
+        if (!rain.initialized || static_cast<int32_t>(rain.drops.size()) != targetCount) {
+            rain.drops.resize(static_cast<size_t>(std::max(0, targetCount)));
+            const int32_t totalFrames = std::max(1, rain.config.texFramesX * rain.config.texFramesY);
+            for (auto& d : rain.drops) {
+                d.pos[0] = cameraPos[0] + RandRange(-halfCube, halfCube);
+                d.pos[1] = cameraPos[1] + RandRange(-halfCube, halfCube);
+                d.pos[2] = cameraPos[2] + RandRange(-halfCube, halfCube);
+                const float spd = RandRange(rain.config.minVelocity.value, rain.config.maxVelocity.value);
+                d.vel[0] = dir[0] * spd;
+                d.vel[1] = dir[1] * spd;
+                d.vel[2] = dir[2] * spd;
+                d.phase = RandRange(0.0f, 2.0f * kPi);
+                d.rotDeg = RandRange(rain.config.dropRotMin, rain.config.dropRotMax);
+                d.frameIdx = static_cast<int32_t>(rng_() % static_cast<uint32_t>(totalFrames));
+            }
+            rain.initialized = true;
+        }
+
+        const float turbOmega = rain.config.turbulencySpeed.value * 2.0f * kPi;
+        const float turbAmp = rain.config.turbulencyAmplitude.value;
+        for (auto& d : rain.drops) {
+            d.phase += turbOmega * clampedDt;
+            d.pos[0] += (d.vel[0] + std::cos(d.phase) * turbAmp) * clampedDt;
+            d.pos[1] += d.vel[1] * clampedDt;
+            d.pos[2] += (d.vel[2] + std::sin(d.phase) * turbAmp) * clampedDt;
+
+            // Wrap drop inside cube centered on cameraPos
+            for (int axis = 0; axis < 3; ++axis) {
+                float rel = d.pos[axis] - cameraPos[axis];
+                if (rel < -halfCube) rel += cubeSize * std::ceil((-halfCube - rel) / cubeSize);
+                else if (rel > halfCube) rel -= cubeSize * std::ceil((rel - halfCube) / cubeSize);
+                d.pos[axis] = cameraPos[axis] + rel;
+            }
+
+            // Clip to terrain heightmap & optional splash
+            if (terrain && terrain->IsValid()) {
+                const float th = terrain->SampleHeight(d.pos[0], d.pos[2]);
+                if (d.pos[1] < th) {
+                    if (rain.config.splashProbability > 0.0f &&
+                        !rain.config.concreteSplashFx.empty() &&
+                        RandUnit() < rain.config.splashProbability) {
+                        const float spPos[3] = {d.pos[0], th, d.pos[2]};
+                        const float upN[3] = {0.0f, 1.0f, 0.0f};
+                        ExecuteFX(rain.config.concreteSplashFx, spPos, upN);
+                    }
+                    d.pos[1] = cameraPos[1] + halfCube;
+                }
+            }
+        }
+    }
+
+    // 7. Update Terrain Traces aging
+    for (auto& tr : terrainTraces_) {
+        for (auto& pt : tr.points) {
+            pt.ageSec += clampedDt;
+        }
+        tr.points.erase(std::remove_if(tr.points.begin(), tr.points.end(),
+            [&](const TerrainTracePoint& pt) { return pt.ageSec >= tr.fadeTimeSec; }), tr.points.end());
+    }
+    terrainTraces_.erase(std::remove_if(terrainTraces_.begin(), terrainTraces_.end(),
+        [](const ActiveTerrainTrace& tr) { return tr.ended && tr.points.size() < 2; }), terrainTraces_.end());
+}
+
+void RuntimeFxManager::SyncAttachedTransforms() {
+    // Refreshes world transforms of attached FX right before rendering (matches FUN_10162210 during Render)
+    // SRC: ChromeEngine2.c:172319-172395 (FUN_10162210)
+    if (!defaultTransformResolver_) return;
+    auto syncOne = [&](uint32_t objH, int32_t elemIdx, const std::string& elemName,
+                       const float localP[3], const float localR[3], const float localU[3], const float localF[3],
+                       float pos[3], float right[3], float up[3], float fwd[3], bool* outAlwaysOnTop) {
+        if (objH == 0) return;
+        FxObjectTransform tr{};
+        if (defaultTransformResolver_(objH, elemIdx, elemName, tr) && tr.valid) {
+            float off[3]{};
+            TransformLocalVec(localP, tr.right, tr.up, tr.forward, off);
+            pos[0] = tr.pos[0] + off[0];
+            pos[1] = tr.pos[1] + off[1];
+            pos[2] = tr.pos[2] + off[2];
+            if (right && up && fwd && localR && localU && localF) {
+                TransformLocalVec(localR, tr.right, tr.up, tr.forward, right);
+                TransformLocalVec(localU, tr.right, tr.up, tr.forward, up);
+                TransformLocalVec(localF, tr.right, tr.up, tr.forward, fwd);
+            }
+            if (outAlwaysOnTop) *outAlwaysOnTop = tr.alwaysOnTop;
+        }
+    };
+    for (auto& seq : sequences_) {
+        syncOne(seq.attachObjHandle, seq.attachElemIdx, seq.attachElemName,
+                seq.localPos, seq.localRight, seq.localUp, seq.localForward,
+                seq.worldPos, seq.basisRight, seq.basisUp, seq.basisForward, &seq.alwaysOnTop);
+    }
+    for (auto& ps : particleSystems_) {
+        syncOne(ps.attachObjHandle, ps.attachElemIdx, ps.attachElemName,
+                ps.localPos, ps.localRight, ps.localUp, ps.localForward,
+                ps.worldPos, ps.basisRight, ps.basisUp, ps.basisForward, &ps.alwaysOnTop);
+    }
+    for (auto& tr : traces_) {
+        syncOne(tr.attachObjHandle, tr.attachElemIdx, tr.attachElemName,
+                tr.localPos, tr.localRight, tr.localUp, tr.localForward,
+                tr.worldPos, tr.basisRight, tr.basisUp, tr.basisForward, nullptr);
+    }
+    for (auto& lf : lensFlares_) {
+        syncOne(lf.attachObjHandle, lf.attachElemIdx, lf.attachElemName,
+                lf.localPos, nullptr, nullptr, nullptr,
+                lf.worldPos, nullptr, nullptr, nullptr, nullptr);
+    }
+}
+
+// ============================================================================
+// Quad Generation & FlushQuads Sorting
+// SRC: ChromeEngine2.c:165510-165750 (CFXExplObject::Render), 173517-173680 (CFXManager::FlushQuads)
+// ============================================================================
+
+void RuntimeFxManager::ResolveTextureUv(const std::string& texName,
+                                        float animT,
+                                        float texRepeat,
+                                        std::string& outFilePath,
+                                        float& u1, float& v1, float& u2, float& v2) const {
+    u1 = 0.0f; v1 = 0.0f; u2 = 1.0f; v2 = 1.0f;
+    outFilePath.clear();
+    if (!registry_ || texName.empty()) return;
+
+    auto* def = registry_->FindTextureMutable(texName);
+    if (!def) return;
+    outFilePath = def->filePath;
+    if (def->frames.empty()) return;
+
+    if (!def->dimsResolved && texDimResolver_ && !def->filePath.empty()) {
+        def->dimsResolved = true;
+        uint32_t w = 0, h = 0;
+        if (texDimResolver_(def->filePath, w, h) && w > 0 && h > 0) {
+            def->cachedTexWidth = w;
+            def->cachedTexHeight = h;
+        }
+    }
+
+    const float repT = std::fmod(std::max(0.0f, animT) * texRepeat, 1.0f);
+    const size_t frameIdx = std::min(def->frames.size() - 1,
+                                     static_cast<size_t>(repT * static_cast<float>(def->frames.size())));
+    def->frames[frameIdx].ComputeUv(def->cachedTexWidth, def->cachedTexHeight, u1, v1, u2, v2);
+}
+
+size_t RuntimeFxManager::ResolveTextureUvByFrame(const std::string& texName,
+                                                 size_t frameIndex,
+                                                 std::string& outFilePath,
+                                                 float& u1, float& v1, float& u2, float& v2) const {
+    // SRC: ChromeEngine2.dll:0x1015CA9C-0x1015CB57, 0x1015CCC0-0x1015CCC8
+    u1 = 0.0f; v1 = 0.0f; u2 = 1.0f; v2 = 1.0f;
+    outFilePath.clear();
+    if (!registry_ || texName.empty()) return 0;
+
+    auto* def = registry_->FindTextureMutable(texName);
+    if (!def || def->filePath.empty()) return 0;
+    outFilePath = def->filePath;
+    if (def->frames.empty()) return 0;
+
+    if (!def->dimsResolved && texDimResolver_) {
+        def->dimsResolved = true;
+        uint32_t w = 0, h = 0;
+        if (texDimResolver_(def->filePath, w, h) && w > 0 && h > 0) {
+            def->cachedTexWidth = w;
+            def->cachedTexHeight = h;
+        }
+    }
+
+    const size_t clampedIdx = std::min(frameIndex, def->frames.size() - 1);
+    def->frames[clampedIdx].ComputeUv(def->cachedTexWidth, def->cachedTexHeight, u1, v1, u2, v2);
+    return def->frames.size();
+}
+
+void RuntimeFxManager::EmitExplQuad(const EvaluatedExpl& expl,
+                                    float localTimeMs,
+                                    const float originPos[3],
+                                    const float basisRight[3],
+                                    const float basisUp[3],
+                                    const float basisForward[3],
+                                    const float cameraPos[3],
+                                    const float camRight[3],
+                                    const float camUp[3],
+                                    const float camForward[3],
+                                    float extraAlphaScale,
+                                    bool alwaysOnTop,
+                                    std::vector<RuntimeFxQuad>& outQuads) const {
+    if (localTimeMs < 0.0f) return;
+    float evalTimeMs = localTimeMs;
+    if (expl.repeatMs > 0.0f && evalTimeMs >= expl.durationMs) {
+        evalTimeMs = std::fmod(evalTimeMs, expl.repeatMs);
+    }
+    if (evalTimeMs > expl.durationMs) return;
+
+    const float t = std::clamp(evalTimeMs / std::max(1.0f, expl.durationMs), 0.0f, 1.0f);
+    const auto posOff = EvaluateLinearKeys<3>(expl.posKeys, t);
+    const auto camOff = EvaluateLinearKeys<3>(expl.offsetKeys, t);
+    const auto rotDeg = EvaluateLinearKeys<3>(expl.rotKeys, t);
+    const auto sz = EvaluateLinearKeys<2>(expl.sizeKeys, t);
+    const auto alphaArr = EvaluateLinearKeys<1>(expl.alphaKeys, t);
+    const float alpha = std::clamp(alphaArr[0] * extraAlphaScale, 0.0f, 1.0f);
+    if (alpha <= 1e-4f) return;
+
+    float worldOff[3]{};
+    TransformLocalVec(posOff.data(), basisRight, basisUp, basisForward, worldOff);
+    float center[3] = {
+        originPos[0] + worldOff[0],
+        originPos[1] + worldOff[1],
+        originPos[2] + worldOff[2]
+    };
+
+    float qRight[3]{}, qUp[3]{};
+    if (expl.towardsToCamera) {
+        center[0] += camRight[0] * camOff[0] + camUp[0] * camOff[1] - camForward[0] * camOff[2];
+        center[1] += camRight[1] * camOff[0] + camUp[1] * camOff[1] - camForward[1] * camOff[2];
+        center[2] += camRight[2] * camOff[0] + camUp[2] * camOff[1] - camForward[2] * camOff[2];
+        std::memcpy(qRight, camRight, sizeof(qRight));
+        std::memcpy(qUp, camUp, sizeof(qUp));
+        // Billboard Z roll rotation in degrees
+        const float rzRad = rotDeg[2] * kDegToRad;
+        if (std::fabs(rzRad) > 1e-5f) {
+            const float cr = std::cos(rzRad);
+            const float sr = std::sin(rzRad);
+            float nr[3] = {qRight[0] * cr + qUp[0] * sr, qRight[1] * cr + qUp[1] * sr, qRight[2] * cr + qUp[2] * sr};
+            float nu[3] = {-qRight[0] * sr + qUp[0] * cr, -qRight[1] * sr + qUp[1] * cr, -qRight[2] * sr + qUp[2] * cr};
+            std::memcpy(qRight, nr, sizeof(qRight));
+            std::memcpy(qUp, nu, sizeof(qUp));
+        }
+    } else {
+        // World/object-oriented quad (TowardsToCamera(0)): apply R = Rx * Ry * Rz
+        // matching ChromeEngine2.c:165597-165603 (M = M * Rx; M = M * Ry; M = M * Rz).
+        // Produces orthogonal cross-quads for FXLasers.java:14,34: (-90,0,0) -> XZ, (-90,90,0) -> YZ.
+        // SRC: ChromeEngine2.c:165597-165603 (CFXExplObject::Render), JavaChromeGame/FX/FXLasers.java:14,34
+        const float rx = rotDeg[0] * kDegToRad;
+        const float ry = rotDeg[1] * kDegToRad;
+        const float rz = rotDeg[2] * kDegToRad;
+        const float cx = std::cos(rx), sx = std::sin(rx);
+        const float cy = std::cos(ry), sy = std::sin(ry);
+        const float cz = std::cos(rz), sz_r = std::sin(rz);
+        const float localR[3] = {
+            cy * cz,
+            cx * sz_r + sx * sy * cz,
+            sx * sz_r - cx * sy * cz
+        };
+        const float localU[3] = {
+            -cy * sz_r,
+            cx * cz - sx * sy * sz_r,
+            sx * cz + cx * sy * sz_r
+        };
+        TransformLocalVec(localR, basisRight, basisUp, basisForward, qRight);
+        TransformLocalVec(localU, basisRight, basisUp, basisForward, qUp);
+    }
+
+    const float halfW = 0.5f * sz[0];
+    const float minY = expl.symCoords ? (-0.5f * sz[1]) : 0.0f;
+    const float maxY = expl.symCoords ? (0.5f * sz[1]) : sz[1];
+
+    RuntimeFxQuad q{};
+    // Vertices: BL, BR, TR, TL
+    const float xs[4] = {-halfW, halfW, halfW, -halfW};
+    const float ys[4] = {minY, minY, maxY, maxY};
+    for (int i = 0; i < 4; ++i) {
+        q.pos[i][0] = center[0] + qRight[0] * xs[i] + qUp[0] * ys[i];
+        q.pos[i][1] = center[1] + qRight[1] * xs[i] + qUp[1] * ys[i];
+        q.pos[i][2] = center[2] + qRight[2] * xs[i] + qUp[2] * ys[i];
+    }
+
+    float u1 = 0.0f, v1 = 0.0f, u2 = 1.0f, v2 = 1.0f;
+    ResolveTextureUv(expl.textureName, t, expl.textureRepeat, q.textureFilePath, u1, v1, u2, v2);
+    // Original CFXExplObject::Render skips quad emission when no FXTexture is defined/found (pvVar3 == NULL)
+    // SRC: ChromeEngine2.c:165567-165572 (CFXExplObject::Render)
+    if (q.textureFilePath.empty()) return;
+    // SRC: docs/re/RE-031-fx-and-particles.md §3.2: (u1,v2), (u2,v2), (u2,v1), (u1,v1)
+    q.uv[0][0] = u1; q.uv[0][1] = v2;
+    q.uv[1][0] = u2; q.uv[1][1] = v2;
+    q.uv[2][0] = u2; q.uv[2][1] = v1;
+    q.uv[3][0] = u1; q.uv[3][1] = v1;
+
+    q.colorRgba = PackRgba8(1.0f, 1.0f, 1.0f, alpha);
+    q.drawPriority = expl.drawPriority;
+    q.blendMode = expl.blendMode;
+    if (expl.depthTestDisable) q.flags |= kFxQuadFlagDepthTestDisable;
+    if (expl.noFog) q.flags |= kFxQuadFlagNoFog;
+    if (alwaysOnTop) q.flags |= kFxQuadFlagAlwaysOnTop;
+    (void)cameraPos;
+    outQuads.push_back(std::move(q));
+}
+
+void RuntimeFxManager::CollectQuads(const float cameraPos[3],
+                                    const float camRight[3],
+                                    const float camUp[3],
+                                    const float camForward[3],
+                                    const float viewProj[16],
+                                    float viewportW,
+                                    float viewportH,
+                                    std::vector<RuntimeFxQuad>& outQuads,
+                                    float halfFovXRad) const {
+    (void)viewProj;
+    // 1. Sequences
+    for (const auto& seq : sequences_) {
+        for (const auto& expl : seq.expls) {
+            if (seq.elapsedMs >= expl.delayMs) {
+                EmitExplQuad(expl, seq.elapsedMs - expl.delayMs,
+                             seq.worldPos, seq.basisRight, seq.basisUp, seq.basisForward,
+                             cameraPos, camRight, camUp, camForward, 1.0f, seq.alwaysOnTop, outQuads);
+            }
+        }
+    }
+
+    // 2. Particle Systems (quad particles + ribbon trails)
+    for (const auto& ps : particleSystems_) {
+        for (const auto& p : ps.particles) {
+            if (!p.alive) continue;
+            // Original CFXParticleSystem::Render checks *(this+0xa0) != 0 (only set when Particle(...) was declared)
+            // SRC: ChromeEngine2.c:177665-177673 (FUN_1016dc30), 179150-179164 (FUN_101705e0), 179448-179456 (FUN_10170b20)
+            if (ps.particleType == FxParticleType::Quad) {
+                EmitExplQuad(p.expl, p.ageMs,
+                             p.pos, ps.basisRight, ps.basisUp, ps.basisForward,
+                             cameraPos, camRight, camUp, camForward, 1.0f, ps.alwaysOnTop, outQuads);
+            }
+
+            if (ps.trailLength > 1 && ps.trailWidth > 0.0f && p.trailPoints.size() >= 2) {
+                std::string trailFile;
+                float u1 = 0.0f, v1 = 0.0f, u2 = 1.0f, v2 = 1.0f;
+                ResolveTextureUv(ps.trailTexture, 0.0f, 1.0f, trailFile, u1, v1, u2, v2);
+                // SRC: ChromeEngine2.c:165567-165572 (CFXExplObject::Render)
+                if (trailFile.empty()) continue;
+                const float halfW = 0.5f * ps.trailWidth;
+                for (size_t i = 0; i + 1 < p.trailPoints.size(); ++i) {
+                    const auto& a = p.trailPoints[i];
+                    const auto& b = p.trailPoints[i + 1];
+                    float seg[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]};
+                    float side[3]{};
+                    Cross3(seg, camForward, side);
+                    Normalize3(side, camRight);
+
+                    RuntimeFxQuad q{};
+                    q.pos[0][0] = a[0] - side[0] * halfW; q.pos[0][1] = a[1] - side[1] * halfW; q.pos[0][2] = a[2] - side[2] * halfW;
+                    q.pos[1][0] = a[0] + side[0] * halfW; q.pos[1][1] = a[1] + side[1] * halfW; q.pos[1][2] = a[2] + side[2] * halfW;
+                    q.pos[2][0] = b[0] + side[0] * halfW; q.pos[2][1] = b[1] + side[1] * halfW; q.pos[2][2] = b[2] + side[2] * halfW;
+                    q.pos[3][0] = b[0] - side[0] * halfW; q.pos[3][1] = b[1] - side[1] * halfW; q.pos[3][2] = b[2] - side[2] * halfW;
+                    q.uv[0][0] = u1; q.uv[0][1] = v2;
+                    q.uv[1][0] = u2; q.uv[1][1] = v2;
+                    q.uv[2][0] = u2; q.uv[2][1] = v1;
+                    q.uv[3][0] = u1; q.uv[3][1] = v1;
+                    q.colorRgba = PackRgba8(1.0f, 1.0f, 1.0f, 1.0f);
+                    q.textureFilePath = trailFile;
+                    q.drawPriority = static_cast<uint8_t>(FxDrawPriority::Sequences);
+                    q.blendMode = ps.trailBlendMode;
+                    outQuads.push_back(std::move(q));
+                }
+            }
+        }
+    }
+
+    // 3. Traces (world-aligned surface decals & CFXTraceProjected / CFXTraceClipped)
+    // SRC: ChromeEngine2.c:191100-191300 (flag & 0x40 visibility check + clipped triangles)
+    for (const auto& tr : traces_) {
+        if (tr.attachObjHandle != 0 && tr.attachElemIdx >= 0 && elemVisibilityResolver_) {
+            if (!elemVisibilityResolver_(tr.attachObjHandle, tr.attachElemIdx)) {
+                continue;
+            }
+        }
+        if (!tr.projectedTris.empty()) {
+            const float dur = std::max(1.0f, tr.expl.durationMs);
+            if (tr.elapsedMs > dur) continue;
+            const float t = std::clamp(tr.elapsedMs / dur, 0.0f, 1.0f);
+            const float alpha = std::clamp(EvaluateLinearKeys<1>(tr.expl.alphaKeys, t)[0], 0.0f, 1.0f);
+            if (alpha <= 1e-4f) continue;
+
+            std::string texPath;
+            float u1 = 0.0f, v1 = 0.0f, u2 = 1.0f, v2 = 1.0f;
+            ResolveTextureUv(tr.expl.textureName, t, tr.expl.textureRepeat, texPath, u1, v1, u2, v2);
+            // SRC: ChromeEngine2.c:165567-165572 (CFXExplObject::Render)
+            if (texPath.empty()) continue;
+            for (const auto& pt : tr.projectedTris) {
+                RuntimeFxQuad q{};
+                for (int vi = 0; vi < 4; ++vi) {
+                    const int s = (vi < 3) ? vi : 2;
+                    q.pos[vi][0] = pt.pos[s][0];
+                    q.pos[vi][1] = pt.pos[s][1];
+                    q.pos[vi][2] = pt.pos[s][2];
+                    q.uv[vi][0] = u1 + (u2 - u1) * pt.uv[s][0];
+                    q.uv[vi][1] = v1 + (v2 - v1) * pt.uv[s][1];
+                }
+                q.colorRgba = PackRgba8(1.0f, 1.0f, 1.0f, alpha);
+                q.textureFilePath = texPath;
+                q.drawPriority = tr.expl.drawPriority;
+                q.blendMode = tr.expl.blendMode;
+                if (tr.expl.depthTestDisable) q.flags |= kFxQuadFlagDepthTestDisable;
+                if (tr.expl.noFog) q.flags |= kFxQuadFlagNoFog;
+                outQuads.push_back(std::move(q));
+            }
+        } else {
+            EmitExplQuad(tr.expl, tr.elapsedMs,
+                         tr.worldPos, tr.basisRight, tr.basisUp, tr.basisForward,
+                         cameraPos, camRight, camUp, camForward, 1.0f, false, outQuads);
+        }
+    }
+
+    // 4. Terrain Traces (ribbons with _DRAW_TRACES = 1)
+    // SRC: ChromeEngine2.c:185970-186280, EFXDrawPriority._DRAW_TRACES = 1
+    for (const auto& tr : terrainTraces_) {
+        if (tr.points.size() < 2) continue;
+        const float halfW = 0.5f * tr.width;
+        for (size_t i = 0; i + 1 < tr.points.size(); ++i) {
+            const auto& p0 = tr.points[i];
+            const auto& p1 = tr.points[i + 1];
+            float seg[3] = {p1.pos[0] - p0.pos[0], 0.0f, p1.pos[2] - p0.pos[2]};
+            const float upY[3] = {0.0f, 1.0f, 0.0f};
+            float side[3]{};
+            Cross3(seg, upY, side);
+            const float defSide[3] = {1.0f, 0.0f, 0.0f};
+            Normalize3(side, defSide);
+
+            const float alphaFade = std::clamp(1.0f - (p0.ageSec / std::max(0.01f, tr.fadeTimeSec)), 0.0f, 1.0f);
+            RuntimeFxQuad q{};
+            const float yOff = terrainTracePolygonOffset_;
+            q.pos[0][0] = p0.pos[0] - side[0] * halfW; q.pos[0][1] = p0.pos[1] + yOff; q.pos[0][2] = p0.pos[2] - side[2] * halfW;
+            q.pos[1][0] = p0.pos[0] + side[0] * halfW; q.pos[1][1] = p0.pos[1] + yOff; q.pos[1][2] = p0.pos[2] + side[2] * halfW;
+            q.pos[2][0] = p1.pos[0] + side[0] * halfW; q.pos[2][1] = p1.pos[1] + yOff; q.pos[2][2] = p1.pos[2] + side[2] * halfW;
+            q.pos[3][0] = p1.pos[0] - side[0] * halfW; q.pos[3][1] = p1.pos[1] + yOff; q.pos[3][2] = p1.pos[2] - side[2] * halfW;
+            q.uv[0][0] = 0.0f;      q.uv[0][1] = tr.vRemap;
+            q.uv[1][0] = tr.uRemap; q.uv[1][1] = tr.vRemap;
+            q.uv[2][0] = tr.uRemap; q.uv[2][1] = 0.0f;
+            q.uv[3][0] = 0.0f;      q.uv[3][1] = 0.0f;
+            q.colorRgba = PackRgba8(tr.color[0], tr.color[1], tr.color[2], tr.color[3] * alphaFade);
+            q.textureFilePath = tr.textureFilePath;
+            q.drawPriority = static_cast<uint8_t>(FxDrawPriority::Traces);
+            q.blendMode = static_cast<uint8_t>(FxBlendMode::Mix);
+            outQuads.push_back(std::move(q));
+        }
+    }
+
+    // 5. Active Rain Drops
+    for (const auto& [key, rain] : rains_) {
+        if (!rain.active || rain.drops.empty()) continue;
+        std::string rainFile;
+        float u1 = 0.0f, v1 = 0.0f, u2 = 1.0f, v2 = 1.0f;
+        ResolveTextureUv(rain.config.textureName, 0.0f, 1.0f, rainFile, u1, v1, u2, v2);
+        if (rainFile.empty()) rainFile = rain.config.textureName;
+
+        const float halfW = 0.5f * rain.config.dropSizeX;
+        const float halfH = 0.5f * rain.config.dropSizeY;
+        for (const auto& d : rain.drops) {
+            float qR[3] = {camRight[0], camRight[1], camRight[2]};
+            float qU[3] = {camUp[0], camUp[1], camUp[2]};
+            if (rain.config.rainType == FxRainMode::DirectedQuads) {
+                float vDir[3] = {d.vel[0], d.vel[1], d.vel[2]};
+                const float defDown[3] = {0.0f, -1.0f, 0.0f};
+                Normalize3(vDir, defDown);
+                qU[0] = -vDir[0]; qU[1] = -vDir[1]; qU[2] = -vDir[2];
+                Cross3(qU, camForward, qR);
+                Normalize3(qR, camRight);
+            }
+
+            RuntimeFxQuad q{};
+            const float xs[4] = {-halfW, halfW, halfW, -halfW};
+            const float ys[4] = {-halfH, -halfH, halfH, halfH};
+            for (int i = 0; i < 4; ++i) {
+                q.pos[i][0] = d.pos[0] + qR[0] * xs[i] + qU[0] * ys[i];
+                q.pos[i][1] = d.pos[1] + qR[1] * xs[i] + qU[1] * ys[i];
+                q.pos[i][2] = d.pos[2] + qR[2] * xs[i] + qU[2] * ys[i];
+            }
+            q.uv[0][0] = u1; q.uv[0][1] = v2;
+            q.uv[1][0] = u2; q.uv[1][1] = v2;
+            q.uv[2][0] = u2; q.uv[2][1] = v1;
+            q.uv[3][0] = u1; q.uv[3][1] = v1;
+            q.colorRgba = PackRgba8(1.0f, 1.0f, 1.0f, rain.config.alpha);
+            q.textureFilePath = rainFile;
+            q.drawPriority = static_cast<uint8_t>(FxDrawPriority::Normal);
+            q.blendMode = static_cast<uint8_t>(FxBlendMode::Add);
+            outQuads.push_back(std::move(q));
+        }
+    }
+
+    // 6. LensFlares (3D world-space camera-aligned billboards + optional 3D glowExpl)
+    // SRC: ChromeEngine2.dll:0x1015C720-0x1015D2F3 (CFXLensFlareObject::Render),
+    //      ChromeEngine2.c:171158-171460 (FUN_1015f9a0, FUN_101607b0, FUN_10160bf0),
+    //      ChromeEngine2.c:173575-173620 (FUN_10168ab0: +0xCC=3 Add, +0xD0=2 DepthTestDisable),
+    //      ChromeEngine2.c:20221-20222 (CCamera +0x208 halfWidth, +0x214 near -> atan2 = halfFovX)
+    for (const auto& lf : lensFlares_) {
+        const float effAlpha = lf.fadeAlpha * lf.distAtten;
+
+        // 3D lens billboards along the world-space line from flarePos through the camera axis at flare depth
+        if (effAlpha > 1e-4f && lf.lensCount > 0) {
+            const float dx = lf.worldPos[0] - cameraPos[0];
+            const float dy = lf.worldPos[1] - cameraPos[1];
+            const float dz = lf.worldPos[2] - cameraPos[2];
+            const float distSq = dx * dx + dy * dy + dz * dz;
+            if (distSq > 1e-6f) {
+                // SRC: ChromeEngine2.dll:0x1015C965-0x1015CA85
+                // projDist = dot(flarePos - camPos, camForward); cosAngle = dot(-dir, camForward)
+                const float projDist = dx * camForward[0] + dy * camForward[1] + dz * camForward[2];
+                const float invDist = 1.0f / std::sqrt(distSq);
+                const float dirX = dx * invDist;
+                const float dirY = dy * invDist;
+                const float dirZ = dz * invDist;
+                const float cosAngle = std::clamp(
+                    -(dirX * camForward[0] + dirY * camForward[1] + dirZ * camForward[2]),
+                    -1.0f, 1.0f);
+                const float angle = std::acos(cosAngle);
+                const float angleAtten = (angle == 0.0f)
+                    ? 1.0f
+                    : ((angle <= halfFovXRad) ? (halfFovXRad - angle) : 0.0f);
+                const float lensAlpha = angleAtten * effAlpha;
+
+                if (lensAlpha > 1e-4f) {
+                    // Main texture frame count clamps lens count (SRC: ChromeEngine2.dll:0x1015CA9C-0x1015CB57)
+                    std::string mainTexPath;
+                    float dummyU1 = 0.0f, dummyV1 = 0.0f, dummyU2 = 1.0f, dummyV2 = 1.0f;
+                    const size_t texFrameCount = ResolveTextureUvByFrame(
+                        lf.textureName, 0, mainTexPath, dummyU1, dummyV1, dummyU2, dummyV2);
+                    const int32_t count = std::min<int32_t>(
+                        lf.lensCount, static_cast<int32_t>(texFrameCount));
+
+                    if (count > 0) {
+                        // World-space vector from flarePos to camera look axis in flare's depth plane
+                        // SRC: ChromeEngine2.dll:0x1015CAAF-0x1015CB25
+                        const float toCenterX = (cameraPos[0] + camForward[0] * projDist) - lf.worldPos[0];
+                        const float toCenterY = (cameraPos[1] + camForward[1] * projDist) - lf.worldPos[1];
+                        const float toCenterZ = (cameraPos[2] + camForward[2] * projDist) - lf.worldPos[2];
+
+                        // Half-extent vectors in 3D world centimeters (computed once before loop in original)
+                        // SRC: ChromeEngine2.dll:0x1015CB5B-0x1015CC70
+                        const float rightVec[3] = {
+                            camRight[0] * lf.lensSize,
+                            camRight[1] * lf.lensSize,
+                            camRight[2] * lf.lensSize
+                        };
+                        const float upVec[3] = {
+                            camUp[0] * lf.lensSize,
+                            camUp[1] * lf.lensSize,
+                            camUp[2] * lf.lensSize
+                        };
+
+                        std::string firstTexPath;
+                        const bool hasFirstLen = !lf.firstLenTexture.empty() &&
+                            ResolveTextureUvByFrame(lf.firstLenTexture, 0, firstTexPath,
+                                                    dummyU1, dummyV1, dummyU2, dummyV2) > 0;
+                        const float firstRightVec[3] = {
+                            camRight[0] * lf.firstLenSize,
+                            camRight[1] * lf.firstLenSize,
+                            camRight[2] * lf.firstLenSize
+                        };
+                        const float firstUpVec[3] = {
+                            camUp[0] * lf.firstLenSize,
+                            camUp[1] * lf.firstLenSize,
+                            camUp[2] * lf.firstLenSize
+                        };
+
+                        float posX = lf.worldPos[0];
+                        float posY = lf.worldPos[1];
+                        float posZ = lf.worldPos[2];
+                        int32_t stepNum = 2; // SRC: ChromeEngine2.dll:0x1015CCA8
+                        const float countFloat = static_cast<float>(count);
+                        const uint32_t packedColor = PackRgba8(1.0f, 1.0f, 1.0f, std::clamp(lensAlpha, 0.0f, 1.0f));
+
+                        for (int32_t li = 0; li < count; ++li) {
+                            const bool useFirst = (li == 0 && hasFirstLen);
+                            const float* rVec = useFirst ? firstRightVec : rightVec;
+                            const float* uVec = useFirst ? firstUpVec : upVec;
+
+                            RuntimeFxQuad q{};
+                            // 3D world-space camera-aligned quad: BL, BR, TR, TL
+                            // SRC: ChromeEngine2.dll:0x1015CD18-0x1015D1BC
+                            q.pos[0][0] = posX - rVec[0] - uVec[0];
+                            q.pos[0][1] = posY - rVec[1] - uVec[1];
+                            q.pos[0][2] = posZ - rVec[2] - uVec[2];
+
+                            q.pos[1][0] = posX + rVec[0] - uVec[0];
+                            q.pos[1][1] = posY + rVec[1] - uVec[1];
+                            q.pos[1][2] = posZ + rVec[2] - uVec[2];
+
+                            q.pos[2][0] = posX + rVec[0] + uVec[0];
+                            q.pos[2][1] = posY + rVec[1] + uVec[1];
+                            q.pos[2][2] = posZ + rVec[2] + uVec[2];
+
+                            q.pos[3][0] = posX - rVec[0] + uVec[0];
+                            q.pos[3][1] = posY - rVec[1] + uVec[1];
+                            q.pos[3][2] = posZ - rVec[2] + uVec[2];
+
+                            float u1 = 0.0f, v1 = 0.0f, u2 = 1.0f, v2 = 1.0f;
+                            if (useFirst) {
+                                ResolveTextureUvByFrame(lf.firstLenTexture, 0, q.textureFilePath, u1, v1, u2, v2);
+                            } else {
+                                ResolveTextureUvByFrame(lf.textureName, static_cast<size_t>(li), q.textureFilePath, u1, v1, u2, v2);
+                            }
+                            q.uv[0][0] = u1; q.uv[0][1] = v2;
+                            q.uv[1][0] = u2; q.uv[1][1] = v2;
+                            q.uv[2][0] = u2; q.uv[2][1] = v1;
+                            q.uv[3][0] = u1; q.uv[3][1] = v1;
+
+                            q.colorRgba = packedColor;
+                            q.drawPriority = static_cast<uint8_t>(FxDrawPriority::LensFlare);
+                            // SRC: ChromeEngine2.dll:0x1015D1DD-0x1015D1F4 (+0xCC = 3 Add, +0xD0 = 2 DepthTestDisable)
+                            q.blendMode = static_cast<uint8_t>(FxBlendMode::Add);
+                            q.flags = kFxQuadFlagDepthTestDisable;
+                            outQuads.push_back(std::move(q));
+
+                            // Advance along toCenter by stepNum / count, stepNum += 2
+                            // SRC: ChromeEngine2.dll:0x1015D1A6-0x1015D24A
+                            const float step = static_cast<float>(stepNum) / countFloat;
+                            stepNum += 2;
+                            posX += toCenterX * step;
+                            posY += toCenterY * step;
+                            posZ += toCenterZ * step;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Optional internal 3D glow Expl (SRC: ChromeEngine2.dll:0x1015D267-0x1015D2F3)
+        if (lf.glowExpl.has_value()) {
+            const float glowAlpha = lf.noRaytrace ? 1.0f : effAlpha;
+            if (glowAlpha > 1e-4f) {
+                const float idR[3] = {1.0f, 0.0f, 0.0f};
+                const float idU[3] = {0.0f, 1.0f, 0.0f};
+                const float idF[3] = {0.0f, 0.0f, 1.0f};
+                // LensFlare internal glow Expl loops continuously via fmod(elapsedMs, durationMs)
+                // SRC: ChromeEngine2.c:171402-171406 (FUN_101607b0: _CIfmod)
+                const float glowDur = std::max(1.0f, lf.glowExpl->durationMs);
+                const float glowTime = std::fmod(lf.elapsedMs, glowDur);
+                EmitExplQuad(*lf.glowExpl, glowTime,
+                             lf.worldPos, idR, idU, idF,
+                             cameraPos, camRight, camUp, camForward, glowAlpha, false, outQuads);
+            }
+        }
+    }
+
+    // 7. Blinds (CFXBlindManager: 3 blending queues 0=ADD sum, 1=MIX mul, 2=MUL mul)
+    // SRC: ChromeEngine2.c:154370-154470 (CFXBlindManager::Render)
+    if (viewportW > 0.0f && viewportH > 0.0f && !blinds_.empty()) {
+        bool hasQueue[3] = {false, false, false};
+        float accum[3][4] = {
+            {0.0f, 0.0f, 0.0f, 0.0f}, // queue 0 ADD: sum RGBA
+            {1.0f, 1.0f, 1.0f, 1.0f}, // queue 1 MIX: multiply RGBA
+            {1.0f, 1.0f, 1.0f, 1.0f}  // queue 2 MUL: multiply RGBA
+        };
+
+        for (const auto& b : blinds_) {
+            if (b.elapsedMs < b.delayMs) continue;
+            const float localMs = b.elapsedMs - b.delayMs;
+            if (localMs > b.durationMs) continue;
+            const float t = std::clamp(localMs / std::max(1.0f, b.durationMs), 0.0f, 1.0f);
+            const auto c = EvaluateLinearKeys<4>(b.colorKeys, t);
+            const int qi = static_cast<int>(b.blendType);
+            if (qi < 0 || qi > 2) continue;
+            hasQueue[qi] = true;
+            if (qi == 0) {
+                for (int i = 0; i < 4; ++i) accum[0][i] = std::min(1.0f, accum[0][i] + c[i]);
+            } else {
+                for (int i = 0; i < 4; ++i) accum[qi][i] *= std::clamp(c[i], 0.0f, 1.0f);
+            }
+        }
+
+        const uint8_t qBlend[3] = {
+            static_cast<uint8_t>(FxBlendMode::Add),
+            static_cast<uint8_t>(FxBlendMode::Mix),
+            static_cast<uint8_t>(FxBlendMode::Mul)
+        };
+        for (int qi = 0; qi < 3; ++qi) {
+            if (!hasQueue[qi]) continue;
+            RuntimeFxQuad q{};
+            q.pos[0][0] = 0.0f;      q.pos[0][1] = 0.0f;      q.pos[0][2] = 0.0f;
+            q.pos[1][0] = viewportW; q.pos[1][1] = 0.0f;      q.pos[1][2] = 0.0f;
+            q.pos[2][0] = viewportW; q.pos[2][1] = viewportH; q.pos[2][2] = 0.0f;
+            q.pos[3][0] = 0.0f;      q.pos[3][1] = viewportH; q.pos[3][2] = 0.0f;
+            q.uv[0][0] = 0.0f; q.uv[0][1] = 0.0f;
+            q.uv[1][0] = 1.0f; q.uv[1][1] = 0.0f;
+            q.uv[2][0] = 1.0f; q.uv[2][1] = 1.0f;
+            q.uv[3][0] = 0.0f; q.uv[3][1] = 1.0f;
+            q.colorRgba = PackRgba8(accum[qi][0], accum[qi][1], accum[qi][2], accum[qi][3]);
+            q.drawPriority = static_cast<uint8_t>(FxDrawPriority::Blinder);
+            q.blendMode = qBlend[qi];
+            q.flags = kFxQuadFlagScreenSpace2D | kFxQuadFlagDepthTestDisable | kFxQuadFlagNoFog;
+            outQuads.push_back(std::move(q));
+        }
+    }
+
+    // Stable sort by (drawPriority, blendMode, flags, textureFilePath) matching CFXManager::FlushQuads
+    // SRC: ChromeEngine2.c:173517-173680 (FUN_10168ab0)
+    std::stable_sort(outQuads.begin(), outQuads.end(), [](const RuntimeFxQuad& a, const RuntimeFxQuad& b) {
+        if (a.drawPriority != b.drawPriority) return a.drawPriority < b.drawPriority;
+        if (a.blendMode != b.blendMode) return a.blendMode < b.blendMode;
+        if (a.flags != b.flags) return a.flags < b.flags;
+        return a.textureFilePath < b.textureFilePath;
+    });
+}
+
+void RuntimeFxManager::CollectActiveLights(std::vector<FxEvaluatedLight>& outLights) const {
+    // SRC: ChromeEngine2.c:168090-168150, 172045-172220 (CFXLightObject 0xA009 -> CLightManager FUN_1003b1c0)
+    for (const auto& seq : sequences_) {
+        for (const auto& l : seq.lights) {
+            if (seq.elapsedMs < l.delayMs) continue;
+            const float localMs = seq.elapsedMs - l.delayMs;
+            if (localMs > l.durationMs && l.repeatMs <= 0.0f) continue;
+            const float effMs = (l.repeatMs > 0.0f) ? std::fmod(localMs, l.repeatMs) : localMs;
+            const float t = std::clamp(effMs / std::max(1.0f, l.durationMs), 0.0f, 1.0f);
+            const auto offLocal = EvaluateLinearKeys<3>(l.posKeys, t);
+            const auto col = EvaluateLinearKeys<3>(l.colorKeys, t);
+            if (col[0] <= 1e-4f && col[1] <= 1e-4f && col[2] <= 1e-4f) continue;
+
+            float offWorld[3]{};
+            TransformLocalVec(offLocal.data(), seq.basisRight, seq.basisUp, seq.basisForward, offWorld);
+            FxEvaluatedLight el{};
+            el.position[0] = seq.worldPos[0] + offWorld[0];
+            el.position[1] = seq.worldPos[1] + offWorld[1];
+            el.position[2] = seq.worldPos[2] + offWorld[2];
+            el.color[0] = col[0];
+            el.color[1] = col[1];
+            el.color[2] = col[2];
+            el.range = l.range;
+            outLights.push_back(el);
+        }
+    }
+}
+
+// ============================================================================
+// Diagnostics & CLI Inspection Helpers
+// ============================================================================
+
+size_t RuntimeFxManager::ActiveParticleCount() const {
+    size_t total = 0;
+    for (const auto& ps : particleSystems_) total += ps.particles.size();
+    return total;
+}
+
+size_t RuntimeFxManager::ActiveRainCount() const {
+    size_t n = 0;
+    for (const auto& [k, r] : rains_) {
+        if (r.active) ++n;
+    }
+    return n;
+}
+
+size_t RuntimeFxManager::ActiveRainDropCount() const {
+    size_t n = 0;
+    for (const auto& [k, r] : rains_) {
+        if (r.active) n += r.drops.size();
+    }
+    return n;
+}
+
+bool RuntimeFxManager::GetFirstParticleSystemSample(float outPos[3], float outVel[3]) const {
+    for (const auto& ps : particleSystems_) {
+        if (!ps.particles.empty()) {
+            std::memcpy(outPos, ps.particles[0].pos, sizeof(float) * 3u);
+            std::memcpy(outVel, ps.particles[0].vel, sizeof(float) * 3u);
+            return true;
+        }
+    }
+    return false;
+}
+
+bool RuntimeFxManager::GetLensFlareInfo(int32_t id, int32_t& outLensCount, bool& outHasGlowExpl, float& outFadeAlpha) const {
+    for (const auto& lf : lensFlares_) {
+        if (lf.id == id) {
+            outLensCount = lf.lensCount;
+            outHasGlowExpl = lf.glowExpl.has_value();
+            outFadeAlpha = lf.fadeAlpha;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool RuntimeFxManager::GetBlindInfo(int32_t id, FxBlindBlendType& outBlendType, float& outElapsedMs) const {
+    for (const auto& b : blinds_) {
+        if (b.id == id) {
+            outBlendType = b.blendType;
+            outElapsedMs = b.elapsedMs;
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace chrome::fx

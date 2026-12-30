@@ -1,0 +1,172 @@
+name: Build & Release Chrome64
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: 'Create a GitHub Release with the built ZIP archives'
+        type: boolean
+        default: false
+      release_tag:
+        description: 'Release tag (e.g. v0.9.0-beta) — used only if create_release is checked'
+        type: string
+        default: 'v0.9.0-beta'
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-x64:
+    runs-on: windows-latest
+    env:
+      SDL3_VERSION: '3.2.8'
+      ODE_VERSION: '0.16.6'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Eclipse Temurin JDK 21 (x64)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Set up MSVC x64 developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Ensure Ninja is available
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            choco install ninja -y --no-progress
+          }
+          ninja --version
+          cmake --version
+
+      - name: Download SDL3 ${{ env.SDL3_VERSION }} (VC devel)
+        shell: pwsh
+        run: |
+          $url = "https://github.com/libsdl-org/SDL/releases/download/release-$env:SDL3_VERSION/SDL3-devel-$env:SDL3_VERSION-VC.zip"
+          curl.exe -fSL $url -o sdl3.zip
+          Expand-Archive -Path sdl3.zip -DestinationPath third_party -Force
+          Remove-Item sdl3.zip
+          if (-not (Test-Path "third_party/SDL3-$env:SDL3_VERSION/cmake")) {
+            throw "Expected third_party/SDL3-$env:SDL3_VERSION/cmake not found after extraction"
+          }
+
+      - name: Download ODE ${{ env.ODE_VERSION }} sources
+        shell: pwsh
+        run: |
+          $url = "https://bitbucket.org/odedevs/ode/downloads/ode-$env:ODE_VERSION.tar.gz"
+          curl.exe -fSL $url -o ode.tar.gz
+          tar -xzf ode.tar.gz -C third_party
+          Remove-Item ode.tar.gz
+          Move-Item -Path "third_party/ode-$env:ODE_VERSION" -Destination "third_party/ode"
+          if (-not (Test-Path "third_party/ode/CMakeLists.txt")) {
+            throw "Expected third_party/ode/CMakeLists.txt not found after extraction"
+          }
+
+      - name: Configure CMake (Release x64)
+        shell: pwsh
+        run: |
+          cmake -S . -B build -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+
+      - name: Build Chrome64.exe
+        shell: pwsh
+        run: |
+          cmake --build build --target Chrome64
+
+      - name: Stage copy-paste release packages (with & without bundled jre64)
+        id: package
+        shell: pwsh
+        run: |
+          $tag = ""
+          if ($env:GITHUB_REF_TYPE -eq "tag") {
+            $tag = $env:GITHUB_REF_NAME
+          } elseif ("${{ inputs.create_release }}" -eq "true" -and "${{ inputs.release_tag }}") {
+            $tag = "${{ inputs.release_tag }}"
+          }
+          $suffix = if ($tag) { "-$tag" } else { "" }
+
+          # 1. Minimal copy-paste package (no JRE, ~3 MB)
+          $noJreDir = "dist/Chrome64-no-jre"
+          New-Item -ItemType Directory -Path $noJreDir -Force | Out-Null
+          Copy-Item "build/Chrome64.exe" "$noJreDir/"
+          Copy-Item "build/SDL3.dll" "$noJreDir/"
+          Copy-Item "README_PLAYER.txt" "$noJreDir/"
+          Copy-Item "THIRD_PARTY_LICENSES.txt" "$noJreDir/"
+
+          # 2. Full plug-and-play copy-paste package (with stripped minimal 64-bit OpenJDK 21 jre64/)
+          $fullDir = "dist/Chrome64-full"
+          Copy-Item -Recurse -Force $noJreDir $fullDir
+          & "$env:JAVA_HOME/bin/jlink.exe" `
+            --add-modules java.base,java.desktop `
+            --strip-debug `
+            --no-man-pages `
+            --no-header-files `
+            --compress=zip-6 `
+            --output "$fullDir/jre64"
+          if ($LASTEXITCODE -ne 0) {
+            throw "jlink failed with exit code $LASTEXITCODE"
+          }
+          if (-not (Test-Path "$fullDir/jre64/bin/server/jvm.dll")) {
+            throw "Expected bundled jre64/bin/server/jvm.dll not found!"
+          }
+
+          $fullZip = "dist/Chrome64$suffix-win64.zip"
+          $noJreZip = "dist/Chrome64$suffix-win64-no-jre.zip"
+          Compress-Archive -Path "$fullDir/*" -DestinationPath $fullZip -CompressionLevel Optimal -Force
+          Compress-Archive -Path "$noJreDir/*" -DestinationPath $noJreZip -CompressionLevel Optimal -Force
+
+          Write-Host "Built archives:"
+          Get-Item $fullZip, $noJreZip | Select-Object Name, Length | Format-Table -AutoSize
+
+          "full_zip=$fullZip" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "no_jre_zip=$noJreZip" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "release_tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Chrome64-win64-release
+          path: |
+            ${{ steps.package.outputs.full_zip }}
+            ${{ steps.package.outputs.no_jre_zip }}
+          if-no-files-found: error
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.create_release == true)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.package.outputs.release_tag }}
+          name: Chrome64 ${{ steps.package.outputs.release_tag }}
+          generate_release_notes: true
+          body: |
+            ## Chrome64 ${{ steps.package.outputs.release_tag }} (Windows x64)
+
+            ### Quick Install (Copy & Paste)
+            1. Download **`Chrome64-${{ steps.package.outputs.release_tag }}-win64.zip`** *(recommended — includes bundled 64-bit Java 21 runtime `jre64\`, no Java installation required)*.
+               - *(Optional)* Download the smaller **`-no-jre.zip`** if you already have a 64-bit JDK/JRE 21 installed.
+            2. Extract all files directly into your original **Chrome (2003)** installation folder (next to `game.ini`, `code.pak`, and `Data\`).
+            3. Run **`Chrome64.exe`**.
+
+            ### Controls
+            - **`F11`** — Toggle Classic DX8 1:1 vs Dynamic Vulkan lighting + Graphics Studio overlay
+            - **`F12`** — Screenshot (`captures\`)
+            - **`Alt + Enter`** — Fullscreen / Windowed
+            - **`F5` / `F8`** — QuickSave / QuickLoad
+
+            > Requires a legal copy of *Chrome (2003)*, a Vulkan-capable GPU, and [Visual C++ 2015–2022 Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe).
+          files: |
+            ${{ steps.package.outputs.full_zip }}
+            ${{ steps.package.outputs.no_jre_zip }}
