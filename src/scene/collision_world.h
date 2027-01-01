@@ -29,8 +29,9 @@ struct CollisionMeshInstance {
     uint32_t object_id = 0;
     bool is_tree = false;
     bool enabled = true;
-    bool blocks_move = true;  // EFlags._BLOCK_MOVE (0x0020)
-    bool blocks_trace = true; // EFlags._BLOCK_TRACE (0x0008)
+    bool blocks_move = true;        // EFlags._BLOCK_MOVE (0x0020)
+    bool blocks_trace = true;       // EFlags._BLOCK_TRACE (0x0008)
+    bool blocks_fx_particle = true; // EFlags._FXPARTICLE_COLLISION (0x2000) — SRC: ChromeEngine2.c:177992, JavaChromeEngine/Enums/EFlags.java:63
     uint32_t collision_mesh_index = 0;
     float world_matrix[16] = {
         1.0f, 0.0f, 0.0f, 0.0f,
@@ -83,20 +84,25 @@ struct RuntimeCollisionWorld {
                      uint32_t meshIndex,
                      const float worldMatrix[16],
                      bool blocksMove = true,
-                     bool blocksTrace = true);
+                     bool blocksTrace = true,
+                     bool blocksFxParticle = true);
 
     void BuildSpatialGrid(float cellSize = 1000.0f);
 
     bool Empty() const { return instances.empty(); }
 
     // Equivalent of FUN_10025d90 -> FUN_10208fb0 -> FUN_102085e0 + animated meshes (FUN_10025d90:28290-28460)
+    // When onlyObjectId != 0, collects triangles solely from that ControlObject (FUN_1017eb30:189201).
+    // When onlyInstanceIndex >= 0, collects triangles solely from that collision instance (e.g. static .map mesh linked via ParticleTraceLinkToObject).
     void CollectTrianglesInAabb(const Vec3& minPt,
                                 const Vec3& maxPt,
                                 std::vector<WorldTriangle>& outTris,
                                 uint32_t excludeObjectId = 0,
                                 bool includeObjects = true,
                                 bool includeTrees = true,
-                                const ElementMatrixProvider& elemMatProvider = nullptr) const;
+                                const ElementMatrixProvider& elemMatProvider = nullptr,
+                                uint32_t onlyObjectId = 0,
+                                int32_t onlyInstanceIndex = -1) const;
 
     // Dynamic updates for interactive objects (RE-011: doors, gates, lifts, barriers)
     int32_t FindInstanceByObjectId(uint32_t objectId) const;
@@ -104,7 +110,8 @@ struct RuntimeCollisionWorld {
     bool SetInstanceTransform(uint32_t instanceIndex, const float worldMatrix[16]);
 
     // Equivalent of FUN_102083d0 -> FUN_10207ee0 -> FUN_10208210 (and TraceObjectsExclude when excludeObjectId != 0)
-    // SRC: ChromeEngine2.c:19301 (FUN_100105d0 pre-filters candidates by flags before accepting bestT)
+    // SRC: ChromeEngine2.c:19301 (FUN_100105d0 pre-filters candidates by flags before accepting bestT),
+    //      177992 (CFXParticleObject::Update sets EFlags._FXPARTICLE_COLLISION = 0x2000 -> mask 0x2009)
     bool Raycast(const Vec3& start,
                  const Vec3& end,
                  Vec3& outHitPoint,
@@ -118,7 +125,9 @@ struct RuntimeCollisionWorld {
                  RaycastTargetFilter targetFilter = RaycastTargetFilter::All,
                  int16_t* outSurfaceId = nullptr,
                  uint16_t* outSurfaceFlags = nullptr,
-                 const std::function<bool(uint32_t objectId)>& objectFilter = nullptr) const;
+                 const std::function<bool(uint32_t objectId)>& objectFilter = nullptr,
+                 bool requireFxParticleCollision = false,
+                 int32_t* outInstanceIndex = nullptr) const;
 };
 
 } // namespace chrome::scene

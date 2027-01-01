@@ -447,11 +447,13 @@ bool CGame::Tick() {
 }
 
 void CGame::RequestScreenshot(const std::string& customFileName) {
-    // SRC: ChromeEngine2.c:238982-239000, 239290-239560 (CGame::Render -> FUN_101d01c0)
+    // SRC: ChromeEngine2.c:241617,241657 (LAB_101cee20 TakeScreenshot()V / LAB_101cee30 TakeScreenshot(String)V),
+    //      ChromeEngine2.c:238982-238995 (CGame+0x792/+0x793 -> FUN_101d01c0 full-res / FUN_101d03e0:239511 512x256 thumbnail)
     if (dedicatedServer_ || !vkRenderer_.IsInitialized()) {
         return;
     }
     screenshotPending_ = true;
+    screenshotScaleThumbnail_ = !customFileName.empty();
     pendingScreenshotPath_ = customFileName;
     vkRenderer_.RequestNextFrameCapture();
     AppendDiagnosticLog("Screenshot requested (swapchainSupportsTransferSrc=" +
@@ -537,8 +539,10 @@ void CGame::SavePendingScreenshot() {
     }
 
     const std::string customName = std::move(pendingScreenshotPath_);
+    const bool scaleThumbnail = screenshotScaleThumbnail_;
     pendingScreenshotPath_.clear();
     screenshotPending_ = false;
+    screenshotScaleThumbnail_ = false;
 
     if (!gotPixels) {
         return;
@@ -549,6 +553,29 @@ void CGame::SavePendingScreenshot() {
     std::transform(ext.begin(), ext.end(), ext.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     if (ext == ".tga") {
+        // SRC: ChromeEngine2.c:239453-239520 (FUN_101d03e0: TakeScreenshot(String) scales to 512x256 via ScaleImage:209699-209770)
+        uint32_t outW = cw;
+        uint32_t outH = ch;
+        const uint8_t* srcRgba = rgba.data();
+        std::vector<uint8_t> scaledRgba;
+        if (scaleThumbnail && cw > 0 && ch > 0 && (cw != 512u || ch != 256u)) {
+            outW = 512u; // 0x200 (SRC: ChromeEngine2.c:239511 FUN_101d03e0 ScaleImage)
+            outH = 256u; // 0x100 (SRC: ChromeEngine2.c:239511 FUN_101d03e0 ScaleImage)
+            scaledRgba.resize(static_cast<size_t>(outW) * outH * 4u);
+            for (uint32_t y = 0; y < outH; ++y) {
+                const uint32_t sy = std::min(ch - 1u, static_cast<uint32_t>((static_cast<uint64_t>(y) * ch) / outH));
+                for (uint32_t x = 0; x < outW; ++x) {
+                    const uint32_t sx = std::min(cw - 1u, static_cast<uint32_t>((static_cast<uint64_t>(x) * cw) / outW));
+                    const size_t sIdx = (static_cast<size_t>(sy) * cw + sx) * 4u;
+                    const size_t dIdx = (static_cast<size_t>(y) * outW + x) * 4u;
+                    scaledRgba[dIdx + 0] = rgba[sIdx + 0];
+                    scaledRgba[dIdx + 1] = rgba[sIdx + 1];
+                    scaledRgba[dIdx + 2] = rgba[sIdx + 2];
+                    scaledRgba[dIdx + 3] = rgba[sIdx + 3];
+                }
+            }
+            srcRgba = scaledRgba.data();
+        }
         // SRC: ChromeEngine2.c:209648-209695 (SaveImage: 18-byte uncompressed 32-bit top-down TGA, header[2]=2, header[16]=0x20, header[17]=0x20)
         std::error_code ec;
         if (outPath.has_parent_path()) {
@@ -556,26 +583,27 @@ void CGame::SavePendingScreenshot() {
         }
         uint8_t tgaHeader[18] = {};
         tgaHeader[2] = 2u;
-        tgaHeader[12] = static_cast<uint8_t>(cw & 0xFFu);
-        tgaHeader[13] = static_cast<uint8_t>((cw >> 8) & 0xFFu);
-        tgaHeader[14] = static_cast<uint8_t>(ch & 0xFFu);
-        tgaHeader[15] = static_cast<uint8_t>((ch >> 8) & 0xFFu);
+        tgaHeader[12] = static_cast<uint8_t>(outW & 0xFFu);
+        tgaHeader[13] = static_cast<uint8_t>((outW >> 8) & 0xFFu);
+        tgaHeader[14] = static_cast<uint8_t>(outH & 0xFFu);
+        tgaHeader[15] = static_cast<uint8_t>((outH >> 8) & 0xFFu);
         tgaHeader[16] = 0x20u;
         tgaHeader[17] = 0x20u;
-        std::vector<uint8_t> bgra(static_cast<size_t>(cw) * ch * 4u);
-        for (size_t i = 0; i < static_cast<size_t>(cw) * ch; ++i) {
-            bgra[i * 4 + 0] = rgba[i * 4 + 2];
-            bgra[i * 4 + 1] = rgba[i * 4 + 1];
-            bgra[i * 4 + 2] = rgba[i * 4 + 0];
-            bgra[i * 4 + 3] = rgba[i * 4 + 3];
+        const size_t outPixels = static_cast<size_t>(outW) * outH;
+        std::vector<uint8_t> bgra(outPixels * 4u);
+        for (size_t i = 0; i < outPixels; ++i) {
+            bgra[i * 4 + 0] = srcRgba[i * 4 + 2];
+            bgra[i * 4 + 1] = srcRgba[i * 4 + 1];
+            bgra[i * 4 + 2] = srcRgba[i * 4 + 0];
+            bgra[i * 4 + 3] = srcRgba[i * 4 + 3];
         }
         if (FILE* f = std::fopen(outPath.string().c_str(), "wb")) {
             std::fwrite(tgaHeader, 1, sizeof(tgaHeader), f);
             std::fwrite(bgra.data(), 1, bgra.size(), f);
             std::fclose(f);
-            WriteScreenshotSidecar(outPath, cw, ch);
+            WriteScreenshotSidecar(outPath, outW, outH);
             AppendDiagnosticLog("Saved TGA screenshot: " + outPath.string() +
-                                " (" + std::to_string(cw) + "x" + std::to_string(ch) + ")");
+                                " (" + std::to_string(outW) + "x" + std::to_string(outH) + ")");
         } else {
             AppendDiagnosticLog("Failed to open TGA screenshot for writing: " + outPath.string());
         }
@@ -730,7 +758,8 @@ void CGame::WriteScreenshotSidecar(const std::filesystem::path& imagePath,
         nearby.reserve(active3DMod->controlObjectIds.size());
         for (uint32_t objH : active3DMod->controlObjectIds) {
             const auto* mo = g_jniBridge->FindMeshObject(objH);
-            if (!mo || mo->deletedInEngine || !mo->activeOnModule || !mo->renderingEnabled) {
+            // SRC: ChromeEngine2.c:20452-20469 (FUN_1001abe0), 55321-55333 (FUN_10058c70)
+            if (!mo || mo->deletedInEngine || !mo->renderingEnabled || !g_jniBridge->IsControlObjectActiveForRender(*mo)) {
                 continue;
             }
             const float dx = mo->worldPos[0] - snap.camPos[0];

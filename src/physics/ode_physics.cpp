@@ -537,6 +537,14 @@ void RuntimeOdeGravityWalk::SetDesiredVelocityChrome(const float velChrome[3], f
     }
 }
 
+void RuntimeOdeGravityWalk::SetMaxFallSpeedChrome(const float maxFallSpeedChrome[3]) {
+    // SRC: ChromeEngine2.c:113858-113863 (FUN_100f8da0: stores maxFallSpeed at +0x54..+0x5c)
+    if (!maxFallSpeedChrome) return;
+    maxFallSpeedChrome_[0] = maxFallSpeedChrome[0];
+    maxFallSpeedChrome_[1] = maxFallSpeedChrome[1];
+    maxFallSpeedChrome_[2] = maxFallSpeedChrome[2];
+}
+
 void RuntimeOdeGravityWalk::TriggerJumpChrome(const float jumpVelChrome[3]) {
     // SRC: ChromeEngine2.c:113880-113890 (FUN_100f8de0: pure jump vector + EnableAfterInputImpulse + forceAirFlag=1)
     if (moveBlockedBySlope_) {
@@ -690,33 +698,36 @@ void RuntimeOdeGravityWalk::PreSolve(float dtSec) {
                              desiredVelChrome_[1] * desiredVelChrome_[1] +
                              desiredVelChrome_[2] * desiredVelChrome_[2]) > 1e-4f;
 
+    // SRC: ChromeEngine2.dll:0x100F5FA6-0x100F60F9 (CODEGravityWalk::Update jump velocity integration),
+    //      ChromeEngine2.c:112921-112937 (FUN_100f5db0 identical gravityStep + dt*jumpSpeed.y formula),
+    //      JavaChromeGame/Player/Player.java:257,4303,4376 (JUMP_STRENGTH=1690 * 1.25 = 2112.5, fMass=115)
     if (hasJumpPending_) {
-        if (!moveBlockedBySlope_) {
-            const float targetV[3] = {
-                (desiredVelChrome_[0] + pendingJumpVelChrome_[0]) * kChromeToOdeScale,
-                pendingJumpVelChrome_[1] * kChromeToOdeScale,
-                (desiredVelChrome_[2] + pendingJumpVelChrome_[2]) * kChromeToOdeScale
-            };
-            const float zero[3] = {0.0f, 0.0f, 0.0f};
-            world_.SetBodyLinearVelOde(playerBodyHandle_, zero);
-            const float force[3] = {
-                (bodyMass * targetV[0]) / dtSec,
-                (bodyMass * targetV[1]) / dtSec,
-                (bodyMass * targetV[2]) / dtSec
-            };
-            world_.AddBodyForceOde(playerBodyHandle_, force, true);
-            const float fSq = force[0] * force[0] + force[1] * force[1] + force[2] * force[2];
-            if (fSq > 1e-5f) {
-                const float invF = 1.0f / std::sqrt(fSq);
-                fd[0] = force[0] * invF;
-                fd[1] = force[1] * invF;
-                fd[2] = force[2] * invF;
+        if (blockMoveTimer_ == 0.0f) {
+            const float gravity = coMass_ * -10.0f;
+            const float gravityStep = gravity * dtSec;
+            pendingJumpVelChrome_[1] += gravityStep;
+            if (pendingJumpVelChrome_[1] < maxFallSpeedChrome_[1]) {
+                pendingJumpVelChrome_[1] = maxFallSpeedChrome_[1];
             }
+            const float dispX = dtSec * pendingJumpVelChrome_[0];
+            const float dispY = gravityStep + dtSec * pendingJumpVelChrome_[1];
+            const float dispZ = dtSec * pendingJumpVelChrome_[2];
+            const float invDt = 1.0f / dtSec;
+            curVel[1] = 0.0f;
+            curVel[0] += (dispX * invDt) * kChromeToOdeScale;
+            curVel[1] += (dispY * invDt) * kChromeToOdeScale;
+            curVel[2] += (dispZ * invDt) * kChromeToOdeScale;
+            world_.SetBodyLinearVelOde(playerBodyHandle_, curVel);
+            pendingJumpVelChrome_[0] = 0.0f;
+            pendingJumpVelChrome_[1] = 0.0f;
+            pendingJumpVelChrome_[2] = 0.0f;
             jumpingInAir_ = true;
             onGround_ = false;
         }
         hasJumpPending_ = false;
-    } else if (!moveBlockedBySlope_ && (hasDesired || !gravMode)) {
+    }
+
+    if (!moveBlockedBySlope_ && (hasDesired || !gravMode)) {
         float targetVx = desiredVelChrome_[0] * kChromeToOdeScale;
         float targetVz = desiredVelChrome_[2] * kChromeToOdeScale;
         if (onGround_ && walkAccelChrome_ > 0.0f) {

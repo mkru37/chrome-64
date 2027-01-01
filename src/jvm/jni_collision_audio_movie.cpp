@@ -1607,7 +1607,8 @@ void JNICALL JniCoTakeDamage6(JNIEnv* env, jobject thiz, jfloat dmg, jfloat armo
     JniCoTakeDamage7(env, thiz, dmg, armorDmg, attacker, pos, dir, dmgType, -1);
 }
 
-// ControlObject 3D attached sound (SRC: RE-027 §4.4)
+// ControlObject 3D attached sound (SRC: ChromeEngine2.c:57475-57575 FUN_1005fe50/ff30,
+// Original/ChromeEngine2.dll:0x1005d410-0x1005d6a0, 0x101c0600-0x101c06e6)
 jint JNICALL JniCoAttachSound3(JNIEnv* env, jobject thiz, jstring jname, jfloat minDist, jfloat maxDist) {
     auto* b = RuntimeJniBridge::ActiveInstance();
     if (!b || !thiz) return 0;
@@ -1615,12 +1616,18 @@ jint JNICALL JniCoAttachSound3(JNIEnv* env, jobject thiz, jstring jname, jfloat 
     if (!co) return 0;
     auto inst = std::make_unique<RuntimeSoundInstance>();
     inst->ownerObjectHandle = co->handleId;
+    inst->ownerModuleHandle = co->ownerModuleHandle;
     inst->soundName = JStringToStd(env, jname);
-    inst->minDist = (minDist > 0.0f) ? minDist : b->defaultSoundMinDist_;
-    inst->maxDist = (maxDist > 0.0f) ? maxDist : b->defaultSoundMaxDist_;
+    // Pass negative ranges through so RuntimeAudioEngine resolves sounds.ini templates before defaults
+    // SRC: Original/ChromeEngine2.dll:0x101c0600-0x101c06e6 (CSoundMixerDS3D::CreateSoundInstance)
+    inst->minDist = minDist;
+    inst->maxDist = maxDist;
     inst->loop = true;
     if (auto* ae = b->AudioEngine()) {
-        inst->audioEngineVoiceId = ae->AttachSound3D(inst->soundName, co->worldPos, true, 1.0f, inst->minDist, inst->maxDist);
+        inst->audioEngineVoiceId = ae->AttachSound3D(inst->soundName, co->worldPos, true, 1.0f, minDist, maxDist);
+        if (inst->audioEngineVoiceId <= 0) {
+            return 0;
+        }
     }
     return static_cast<jint>(b->RegisterSoundInstance(std::move(inst)));
 }
@@ -1630,24 +1637,49 @@ jint JNICALL JniCoAttachSound1(JNIEnv* env, jobject thiz, jstring jname) {
 }
 
 void JNICALL JniCoAttachOneShot3(JNIEnv* env, jobject thiz, jstring jname, jfloat minDist, jfloat maxDist) {
+    // SRC: ChromeEngine2.c:57523-57575 (FUN_1005ff30: managed non-looping attached sound without 0x80000000),
+    //      JavaChromeEngine/ControlObject.java:806-812
     auto* b = RuntimeJniBridge::ActiveInstance();
     if (!b || !thiz) return;
     auto* co = b->FindControlObject(b->ReadThisIdFromJava(thiz));
     if (!co) return;
     if (auto* ae = b->AudioEngine()) {
-        ae->PlaySound3D(JStringToStd(env, jname), co->worldPos, 1.0f,
-                        (minDist > 0.0f) ? minDist : b->defaultSoundMinDist_,
-                        (maxDist > 0.0f) ? maxDist : b->defaultSoundMaxDist_);
+        const std::string name = JStringToStd(env, jname);
+        const int32_t voiceId = ae->AttachSound3D(name, co->worldPos, false, 1.0f, minDist, maxDist, false);
+        if (voiceId > 0) {
+            auto inst = std::make_unique<RuntimeSoundInstance>();
+            inst->ownerObjectHandle = co->handleId;
+            inst->ownerModuleHandle = co->ownerModuleHandle;
+            inst->audioEngineVoiceId = voiceId;
+            inst->soundName = name;
+            inst->minDist = minDist;
+            inst->maxDist = maxDist;
+            inst->loop = false;
+            (void)b->RegisterSoundInstance(std::move(inst));
+        }
     }
 }
 
 void JNICALL JniCoAttachOneShot2(JNIEnv* env, jobject thiz, jstring jname, jfloat vol) {
+    // SRC: ChromeEngine2.c:57475-57521 (FUN_1005fe50: managed non-looping attached sound without 0x80000000),
+    //      Original/ChromeEngine2.dll:0x1005d5a0-0x1005d62b
     auto* b = RuntimeJniBridge::ActiveInstance();
     if (!b || !thiz) return;
     auto* co = b->FindControlObject(b->ReadThisIdFromJava(thiz));
     if (!co) return;
     if (auto* ae = b->AudioEngine()) {
-        ae->PlaySound3D(JStringToStd(env, jname), co->worldPos, vol, b->defaultSoundMinDist_, b->defaultSoundMaxDist_);
+        const std::string name = JStringToStd(env, jname);
+        const int32_t voiceId = ae->AttachSound3D(name, co->worldPos, false, vol, -1.0f, -1.0f, false);
+        if (voiceId > 0) {
+            auto inst = std::make_unique<RuntimeSoundInstance>();
+            inst->ownerObjectHandle = co->handleId;
+            inst->ownerModuleHandle = co->ownerModuleHandle;
+            inst->audioEngineVoiceId = voiceId;
+            inst->soundName = name;
+            inst->volume = vol;
+            inst->loop = false;
+            (void)b->RegisterSoundInstance(std::move(inst));
+        }
     }
 }
 
@@ -1725,16 +1757,45 @@ void JNICALL JniCoDetachAllSounds(JNIEnv*, jobject thiz) {
 // SRC: ChromeEngine2.c:235620-236100 (FUN_101ca6f0), RE-019/RE-020/RE-027
 // ============================================================================
 
+// SRC: ChromeEngine2.c:235449-235461 (FUN_101ca360: _stricmp "NoSound"->0, "DS3D"->3, "A3D"->4),
+//      235542-235548 (FUN_101ca560: 3->"DS3D", 4->"A3D", else "NoSound"),
+//      JavaChromeEngine/Enums/ESoundAPI.java (0=NO_SOUND, 3=DSOUND3D, 4=AUREAL3D)
+std::string AudioApiIntToString(int32_t api) {
+    if (api == 3) return "DS3D";
+    if (api == 4) return "A3D";
+    return "NoSound";
+}
+
+bool EqualsAsciiIgnoreCase(std::string_view a, std::string_view b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(a[i])) !=
+            std::tolower(static_cast<unsigned char>(b[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+int32_t AudioApiStringToInt(std::string_view api) {
+    if (EqualsAsciiIgnoreCase(api, "NoSound")) return 0;
+    if (EqualsAsciiIgnoreCase(api, "DS3D")) return 3;
+    if (EqualsAsciiIgnoreCase(api, "A3D")) return 4;
+    // Fallback to FUN_101ca140 default (3 = DS3D) when AudioSettings.scr omits or uses an alias
+    return 3;
+}
+
 void SyncAudioSettingsToEngine(RuntimeJniBridge& b) {
     if (auto* ae = b.AudioEngine()) {
         chrome::script::RuntimeAudioSettings s = ae->Settings();
-        // SRC: ChromeEngine2.c:235586-235613 (FUN_101ca670/6a0/6d0: integer slider 0..10 * 0.1f)
+        // SRC: ChromeEngine2.c:235349-235613 (FUN_101ca1c0, FUN_101ca670/6a0/6d0: integer slider 0..10 * 0.1f)
+        s.api = AudioApiIntToString(b.appliedAudioApi_);
         s.fx_volume = std::clamp(b.audioFxVolume_, 0, 10);
         s.wave_volume = std::clamp(b.audioWaveVolume_, 0, 10);
         s.cd_volume = std::clamp(b.audioCdVolume_, 0, 10);
-        s.mix_frequency = b.audioMixFreq_;
-        s.channels = b.audioChannels_;
-        s.use_eax = b.audioUseEax_;
+        s.mix_frequency = b.appliedAudioMixFreq_;
+        s.channels = b.appliedAudioChannels_;
+        s.use_eax = b.appliedAudioUseEax_;
         s.extra_sounds_01 = b.audioExtraSounds01_;
         ae->ApplySettings(s);
     }
@@ -1773,37 +1834,66 @@ void JNICALL JniAudioStopMusic(JNIEnv*, jobject) {
     }
 }
 
-void JNICALL JniAudioPlaySoundS(JNIEnv* env, jobject, jstring jname) {
+void JNICALL JniAudioPlaySoundS(JNIEnv* env, jobject thiz, jstring jname) {
+    // SRC: Original/ChromeEngine2.dll:0x100bd660-0x100bd7bc (GameObject::PlaySound(String):
+    //      if ControlObject (0x4000) -> 3D at worldPos with sounds.ini ranges; else 2D at listener)
     if (auto* b = RuntimeJniBridge::ActiveInstance(); b && b->AudioEngine()) {
-        b->AudioEngine()->PlaySound2D(JStringToStd(env, jname), 1.0f);
+        const std::string name = JStringToStd(env, jname);
+        if (thiz) {
+            if (auto* co = b->FindControlObject(b->ReadThisIdFromJava(thiz))) {
+                b->AudioEngine()->PlaySound3D(name, co->worldPos, 1.0f, -1.0f, -1.0f);
+                return;
+            }
+        }
+        b->AudioEngine()->PlaySound2D(name, 1.0f);
     }
 }
 
-void JNICALL JniAudioPlaySoundSF(JNIEnv* env, jobject, jstring jname, jfloat vol) {
+void JNICALL JniAudioPlaySoundSF(JNIEnv* env, jobject thiz, jstring jname, jfloat vol) {
+    // SRC: Original/ChromeEngine2.dll:0x100bd960-0x100bda62 (GameObject::PlaySound(String, float):
+    //      if ControlObject (0x4000) -> 3D at worldPos with vol; else 2D at listener with vol)
     if (auto* b = RuntimeJniBridge::ActiveInstance(); b && b->AudioEngine()) {
-        b->AudioEngine()->PlaySound2D(JStringToStd(env, jname), vol);
+        const std::string name = JStringToStd(env, jname);
+        if (thiz) {
+            if (auto* co = b->FindControlObject(b->ReadThisIdFromJava(thiz))) {
+                b->AudioEngine()->PlaySound3D(name, co->worldPos, vol, -1.0f, -1.0f);
+                return;
+            }
+        }
+        b->AudioEngine()->PlaySound2D(name, vol);
     }
 }
 
-void JNICALL JniAudioPlaySoundSFF(JNIEnv* env, jobject, jstring jname, jfloat vol, jfloat /*pan*/) {
+void JNICALL JniAudioPlaySoundSFF(JNIEnv* env, jobject thiz, jstring jname, jfloat fMin, jfloat fMax) {
+    // SRC: JavaChromeEngine/GameObject.java:2704 (PlaySound(String sSoundName, float fMin, float fMax)),
+    //      Original/ChromeEngine2.dll:0x100bd850-0x100bd950 (if ControlObject -> 3D at worldPos; else at listener)
     if (auto* b = RuntimeJniBridge::ActiveInstance(); b && b->AudioEngine()) {
-        b->AudioEngine()->PlaySound2D(JStringToStd(env, jname), vol);
+        const std::string name = JStringToStd(env, jname);
+        if (thiz) {
+            if (auto* co = b->FindControlObject(b->ReadThisIdFromJava(thiz))) {
+                b->AudioEngine()->PlaySound3D(name, co->worldPos, 1.0f, fMin, fMax);
+                return;
+            }
+        }
+        b->AudioEngine()->PlaySound2D(name, 1.0f);
     }
 }
 
 void JNICALL JniAudioPlaySoundSV(JNIEnv* env, jobject, jstring jname, jobject posObj) {
+    // SRC: Original/ChromeEngine2.dll:0x100bda70-0x100bdb1f (PlaySound(String, Vector) uses sounds.ini template ranges)
     if (auto* b = RuntimeJniBridge::ActiveInstance(); b && b->AudioEngine()) {
         float p[3]{};
         b->ReadJavaVector(posObj, p);
-        b->AudioEngine()->PlaySound3D(JStringToStd(env, jname), p, 1.0f, b->defaultSoundMinDist_, b->defaultSoundMaxDist_);
+        b->AudioEngine()->PlaySound3D(JStringToStd(env, jname), p, 1.0f, -1.0f, -1.0f);
     }
 }
 
 void JNICALL JniAudioPlaySoundSFV(JNIEnv* env, jobject, jstring jname, jfloat vol, jobject posObj) {
+    // SRC: Original/ChromeEngine2.dll:0x100bdbf0-0x100bdcab (PlaySound(String, float, Vector) uses sounds.ini ranges)
     if (auto* b = RuntimeJniBridge::ActiveInstance(); b && b->AudioEngine()) {
         float p[3]{};
         b->ReadJavaVector(posObj, p);
-        b->AudioEngine()->PlaySound3D(JStringToStd(env, jname), p, vol, b->defaultSoundMinDist_, b->defaultSoundMaxDist_);
+        b->AudioEngine()->PlaySound3D(JStringToStd(env, jname), p, vol, -1.0f, -1.0f);
     }
 }
 
@@ -1815,26 +1905,49 @@ void JNICALL JniAudioPlaySoundSVFF(JNIEnv* env, jobject, jstring jname, jobject 
     }
 }
 
-jint JNICALL JniAudioPlayWave(JNIEnv* env, jobject, jstring jpath) {
+jint JNICALL JniAudioPlayWave(JNIEnv* env, jobject thiz, jstring jpath) {
+    // SRC: Original/ChromeEngine2.dll:0x100bdd40-0x100bdde2 (PlayWave -> CSoundMixer+0x08 WaveVolume, ownerModule +0x1c)
     auto* b = RuntimeJniBridge::ActiveInstance();
     if (!b) return 0;
     auto inst = std::make_unique<RuntimeSoundInstance>();
     inst->isWaveStream = true;
     inst->soundName = JStringToStd(env, jpath);
+    if (thiz) {
+        if (const auto* ownerMod = b->ResolveOwnerModule(b->FindObject(b->ReadThisIdFromJava(thiz)))) {
+            inst->ownerModuleHandle = ownerMod->handleId;
+        }
+    }
     if (auto* ae = b->AudioEngine()) {
-        inst->audioEngineVoiceId = ae->PlayWave(inst->soundName, chrome::audio::RuntimeWaveChannel::Sfx, 1, 0.0f);
+        inst->audioEngineVoiceId = ae->PlayWave(inst->soundName, chrome::audio::RuntimeWaveChannel::Wave, 1, 0.0f);
+        if (inst->audioEngineVoiceId <= 0) {
+            return 0;
+        }
     }
     return static_cast<jint>(b->RegisterSoundInstance(std::move(inst)));
 }
 
-jint JNICALL JniAudioPlayWaveFromPos(JNIEnv* env, jobject, jstring jpath, jlong pos) {
+jint JNICALL JniAudioPlayWaveFromPos(JNIEnv* env, jobject thiz, jstring jpath, jlong pos) {
+    // SRC: Original/ChromeEngine2.dll:0x100bdef0-0x100bdfa1 (PlayWaveFromPos -> Wave channel, ownerModule +0x1c)
     auto* b = RuntimeJniBridge::ActiveInstance();
     if (!b) return 0;
     auto inst = std::make_unique<RuntimeSoundInstance>();
     inst->isWaveStream = true;
     inst->soundName = JStringToStd(env, jpath);
+    if (thiz) {
+        if (const auto* ownerMod = b->ResolveOwnerModule(b->FindObject(b->ReadThisIdFromJava(thiz)))) {
+            inst->ownerModuleHandle = ownerMod->handleId;
+        }
+    }
     if (auto* ae = b->AudioEngine()) {
-        inst->audioEngineVoiceId = ae->PlayWaveFromPos(inst->soundName, static_cast<uint64_t>(std::max<jlong>(0, pos)));
+        inst->audioEngineVoiceId = ae->PlayWaveFromPos(
+            inst->soundName,
+            static_cast<uint64_t>(std::max<jlong>(0, pos)),
+            chrome::audio::RuntimeWaveChannel::Wave,
+            1,
+            0.0f);
+        if (inst->audioEngineVoiceId <= 0) {
+            return 0;
+        }
     }
     return static_cast<jint>(b->RegisterSoundInstance(std::move(inst)));
 }
@@ -1908,44 +2021,56 @@ jfloat JNICALL JniAudioGetWaveDurationS(JNIEnv* env, jobject, jstring jpath) {
 }
 
 jlong JNICALL JniAudioGetPlayingWavePos(JNIEnv*, jobject, jint waveHandle) {
+    // SRC: Original/ChromeEngine2.dll:0x100bde30-0x100bde69 (returns -1 when invalid/finished)
     auto* b = RuntimeJniBridge::ActiveInstance();
-    if (!b) return 0;
+    if (!b) return -1;
     if (auto* inst = b->FindSoundInstance(static_cast<uint32_t>(waveHandle))) {
-        if (auto* ae = b->AudioEngine(); ae && inst->audioEngineVoiceId > 0) {
+        if (auto* ae = b->AudioEngine(); ae && inst->audioEngineVoiceId > 0 && ae->IsPlayingWave(inst->audioEngineVoiceId)) {
             return static_cast<jlong>(ae->GetPlayingWavePos(inst->audioEngineVoiceId));
         }
     }
-    return 0;
+    return -1;
 }
 
-void JNICALL JniAudioSetPlayingWavePos(JNIEnv*, jobject, jint, jlong) {}
-jlong JNICALL JniAudioGetPlayingWaveLen(JNIEnv*, jobject, jint waveHandle) {
-    // SRC: JavaChromeEngine/GameObject.java:2789 (GetPlayingWaveLen(int iWaveID))
+void JNICALL JniAudioSetPlayingWavePos(JNIEnv*, jobject, jint waveHandle, jlong pos) {
+    // SRC: Original/ChromeEngine2.dll:0x100bdeb0-0x100bdee3 (SetPlayingWavePos -> stream->SetPos)
     auto* b = RuntimeJniBridge::ActiveInstance();
-    if (!b) return 0;
+    if (!b) return;
     if (auto* inst = b->FindSoundInstance(static_cast<uint32_t>(waveHandle))) {
         if (auto* ae = b->AudioEngine(); ae && inst->audioEngineVoiceId > 0) {
+            ae->SetPlayingWavePos(inst->audioEngineVoiceId, static_cast<uint64_t>(std::max<jlong>(0, pos)));
+        }
+    }
+}
+
+jlong JNICALL JniAudioGetPlayingWaveLen(JNIEnv*, jobject, jint waveHandle) {
+    // SRC: JavaChromeEngine/GameObject.java:2789, Original/ChromeEngine2.dll:0x100bddf0-0x100bde29 (returns -1 when invalid)
+    auto* b = RuntimeJniBridge::ActiveInstance();
+    if (!b) return -1;
+    if (auto* inst = b->FindSoundInstance(static_cast<uint32_t>(waveHandle))) {
+        if (auto* ae = b->AudioEngine(); ae && inst->audioEngineVoiceId > 0 && ae->IsPlayingWave(inst->audioEngineVoiceId)) {
             return static_cast<jlong>(ae->GetPlayingWaveLen(inst->audioEngineVoiceId));
         }
     }
-    return 0;
+    return -1;
 }
 
 jdouble JNICALL JniAudioGetPlayingWaveTimePos(JNIEnv*, jobject, jint waveHandle) {
+    // SRC: Original/ChromeEngine2.dll:0x100bde70-0x100bdea8 (returns -1.0 when invalid/finished)
     auto* b = RuntimeJniBridge::ActiveInstance();
-    if (!b) return 0.0;
+    if (!b) return -1.0;
     if (auto* inst = b->FindSoundInstance(static_cast<uint32_t>(waveHandle))) {
-        if (auto* ae = b->AudioEngine(); ae && inst->audioEngineVoiceId > 0) {
+        if (auto* ae = b->AudioEngine(); ae && inst->audioEngineVoiceId > 0 && ae->IsPlayingWave(inst->audioEngineVoiceId)) {
             return ae->GetPlayingWaveTimePos(inst->audioEngineVoiceId);
         }
     }
-    return 0.0;
+    return -1.0;
 }
 
 void JNICALL JniAudioDeleteAllSounds(JNIEnv*, jobject) {
-    if (auto* b = RuntimeJniBridge::ActiveInstance(); b && b->AudioEngine()) {
-        b->AudioEngine()->DetachAllSounds3D();
-        b->AudioEngine()->StopMusic();
+    // SRC: ChromeEngine2.c:230154-230180 (FUN_101c1d20), Original/ChromeEngine2.dll:0x100126e0-0x10012729
+    if (auto* b = RuntimeJniBridge::ActiveInstance()) {
+        b->DeleteAllSounds();
     }
 }
 
@@ -1974,33 +2099,53 @@ void JNICALL JniSetAudioCDVolumeStatic(JNIEnv*, jclass, jint v) {
 jint JNICALL JniGetAudioCDVolumeStatic(JNIEnv*, jclass) {
     auto* b = RuntimeJniBridge::ActiveInstance(); return b ? b->audioCdVolume_ : 7;
 }
+// SRC: ChromeEngine2.c:235300-235318 (FUN_101ca140 defaults: API=3, mixFreq=22050, channels=8)
 void JNICALL JniSetAudioAPI(JNIEnv*, jobject, jint v) { if (auto* b = RuntimeJniBridge::ActiveInstance()) b->audioApi_ = v; }
-jint JNICALL JniGetAudioAPI(JNIEnv*, jobject) { auto* b = RuntimeJniBridge::ActiveInstance(); return b ? b->audioApi_ : 0; }
+jint JNICALL JniGetAudioAPI(JNIEnv*, jobject) { auto* b = RuntimeJniBridge::ActiveInstance(); return b ? b->audioApi_ : 3; }
 void JNICALL JniSetAudioMixFreq(JNIEnv*, jobject, jint v) { if (auto* b = RuntimeJniBridge::ActiveInstance()) b->audioMixFreq_ = v; }
-jint JNICALL JniGetAudioMixFreq(JNIEnv*, jobject) { auto* b = RuntimeJniBridge::ActiveInstance(); return b ? b->audioMixFreq_ : 44100; }
+jint JNICALL JniGetAudioMixFreq(JNIEnv*, jobject) { auto* b = RuntimeJniBridge::ActiveInstance(); return b ? b->audioMixFreq_ : 22050; }
 void JNICALL JniSetAudioChannels(JNIEnv*, jobject, jint v) { if (auto* b = RuntimeJniBridge::ActiveInstance()) b->audioChannels_ = v; }
-jint JNICALL JniGetAudioChannels(JNIEnv*, jobject) { auto* b = RuntimeJniBridge::ActiveInstance(); return b ? b->audioChannels_ : 32; }
+jint JNICALL JniGetAudioChannels(JNIEnv*, jobject) { auto* b = RuntimeJniBridge::ActiveInstance(); return b ? b->audioChannels_ : 8; }
 void JNICALL JniAudioUseEAX(JNIEnv*, jobject, jboolean v) { if (auto* b = RuntimeJniBridge::ActiveInstance()) b->audioUseEax_ = (v == JNI_TRUE); }
 jboolean JNICALL JniIsAudioUsingEAX(JNIEnv*, jobject) { auto* b = RuntimeJniBridge::ActiveInstance(); return (b && b->audioUseEax_) ? JNI_TRUE : JNI_FALSE; }
 void JNICALL JniAudioSetExtra01(JNIEnv*, jobject, jboolean v) { if (auto* b = RuntimeJniBridge::ActiveInstance()) b->audioExtraSounds01_ = (v == JNI_TRUE); }
 jboolean JNICALL JniIsAudioExtra01(JNIEnv*, jobject) { auto* b = RuntimeJniBridge::ActiveInstance(); return (b && b->audioExtraSounds01_) ? JNI_TRUE : JNI_FALSE; }
 jboolean JNICALL JniApplyAudioSettings(JNIEnv*, jobject) {
-    if (auto* b = RuntimeJniBridge::ActiveInstance()) { SyncAudioSettingsToEngine(*b); return JNI_TRUE; }
+    // SRC: ChromeEngine2.c:235336-235409 (FUN_101ca1c0: returns true only when API/freq/channels/EAX changed)
+    if (auto* b = RuntimeJniBridge::ActiveInstance()) {
+        const bool reinitNeeded = (b->audioApi_ != b->appliedAudioApi_) ||
+                                  (b->audioMixFreq_ != b->appliedAudioMixFreq_) ||
+                                  (b->audioChannels_ != b->appliedAudioChannels_) ||
+                                  (b->audioUseEax_ != b->appliedAudioUseEax_);
+        b->appliedAudioApi_ = b->audioApi_;
+        b->appliedAudioMixFreq_ = b->audioMixFreq_;
+        b->appliedAudioChannels_ = b->audioChannels_;
+        b->appliedAudioUseEax_ = b->audioUseEax_;
+        SyncAudioSettingsToEngine(*b);
+        return reinitNeeded ? JNI_TRUE : JNI_FALSE;
+    }
     return JNI_FALSE;
 }
 void JNICALL JniSaveAudioSettings(JNIEnv* env, jobject, jstring jpath) {
+    // SRC: ChromeEngine2.c:235520-235578 (FUN_101ca560),
+    //      Original/ChromeEngine2.dll:0x101c7de4-0x101c7e29 (empty path -> "data/AudioSettings.scr")
     auto* b = RuntimeJniBridge::ActiveInstance();
     if (!b) return;
     chrome::script::RuntimeAudioSettings s{};
+    s.api = AudioApiIntToString(b->appliedAudioApi_);
     s.fx_volume = b->audioFxVolume_;
     s.wave_volume = b->audioWaveVolume_;
     s.cd_volume = b->audioCdVolume_;
-    s.mix_frequency = b->audioMixFreq_;
-    s.channels = b->audioChannels_;
-    s.use_eax = b->audioUseEax_;
+    s.mix_frequency = b->appliedAudioMixFreq_;
+    s.channels = b->appliedAudioChannels_;
+    s.use_eax = b->appliedAudioUseEax_;
     s.extra_sounds_01 = b->audioExtraSounds01_;
+    std::string relPath = JStringToStd(env, jpath);
+    if (relPath.empty()) {
+        relPath = "Data/AudioSettings.scr";
+    }
     std::string err;
-    chrome::script::SaveAudioSettings(b->ResolveGamePath(JStringToStd(env, jpath)), s, err);
+    chrome::script::SaveAudioSettings(b->ResolveGamePath(relPath), s, err);
 }
 jint JNICALL JniAudioSetSoundEnvStub(JNIEnv*, jobject, jint, jfloat) { CHROME_STUB("GameObject::SetSoundEnvironment"); return 0; }
 
@@ -2091,11 +2236,18 @@ void BuildEulerXyzBasisDeg(float rxDeg, float ryDeg, float rzDeg,
 uint32_t ResolveMovieTrackObjectHandle(RuntimeJniBridge& b,
                                        const RuntimeModule& mod,
                                        const chrome::level::RuntimeMovieObjectTrack& track) {
-    // SRC: ChromeEngine2.c:225482-225565 (FUN_101ba390: CMovieTrackObject::FindObject by object_id or name)
+    // SRC: ChromeEngine2.c:225482-225595 (FUN_101ba390: CMovieTrackObject::FindObject by object_id or name,
+    //      falling back to CMovieManager+0x370 virtual movie objects from chunk 0x167A)
     if (!track.by_name) {
         auto it = mod.mapObjectIdToHandle.find(static_cast<int32_t>(track.object_id));
         if (it != mod.mapObjectIdToHandle.end()) {
             return it->second;
+        }
+        for (uint32_t vh : mod.movieVirtualObjectIds) {
+            if (auto* co = b.FindControlObject(vh);
+                co && !co->deletedInEngine && co->uniqueId == static_cast<int32_t>(track.object_id)) {
+                return vh;
+            }
         }
         return 0;
     }
@@ -2103,6 +2255,12 @@ uint32_t ResolveMovieTrackObjectHandle(RuntimeJniBridge& b,
     for (uint32_t h : mod.controlObjectIds) {
         if (auto* co = b.FindControlObject(h); co && !co->deletedInEngine && ToLowerAscii(co->name) == needle) {
             return h;
+        }
+    }
+    // Fallback: movie-owned virtual objects (CMovieManager+0x370, ChromeEngine2.c:225546-225595)
+    for (uint32_t vh : mod.movieVirtualObjectIds) {
+        if (auto* co = b.FindControlObject(vh); co && !co->deletedInEngine && ToLowerAscii(co->name) == needle) {
+            return vh;
         }
     }
     return 0;
@@ -2417,12 +2575,56 @@ void EvaluateMovieTracksAtTime(RuntimeJniBridge& b,
                 }
             }
 
-            // 4b. FX keys (0x0050..0x005C; FUN_101ad830, FUN_101af610..affd0)
+            // 4b. FX keys (0x0050..0x005C; SRC: ChromeEngine2.c:214265-214280 FUN_101a7450,
+            //     214521-215005 6 FX key ctors, 214713 & 214822-214884 FUN_101a7d30/101a8310,
+            //     215256-215346 FX key names, 218574-218675 FUN_101ad830,
+            //     219479-219695 FUN_101af5b0..affd0, 180775-180785 CFXRainManager::StopRain)
+            // Note: ExecuteFX/ExecuteParticleSystem treat pos/normal as LOCAL space when attachObjHandle != 0
+            //       (M_world = M_parent * M_local, FUN_10162210 / FUN_101af5b0).
             if (!track.fx_keys.empty()) {
                 if (auto* fxMgr = b.EnsureModuleFxManager(mod)) {
                     for (const auto& fk : track.fx_keys) {
-                        if (!fk.fx_name.empty() && keyTriggered(fk.start_time)) {
-                            fxMgr->ExecuteFX(fk.fx_name, co->worldPos, co->basisUp, objH);
+                        if (fk.fx_name.empty() || !keyTriggered(fk.start_time)) continue;
+                        uint32_t targetObjH = objH;
+                        // SRC: ChromeEngine2.c:214713, 214822-214865 (FUN_101a7d30: -1 < linked_obj_id)
+                        if (fk.linked_obj_id > 0) {
+                            if (auto it = mod.mapObjectIdToHandle.find(fk.linked_obj_id);
+                                it != mod.mapObjectIdToHandle.end() && it->second != 0u) {
+                                targetObjH = it->second;
+                            }
+                        }
+                        float fxLocalUp[3] = {fk.up_vec[0], fk.up_vec[1], fk.up_vec[2]};
+                        const float upLen = std::sqrt(fxLocalUp[0] * fxLocalUp[0] + fxLocalUp[1] * fxLocalUp[1] + fxLocalUp[2] * fxLocalUp[2]);
+                        if (upLen > 1e-4f) {
+                            fxLocalUp[0] /= upLen; fxLocalUp[1] /= upLen; fxLocalUp[2] /= upLen;
+                        } else {
+                            fxLocalUp[0] = 0.0f; fxLocalUp[1] = 1.0f; fxLocalUp[2] = 0.0f;
+                        }
+                        const float* spawnPos = (targetObjH != 0u) ? fk.pos_offset : co->worldPos;
+                        const float* spawnNorm = (targetObjH != 0u) ? fxLocalUp : co->basisUp;
+                        switch (fk.fx_track_kind) {
+                        case 2: // 0x0050/0x0057: FX Sequence (CFXGlobalManager+0x1c, FUN_101af610)
+                            fxMgr->ExecuteFX(fk.fx_name, spawnPos, spawnNorm, targetObjH, -1, fk.element_name);
+                            break;
+                        case 3: // 0x0051/0x0058: FX Particle (CFXGlobalManager+0x34, FUN_101af820)
+                            fxMgr->ExecuteParticleSystem(fk.fx_name, spawnPos, spawnNorm,
+                                                         nullptr, nullptr, targetObjH, -1, fk.element_name);
+                            break;
+                        case 4: // 0x0052/0x0059: FX Trace (CFXGlobalManager+0x28, FUN_101afa30)
+                            fxMgr->ExecuteFXTrace(fk.fx_name, spawnPos, spawnNorm, targetObjH, -1, fk.element_name,
+                                                  nullptr, &mod.collisionWorld, &mod.terrainSampler);
+                            break;
+                        case 5: // 0x0054/0x005B: FX Rain (CFXGlobalManager+0x30, FUN_101affd0 / ChromeEngine2.c:180775-180785)
+                            fxMgr->StartRain(fk.fx_name);
+                            break;
+                        case 6: // 0x0055/0x005C: FX Blind (CFXGlobalManager+0x2c, FUN_101afe00)
+                            fxMgr->ExecuteFXBlind(fk.fx_name, 1.0f);
+                            break;
+                        case 7: // 0x0053/0x005A: FX Flare (CFXGlobalManager+0x38, FUN_101afc40)
+                            fxMgr->ExecuteFXLensFlare(fk.fx_name, spawnPos, targetObjH, -1, fk.element_name);
+                            break;
+                        default:
+                            break;
                         }
                     }
                 }
@@ -2430,14 +2632,19 @@ void EvaluateMovieTracksAtTime(RuntimeJniBridge& b,
         }
 
         // 5. Sound, Subtitle & .phn Lip-Sync keys (0x002A; FUN_101b9cf0 ChromeEngine2.c:225390-225418,
-        //    FUN_101aed70 ChromeEngine2.c:219189-219345, FUN_101acc20 ChromeEngine2.c:217871-218105)
+        //    FUN_101aed70 ChromeEngine2.c:219189-219345, FUN_101acc20 ChromeEngine2.c:217871-218105,
+        //    Original/ChromeEngine2.dll:0x101AA858-0x101AA8D8 CMKSoundTrack::SetFrame)
         bool hasActivePhonemeSound = false;
         char desiredLipDiafon = 'a';
+        char nextLipDiafon = '\0';
+        float lipElapsedSec = 0.0f;
+        float lipMorphAlpha = 1.0f;
         for (const auto& sk : track.sound_keys) {
             const int32_t subId = subtitleSeqCounter++;
             if (keyTriggered(sk.start_time)) {
                 if (auto* ae = b.AudioEngine(); ae && !sk.sound_path.empty()) {
-                    const int32_t waveId = ae->PlayWave(sk.sound_path, chrome::audio::RuntimeWaveChannel::Sfx, 1, 0.0f);
+                    // SRC: ChromeEngine2.c:230349, Original/ChromeEngine2.dll:0x101c340a/44fa (PlayWave -> WaveVolume)
+                    const int32_t waveId = ae->PlayWave(sk.sound_path, chrome::audio::RuntimeWaveChannel::Wave, 1, 0.0f);
                     if (waveId > 0) {
                         mod.movieState.activeWaveIds.push_back(waveId);
                     }
@@ -2461,12 +2668,23 @@ void EvaluateMovieTracksAtTime(RuntimeJniBridge& b,
                 const auto& phonemes = LoadMoviePhonemesCached(b, mod.movieState, sk.sound_path);
                 if (!phonemes.empty()) {
                     hasActivePhonemeSound = true;
-                    // SRC: ChromeEngine2.dll CMKSoundTrack::SetFrame (VA 0x101aa6f0, f32 16000.0 at 0x101aa833 / 0x102a2c28)
+                    // SRC: Original/ChromeEngine2.dll:0x101AA833 / 0x101AA858-0x101AA8D8 (CMKSoundTrack::SetFrame:
+                    //      16000 Hz samplePos; FUN_1007dd10 on last phoneme, FUN_1007de20 morph to next phoneme)
                     const int32_t samplePos = static_cast<int32_t>((curTimeSec - sk.start_time) * 16000.0f);
                     desiredLipDiafon = 'a';
-                    for (const auto& pe : phonemes) {
+                    nextLipDiafon = '\0';
+                    lipElapsedSec = 0.0f;
+                    lipMorphAlpha = 1.0f;
+                    for (size_t pi = 0; pi < phonemes.size(); ++pi) {
+                        const auto& pe = phonemes[pi];
                         if (samplePos >= pe.startSample && samplePos < pe.endSample) {
                             desiredLipDiafon = pe.diafon;
+                            lipElapsedSec = static_cast<float>(samplePos - pe.startSample) / 16000.0f;
+                            if (pi + 1 < phonemes.size() && pe.endSample > pe.startSample) {
+                                nextLipDiafon = phonemes[pi + 1].diafon;
+                                lipMorphAlpha = static_cast<float>(samplePos - pe.startSample) /
+                                                static_cast<float>(pe.endSample - pe.startSample);
+                            }
                             break;
                         }
                     }
@@ -2478,27 +2696,107 @@ void EvaluateMovieTracksAtTime(RuntimeJniBridge& b,
             auto lipIt = mod.movieState.activeLipDiafonByObject.find(objH);
             const char curDiafon = (lipIt != mod.movieState.activeLipDiafonByObject.end()) ? lipIt->second : '\0';
             if (hasActivePhonemeSound) {
-                if (curDiafon != desiredLipDiafon) {
-                    // SRC: ChromeEngine2.dll CMKSoundTrack::SetFrame (VA 0x101aa6f0: element "LIPS" at 0x102e7b0c,
-                    //      fps 30.0f at 0x101aa887/0x101aa8cb, morphTime 0.1f at 0x101aa95d),
-                    //      ChromeEngine2.c:218025 (FUN_1007dbd0 on DAT_102eb8b8="LIPS")
-                    b.PlayMeshAnimByNames(*mo, "LIPS", std::string(1, desiredLipDiafon), -1, 30.0f, 0.1f);
-                    mod.movieState.activeLipDiafonByObject[objH] = desiredLipDiafon;
+                // SRC: Original/ChromeEngine2.dll:0x101AA858-0x101AA8D8 (CMKSoundTrack::SetFrame ->
+                //      0x1007D380 FUN_1007dd10 / 0x1007D490 FUN_1007de20 on "LIPS", fps=30.0f, repeats=1)
+                if (nextLipDiafon != '\0') {
+                    b.ApplyMeshMovieAnimMorph(*mo, "LIPS", std::string(1, desiredLipDiafon), 1, 30.0f, 0.0f,
+                                              lipElapsedSec, std::string(1, nextLipDiafon), lipMorphAlpha, 0.0f);
+                } else {
+                    b.ApplyMeshMovieAnimAtTime(*mo, "LIPS", std::string(1, desiredLipDiafon), 1, 30.0f, 0.0f,
+                                               lipElapsedSec);
                 }
+                mod.movieState.activeLipDiafonByObject[objH] = desiredLipDiafon;
             } else if (curDiafon != '\0' && curDiafon != 'a') {
                 // Return LIPS to closed neutral diafon 'a' when dialogue line ends
-                // SRC: ChromeEngine2.dll CMKSoundTrack::SetFrame (VA 0x101aa95d morphTime=0.1f),
-                //      Data/Meshes/Ai/Pointer.scr:24, Data/Meshes/Logan/logan.scr:24
-                b.PlayMeshAnimByNames(*mo, "LIPS", "a", -1, 30.0f, 0.1f);
+                // SRC: Original/ChromeEngine2.dll:0x101AA891 (FUN_1007dd10), Data/Meshes/Ai/Pointer.scr:24
+                b.ApplyMeshMovieAnimAtTime(*mo, "LIPS", "a", 1, 30.0f, 0.0f, 0.0f);
                 mod.movieState.activeLipDiafonByObject[objH] = 'a';
+            }
+
+            // 6. Direct hierarchy matrix evaluation (SRC: ChromeEngine2.c:225429-225445 FUN_101b9cf0 -> FUN_1002a6b0)
+            // Runs after CMKAnimTrack::SetFrame and CMKSoundTrack::SetFrame while _NO_ANIMATION_REFRESH (0x0002) is set.
+            if (!track.anim_keys.empty() || !track.sound_keys.empty()) {
+                b.RefreshMeshMovieElementMatrices(*mo);
             }
         }
     }
 }
 
+void ActivateMovieObjectTracks(RuntimeJniBridge& b,
+                               RuntimeModule& mod,
+                               const chrome::level::RuntimeMovie& movie) {
+    // SRC: ChromeEngine2.c:227506 (FUN_101be240 -> FUN_101be340 deactivates prior tracks before re-activation),
+    //      225115-225160 (FUN_101b99e0: CMovieTrackObject::Activate saves flags & 0x401946
+    //      and physicsActive, sets 0x0006 (_NO_ANIMATION_REFRESH|_NO_ANIMATION) if track has anim/sound keys,
+    //      sets 0x400840 (_NO_CULL_BY_SIZE|_PORTAL_INDEPENDENT|_NO_BODY_PHYSICS), and calls FUN_1005a9f0(obj, 0))
+    if (!mod.movieState.activatedTracks.empty()) {
+        for (const auto& saved : mod.movieState.activatedTracks) {
+            if (auto* co = b.FindControlObject(saved.objectHandle); co && !co->deletedInEngine) {
+                co->flags = (co->flags & 0xFFBFE6B9u) | saved.savedFlags; // FUN_101b9b40:225175-225178
+                b.SetControlObjectPhysicsActiveInternal(*co, saved.savedPhysicsActive); // FUN_101b9b40:225179
+                if (auto* mo = b.FindMeshObject(saved.objectHandle)) {
+                    b.ClearMeshMovieAnimState(*mo, saved.hadAnimOrSound); // FUN_101b9b40:225180-225188
+                }
+            }
+        }
+        mod.movieState.activatedTracks.clear();
+    }
+    for (size_t trackIdx = 0; trackIdx < movie.object_tracks.size(); ++trackIdx) {
+        const auto& track = movie.object_tracks[trackIdx];
+        const uint32_t objH = ResolveMovieTrackObjectHandle(b, mod, track);
+        if (objH == 0) continue;
+        auto* co = b.FindControlObject(objH);
+        if (!co || co->deletedInEngine) continue;
+
+        bool alreadyActivated = false;
+        for (const auto& existing : mod.movieState.activatedTracks) {
+            if (existing.objectHandle == objH) {
+                alreadyActivated = true;
+                break;
+            }
+        }
+        if (alreadyActivated) continue;
+
+        const bool hasAnimOrSound = !track.anim_keys.empty() || !track.sound_keys.empty();
+        RuntimeMovieState::RuntimeMovieActivatedTrack saved{};
+        saved.trackIndex = static_cast<uint32_t>(trackIdx);
+        saved.objectHandle = objH;
+        saved.savedFlags = co->flags & 0x401946u; // FUN_101b99e0:225130
+        saved.savedPhysicsActive = co->physicsActive; // FUN_101b99e0:225131
+        saved.hadAnimOrSound = hasAnimOrSound;
+        mod.movieState.activatedTracks.push_back(saved);
+
+        if (hasAnimOrSound) {
+            co->flags |= 0x0006u; // FUN_101b99e0:225132-225133 (EFlags._NO_ANIMATION_REFRESH | EFlags._NO_ANIMATION)
+        }
+        co->flags |= 0x400840u; // FUN_101b99e0:225135 (_NO_CULL_BY_SIZE | _PORTAL_INDEPENDENT | _NO_BODY_PHYSICS)
+        b.SetControlObjectPhysicsActiveInternal(*co, false); // FUN_101b99e0:225136 -> FUN_1005a9f0(obj, 0)
+    }
+}
+
+void DeactivateMovieObjectTracks(RuntimeJniBridge& b, RuntimeModule& mod) {
+    // SRC: ChromeEngine2.c:225164-225210 (FUN_101b9b40: CMovieTrackObject::Deactivate restores flags via
+    //      (flags & 0xFFBFE6B9) | savedFlags, restores physicsActive via FUN_1005a9f0, resets elem+0x106 = 1)
+    for (const auto& saved : mod.movieState.activatedTracks) {
+        if (auto* co = b.FindControlObject(saved.objectHandle); co && !co->deletedInEngine) {
+            co->flags = (co->flags & 0xFFBFE6B9u) | saved.savedFlags; // FUN_101b9b40:225175-225178
+            b.SetControlObjectPhysicsActiveInternal(*co, saved.savedPhysicsActive); // FUN_101b9b40:225179
+            if (auto* mo = b.FindMeshObject(saved.objectHandle)) {
+                b.ClearMeshMovieAnimState(*mo, saved.hadAnimOrSound); // FUN_101b9b40:225180-225188
+            }
+        }
+    }
+    mod.movieState.activatedTracks.clear();
+}
+
 void StopMovieInternal(RuntimeJniBridge& b, RuntimeModule& mod, bool updateToEnd) {
     // SRC: ChromeEngine2.c:227500-227535 (FUN_101be340)
-    if (!mod.movieState.playing) return;
+    if (!mod.movieState.playing) {
+        if (!mod.movieState.activatedTracks.empty()) {
+            DeactivateMovieObjectTracks(b, mod);
+        }
+        return;
+    }
     if (updateToEnd && mod.movieState.durationSec > 0.0f) {
         const float prevT = mod.movieState.lastEvaluatedTimeSec;
         mod.movieState.currentTimeSec = mod.movieState.durationSec;
@@ -2506,6 +2804,7 @@ void StopMovieInternal(RuntimeJniBridge& b, RuntimeModule& mod, bool updateToEnd
         EvaluateMovieTracksAtTime(b, mod, prevT, mod.movieState.durationSec);
         mod.movieState.lastEvaluatedTimeSec = mod.movieState.durationSec;
     }
+    DeactivateMovieObjectTracks(b, mod);
     if (mod.movieState.activeSubtitleId >= 0) {
         b.InvokeModuleSubtitleCallback(mod.handleId, {}, mod.movieState.activeSubtitleId, false);
         mod.movieState.activeSubtitleId = -1;
@@ -2526,11 +2825,15 @@ void StopMovieInternal(RuntimeJniBridge& b, RuntimeModule& mod, bool updateToEnd
     mod.movieState.paused = false;
     mod.movieState.lastEvaluatedTimeSec = -1.0f;
     mod.movieState.activeMovieName.clear();
+    mod.movieState.savedObjectTracks.clear();
     if (mod.movieState.levelViewsDisabled) {
         mod.movieState.levelViewsDisabled = false;
         b.InvokeModuleLevelViewsCallback(mod.handleId, true);
     }
+    // SRC: ChromeEngine2.c:227556-227562 (FUN_101be340: OnEndMovie 0x48, clear movieView +0x348, restore bLevelLogicEnabled +0x346 = 1)
     b.InvokeModuleMovieCallback(mod.handleId, "OnEndMovie");
+    mod.movieState.movieViewId = 0;
+    mod.movieState.freezeGame = false;
 }
 
 jboolean PlayMovieInternal(JNIEnv* env, jobject thiz, jstring jname, jboolean bLevelLogicEnabled, jboolean bRestoreViews, bool noStop) {
@@ -2545,7 +2848,7 @@ jboolean PlayMovieInternal(JNIEnv* env, jobject thiz, jstring jname, jboolean bL
     const auto* movie = chrome::level::FindMovieByName(mod->levelMap->movies, filmName);
     if (!movie) return JNI_FALSE;
 
-    if (mod->movieState.playing) {
+    if (mod->movieState.playing || !mod->movieState.activatedTracks.empty()) {
         StopMovieInternal(*b, *mod, false);
     }
 
@@ -2556,6 +2859,7 @@ jboolean PlayMovieInternal(JNIEnv* env, jobject thiz, jstring jname, jboolean bL
     mod->movieState.freezeGame = (bLevelLogicEnabled != JNI_TRUE);
     mod->movieState.enableSkip = (bRestoreViews == JNI_TRUE);
     mod->movieState.noStop = noStop;
+    mod->movieState.levelViewsDisabled = false; // SRC: ChromeEngine2.c:227517 (+0x34c = 0)
     mod->movieState.activeMovieName = movie->name;
     mod->movieState.startTimeSec = mod->timer.currentTimeSec;
     mod->movieState.currentTimeSec = 0.0f;
@@ -2566,14 +2870,21 @@ jboolean PlayMovieInternal(JNIEnv* env, jobject thiz, jstring jname, jboolean bL
     mod->movieState.activeWaveIds.clear();
     mod->movieState.activeLipDiafonByObject.clear();
     mod->movieState.phonemeCache.clear();
+    mod->movieState.savedObjectTracks.clear();
+
+    // Activate object tracks before OnStartMovie and t=0 evaluation
+    // SRC: ChromeEngine2.c:227509 (FUN_101be240 -> vtable+0x50 CMovie::Activate -> FUN_101b99e0)
+    ActivateMovieObjectTracks(*b, *mod, *movie);
+
+    // Notify Module.OnStartMovie() BEFORE first frame evaluation so MovieCreateView()/MovieCreateSubtitles()
+    // and Movie.aPreActions run before t=0.0f tracks (subtitles/camera/methods) are sampled.
+    // SRC: ChromeEngine2.c:227510 (FUN_101be240 -> FUN_100a04b0(module, 0x47 OnStartMovie) before FUN_101be410 at 227524)
+    b->InvokeModuleMovieCallback(mod->handleId, "OnStartMovie");
 
     // Immediately evaluate t=0.0f object tracks so actors start at their movie pose on frame 0
-    // SRC: ChromeEngine2.c:227616 (FUN_101be410 -> CMovie::SetFrame(0.0f))
+    // SRC: ChromeEngine2.c:227524, 227616 (FUN_101be410 -> CMovie::SetFrame(0.0f))
     EvaluateMovieTracksAtTime(*b, *mod, -1.0f, 0.0f);
     mod->movieState.lastEvaluatedTimeSec = 0.0f;
-
-    // SRC: ChromeEngine2.c:227471 — immediately notify Module.OnStartMovie()
-    b->InvokeModuleMovieCallback(mod->handleId, "OnStartMovie");
 
     // SRC: ChromeEngine2.c:227524, 227585-227646 (FUN_101be410: when movie camera is active,
     //      disable level views and invoke Module.OnLevelViewsActivated(false) -> ShowMovieView / HideAllForMovie)
@@ -2644,8 +2955,8 @@ jobject JNICALL JniGetMovieObject(JNIEnv* env, jobject thiz, jstring jname) {
 }
 
 void JNICALL JniMovieSaveState(JNIEnv*, jobject thiz, jobject chunkObj) {
-    // SRC: ChromeEngine2.c:227788-227860 (FUN_101be830: 5 flags + bool hasMovie + name + t1 + t2),
-    //      225915-225925 (FUN_101bb170: per-track +0x464 bool, +0x460 int32)
+    // SRC: ChromeEngine2.c:227964-227980 (FUN_101beae0: CMovieManager::SaveState saves 5 flags + hasMovie + name + times),
+    //      225915-225920 (FUN_101bb170: CMovieTrackObject::SaveState saves +0x464 savedPhysicsActive, +0x460 savedFlags)
     auto* b = RuntimeJniBridge::ActiveInstance();
     auto* mod = ResolveModuleForCall(b, thiz);
     if (!b || !mod || !chunkObj) return;
@@ -2669,18 +2980,29 @@ void JNICALL JniMovieSaveState(JNIEnv*, jobject thiz, jobject chunkObj) {
             fc->SaveBool(ts.triggered);
             fc->SaveInt(ts.lastIndex);
         }
+        // SRC: ChromeEngine2.c:226943-226956 (FUN_101bce60 -> FUN_101bb170: per-object-track pre-movie flags/physics)
+        fc->SaveInt(static_cast<int32_t>(ms.activatedTracks.size()));
+        for (const auto& at : ms.activatedTracks) {
+            fc->SaveInt(static_cast<int32_t>(at.trackIndex));
+            fc->SaveBool(at.savedPhysicsActive);
+            fc->SaveInt(static_cast<int32_t>(at.savedFlags));
+        }
     }
 }
 
 void JNICALL JniMovieLoadState(JNIEnv*, jobject thiz, jobject chunkObj) {
-    // SRC: ChromeEngine2.c:227865-227940 (FUN_101bea40: symmetric with FUN_101be830),
-    //      225915-225925 (FUN_101bb170: per-track +0x464 bool, +0x460 int32)
+    // SRC: ChromeEngine2.c:227788-227928 (FUN_101be830: CMovieManager::LoadState stops active movie, reads flags/name/times),
+    //      226960-226973 (FUN_101bce90: per-track LoadState symmetric with FUN_101bb170)
     auto* b = RuntimeJniBridge::ActiveInstance();
     auto* mod = ResolveModuleForCall(b, thiz);
     if (!b || !mod || !chunkObj) return;
     auto* fc = b->FindFileChunkFromJava(chunkObj);
     if (!fc) return;
     auto& ms = mod->movieState;
+    if (ms.playing || !ms.activatedTracks.empty()) {
+        // SRC: ChromeEngine2.c:227806-227808 (FUN_101be830 stops currently playing movie before loading)
+        StopMovieInternal(*b, *mod, false);
+    }
     ms.playing = fc->LoadByte() != 0u;
     ms.paused = fc->LoadByte() != 0u;
     ms.freezeGame = fc->LoadByte() != 0u;
@@ -2688,6 +3010,7 @@ void JNICALL JniMovieLoadState(JNIEnv*, jobject thiz, jobject chunkObj) {
     ms.noStop = fc->LoadByte() != 0u;
     const bool hasMovie = fc->LoadBool();
     ms.trackTriggerStates.clear();
+    ms.savedObjectTracks.clear();
     if (hasMovie) {
         ms.activeMovieName = fc->LoadChunkString();
         ms.currentTimeSec = fc->LoadFloat();
@@ -2704,6 +3027,18 @@ void JNICALL JniMovieLoadState(JNIEnv*, jobject thiz, jobject chunkObj) {
         } else {
             ms.lastEvaluatedTimeSec = ms.currentTimeSec;
         }
+        // Backward-compatible tail: older saves (without savedObjectTracks) have GetDataToRead() == 0 here
+        // SRC: ChromeEngine2.c:225915-225932 (FUN_101bb170/FUN_101bb1d0)
+        if (fc->GetDataToRead() >= 4) {
+            const int32_t objTrackCount = fc->LoadInt();
+            for (int32_t i = 0; i < objTrackCount && fc->GetDataToRead() >= 9; ++i) {
+                RuntimeMovieState::RuntimeMovieSavedObjectTrack st{};
+                st.trackIndex = static_cast<uint32_t>(fc->LoadInt());
+                st.savedPhysicsActive = fc->LoadBool();
+                st.savedFlags = static_cast<uint32_t>(fc->LoadInt());
+                ms.savedObjectTracks.push_back(st);
+            }
+        }
     } else {
         ms.playing = false;
         ms.activeMovieName.clear();
@@ -2714,8 +3049,9 @@ void JNICALL JniMovieLoadState(JNIEnv*, jobject thiz, jobject chunkObj) {
 }
 
 void JNICALL JniMovieUpdateState(JNIEnv*, jobject thiz) {
-    // SRC: ChromeEngine2.c:227945-227980 (FUN_101beae0: resume movie playback after LoadMovieState
-    //      without re-firing events before currentTimeSec)
+    // SRC: ChromeEngine2.c:227930-227958 (FUN_101bea40: CMovieManager::UpdateState),
+    //      226977-226990 (FUN_101bcec0 -> FUN_101bb1d0 at 225925-225932: restore pre-movie track flags & physicsActive),
+    //      227486-227525 (FUN_101be240: CMovie::Activate -> Module.OnStartMovie 0x47 -> FUN_101be410)
     auto* b = RuntimeJniBridge::ActiveInstance();
     auto* mod = ResolveModuleForCall(b, thiz);
     if (!b || !mod || !mod->levelMap) return;
@@ -2726,12 +3062,53 @@ void JNICALL JniMovieUpdateState(JNIEnv*, jobject thiz) {
     const auto* movie = chrome::level::FindMovieByName(mod->levelMap->movies, ms.activeMovieName);
     if (!movie) {
         ms.playing = false;
+        ms.savedObjectTracks.clear();
         return;
     }
+
+    // 1. Restore pre-movie object flags & physicsActive before re-activation so ActivateMovieObjectTracks
+    //    captures the true pre-movie state instead of the already-modified flags saved mid-cutscene.
+    // SRC: ChromeEngine2.c:227957 (FUN_101bea40 -> vtable+0x74 FUN_101bcec0 -> FUN_101bb1d0 at 225925-225932)
+    for (const auto& st : ms.savedObjectTracks) {
+        if (st.trackIndex >= movie->object_tracks.size()) continue;
+        const uint32_t objH = ResolveMovieTrackObjectHandle(*b, *mod, movie->object_tracks[st.trackIndex]);
+        if (objH == 0) continue;
+        if (auto* co = b->FindControlObject(objH); co && !co->deletedInEngine) {
+            b->SetControlObjectPhysicsActiveInternal(*co, st.savedPhysicsActive); // FUN_101bb1d0:225928
+            co->flags = (co->flags & 0xFFBFE6B9u) | st.savedFlags; // FUN_101bb1d0:225929-225931
+        }
+    }
+    ms.savedObjectTracks.clear();
+
+    // 2. Resume movie via PlayMovie sequence (Activate + OnStartMovie) while preserving saved timestamps
+    // SRC: ChromeEngine2.c:227951-227954 (FUN_101bea40 -> FUN_101be240 -> FUN_101b99e0 + FUN_100a04b0(0x47 OnStartMovie))
+    ms.levelViewsDisabled = false;
+    ms.activeSubtitleId = -1;
+    ms.activeSubtitleEndSec = -1.0f;
+    ms.activeWaveIds.clear();
+    ms.activeLipDiafonByObject.clear();
+    ms.phonemeCache.clear();
     mod->moviePlayer.SetMovies(&mod->levelMap->movies);
     mod->moviePlayer.PlayMovie(ms.activeMovieName, false);
+
+    // Re-activate tracked actors after SGLoad (SRC: ChromeEngine2.c:227509 FUN_101be240 -> FUN_101b99e0)
+    ActivateMovieObjectTracks(*b, *mod, *movie);
+
+    // Invoke Module.OnStartMovie() so Module.MovieCreateView() and MovieCreateSubtitles() initialize
+    // iMovieViewID and cSubtitle; without this, Module.OnEndMovie() throws NullPointerException on
+    // cSubtitle.Hide() and aborts ChromeModule.OnEndMovie() before Movie.OnMovieEnd() / act_MovieWait.
+    // SRC: ChromeEngine2.c:227951 -> 227510 (FUN_101be240 -> FUN_100a04b0(module, 0x47 OnStartMovie)),
+    //      JavaChromeEngine/Module.java:862-872, JavaChromeGame/ChromeModule.java (OnStartMovie/OnEndMovie)
+    b->InvokeModuleMovieCallback(mod->handleId, "OnStartMovie");
+
+    // 3. Seek camera & tracks to saved timestamp without re-firing events before lastEvaluatedTimeSec
+    // SRC: ChromeEngine2.c:227953-227954 (restore saved +0x350/+0x354), 227585-227646 (FUN_101be410)
     if (ms.currentTimeSec > 0.0f) {
         mod->moviePlayer.EvaluateCamera(ms.currentTimeSec);
+    }
+    if (mod->moviePlayer.SampleCurrent().valid && !ms.levelViewsDisabled) {
+        ms.levelViewsDisabled = true;
+        b->InvokeModuleLevelViewsCallback(mod->handleId, false);
     }
     const float prevEval = (ms.lastEvaluatedTimeSec >= 0.0f) ? ms.lastEvaluatedTimeSec : ms.currentTimeSec;
     EvaluateMovieTracksAtTime(*b, *mod, prevEval, ms.currentTimeSec);
@@ -2810,16 +3187,105 @@ uint32_t RuntimeJniBridge::RegisterSoundInstance(std::unique_ptr<RuntimeSoundIns
 void RuntimeJniBridge::SetAudioEngine(chrome::audio::RuntimeAudioEngine* audioEngine) {
     audioEngine_ = audioEngine;
     if (audioEngine_ != nullptr) {
-        // Sync cached JNI audio sliders with loaded AudioSettings.scr (0..10 scale)
-        // SRC: ChromeEngine2.c:235586-235613 (FUN_101ca670/6a0/6d0)
+        // Sync cached JNI audio sliders & API with loaded AudioSettings.scr (0..10 scale)
+        // SRC: ChromeEngine2.c:235300-235613 (FUN_101ca140: defaults API=3, mixFreq=22050, channels=8;
+        //      FUN_101ca360, FUN_101ca670/6a0/6d0)
         const auto& s = audioEngine_->Settings();
+        audioApi_ = AudioApiStringToInt(s.api);
+        appliedAudioApi_ = audioApi_;
         audioFxVolume_ = std::clamp(s.fx_volume, 0, 10);
         audioWaveVolume_ = std::clamp(s.wave_volume, 0, 10);
         audioCdVolume_ = std::clamp(s.cd_volume, 0, 10);
-        audioMixFreq_ = s.mix_frequency;
-        audioChannels_ = s.channels;
+        audioMixFreq_ = (s.mix_frequency > 0) ? s.mix_frequency : 22050;
+        appliedAudioMixFreq_ = audioMixFreq_;
+        audioChannels_ = (s.channels > 0) ? s.channels : 8;
+        appliedAudioChannels_ = audioChannels_;
         audioUseEax_ = s.use_eax;
+        appliedAudioUseEax_ = audioUseEax_;
         audioExtraSounds01_ = s.extra_sounds_01;
+    }
+}
+
+void RuntimeJniBridge::MuteAllSoundsForModule(uint32_t moduleHandle) {
+    // SRC: ChromeEngine2.c:17237-17264 (FUN_1000d3f0), 57656-57681 (FUN_10060150), 233596-233610 (FUN_101c7b60)
+    if (moduleHandle == 0 || !audioEngine_) return;
+    for (auto& [h, inst] : ownedSounds_) {
+        (void)h;
+        if (!inst || inst->audioEngineVoiceId <= 0 || inst->ownerModuleHandle != moduleHandle) continue;
+        if (inst->isWaveStream) {
+            if (!audioEngine_->IsWavePaused(inst->audioEngineVoiceId)) {
+                audioEngine_->PauseWave(inst->audioEngineVoiceId);
+                inst->paused = true;
+                inst->mutedByModule = true;
+            }
+        } else {
+            if (audioEngine_->IsSound3DPlaying(inst->audioEngineVoiceId) || inst->mutedByModule) {
+                inst->mutedByModule = true;
+            }
+            audioEngine_->StopSound3D(inst->audioEngineVoiceId);
+        }
+    }
+    if (auto* mod = FindModule(moduleHandle)) {
+        for (int32_t waveId : mod->movieState.activeWaveIds) {
+            if (waveId > 0 && !audioEngine_->IsWavePaused(waveId)) {
+                audioEngine_->PauseWave(waveId);
+            }
+        }
+    }
+}
+
+void RuntimeJniBridge::UnMuteAllSoundsForModule(uint32_t moduleHandle) {
+    // SRC: ChromeEngine2.c:17339-17341 (FUN_1000d520), 57683-57699 (FUN_100601a0), 233612-233626 (FUN_101c7ba0)
+    if (moduleHandle == 0 || !audioEngine_) return;
+    for (auto& [h, inst] : ownedSounds_) {
+        (void)h;
+        if (!inst || inst->audioEngineVoiceId <= 0 || inst->ownerModuleHandle != moduleHandle) continue;
+        if (!inst->mutedByModule) continue;
+        inst->mutedByModule = false;
+        if (inst->isWaveStream) {
+            audioEngine_->UnPauseWave(inst->audioEngineVoiceId);
+            inst->paused = false;
+        } else {
+            audioEngine_->PlaySound3DById(inst->audioEngineVoiceId);
+        }
+    }
+    if (auto* mod = FindModule(moduleHandle)) {
+        for (int32_t waveId : mod->movieState.activeWaveIds) {
+            if (waveId > 0 && audioEngine_->IsWavePaused(waveId)) {
+                audioEngine_->UnPauseWave(waveId);
+            }
+        }
+    }
+}
+
+void RuntimeJniBridge::StopAllWavesForModule(uint32_t moduleHandle) {
+    // SRC: ChromeEngine2.c:17034 (CModule::~CModule -> FUN_101c7be0: destroys all streaming waves owned by module)
+    if (moduleHandle == 0) return;
+    std::vector<uint32_t> toFree;
+    for (const auto& [h, inst] : ownedSounds_) {
+        if (inst && inst->isWaveStream && inst->ownerModuleHandle == moduleHandle) {
+            toFree.push_back(h);
+        }
+    }
+    for (uint32_t h : toFree) {
+        DestroySoundInstance(h);
+    }
+}
+
+void RuntimeJniBridge::DeleteAllSounds() {
+    // SRC: ChromeEngine2.c:230154-230180 (FUN_101c1d20), Original/ChromeEngine2.dll:0x100126e0-0x10012729
+    std::vector<uint32_t> allHandles;
+    allHandles.reserve(ownedSounds_.size());
+    for (const auto& [h, inst] : ownedSounds_) {
+        (void)inst;
+        allHandles.push_back(h);
+    }
+    for (uint32_t h : allHandles) {
+        DestroySoundInstance(h);
+    }
+    if (audioEngine_) {
+        audioEngine_->DetachAllSounds3D();
+        audioEngine_->StopMusic();
     }
 }
 
@@ -2954,12 +3420,34 @@ bool RuntimeJniBridge::UpdateModulePreFrameWorld3D(RuntimeModule& mod, float dtS
     }
 
     // 2. Pre-frame 3D sound positions & listener from active camera / view
+    // SRC: ChromeEngine2.c:24468-24482 (negate camera col2 before SetListenerOrientation),
+    //      63856-63930 (FUN_10085350/5440: element-attached sound uses element world matrix)
     if (audioEngine_) {
+        std::vector<uint32_t> finishedOneShots;
         for (const auto& [sh, inst] : ownedSounds_) {
-            if (!inst || inst->isWaveStream || inst->audioEngineVoiceId <= 0 || inst->ownerObjectHandle == 0) continue;
+            if (!inst || inst->isWaveStream || inst->audioEngineVoiceId <= 0) continue;
+            // SRC: ChromeEngine2.c:57701-57720 (FUN_100601e0: reap attached one-shot only when finished and not muted by module)
+            if (!inst->loop && !inst->mutedByModule && !audioEngine_->IsSound3DPlaying(inst->audioEngineVoiceId)) {
+                finishedOneShots.push_back(sh);
+                continue;
+            }
+            if (inst->ownerObjectHandle == 0) continue;
+            if (inst->ownerElementId >= 0) {
+                if (auto* mo = FindMeshObject(inst->ownerObjectHandle); mo && !mo->deletedInEngine) {
+                    float elemMat[16]{};
+                    if (ComputeMeshElementWorldMatrix(*mo, inst->ownerElementId, elemMat)) {
+                        const float elemPos[3] = {elemMat[12], elemMat[13], elemMat[14]};
+                        audioEngine_->SetSoundPos3D(inst->audioEngineVoiceId, elemPos);
+                        continue;
+                    }
+                }
+            }
             if (auto* owner = FindControlObject(inst->ownerObjectHandle); owner && !owner->deletedInEngine) {
                 audioEngine_->SetSoundPos3D(inst->audioEngineVoiceId, owner->worldPos);
             }
+        }
+        for (uint32_t sh : finishedOneShots) {
+            DestroySoundInstance(sh);
         }
         uint32_t listenerCamH = mod.activeCameraHandle;
         for (const auto& v : mod.views) {
@@ -2969,7 +3457,10 @@ bool RuntimeJniBridge::UpdateModulePreFrameWorld3D(RuntimeModule& mod, float dtS
             }
         }
         if (auto* cam = FindCamera(listenerCamH)) {
-            audioEngine_->SetListener(cam->pos, cam->forward, cam->up);
+            // RuntimeCamera::forward stores camera col2 (+Z back); camera looks along -forward
+            // SRC: ChromeEngine2.c:24476-24482 (local_34 = -col2 before CSoundMixer::SetListenerOrientation)
+            const float lookForward[3] = {-cam->forward[0], -cam->forward[1], -cam->forward[2]};
+            audioEngine_->SetListener(cam->pos, lookForward, cam->up);
         }
     }
 
@@ -3057,6 +3548,11 @@ void RuntimeJniBridge::UpdateModuleWorld3D(RuntimeModule& mod, float dtSec) {
     std::vector<std::pair<uint32_t, int32_t>> finishedAnims;
     for (uint32_t h : mod.controlObjectIds) {
         if (auto* mo = FindMeshObject(h); mo && !mo->deletedInEngine) {
+            // SRC: Original/ChromeEngine2.dll:0x1007E293-0x1007E2A2 (CModelObject::UpdateAnim:
+            //      test byte ptr [ecx+0x27C], 4 (EFlags._NO_ANIMATION); jne return)
+            if ((mo->flags & 0x0004u) != 0u) {
+                continue;
+            }
             const auto* mesh = GetCached3da(mo->meshAssetId);
             const int32_t elemCount = (mesh && !mesh->elements.empty()) ? static_cast<int32_t>(mesh->elements.size()) : 1;
             bool changed = false;
@@ -3130,12 +3626,34 @@ void RuntimeJniBridge::UpdateModuleWorld3D(RuntimeModule& mod, float dtSec) {
     }
 
     // 3. Update 3D sound positions & listener from active camera / view
+    // SRC: ChromeEngine2.c:24468-24482 (negate camera col2 before SetListenerOrientation),
+    //      63856-63930 (FUN_10085350/5440: element-attached sound uses element world matrix)
     if (audioEngine_) {
+        std::vector<uint32_t> finishedOneShots;
         for (const auto& [sh, inst] : ownedSounds_) {
-            if (!inst || inst->isWaveStream || inst->audioEngineVoiceId <= 0 || inst->ownerObjectHandle == 0) continue;
+            if (!inst || inst->isWaveStream || inst->audioEngineVoiceId <= 0) continue;
+            // SRC: ChromeEngine2.c:57701-57720 (FUN_100601e0: reap attached one-shot only when finished and not muted by module)
+            if (!inst->loop && !inst->mutedByModule && !audioEngine_->IsSound3DPlaying(inst->audioEngineVoiceId)) {
+                finishedOneShots.push_back(sh);
+                continue;
+            }
+            if (inst->ownerObjectHandle == 0) continue;
+            if (inst->ownerElementId >= 0) {
+                if (auto* mo = FindMeshObject(inst->ownerObjectHandle); mo && !mo->deletedInEngine) {
+                    float elemMat[16]{};
+                    if (ComputeMeshElementWorldMatrix(*mo, inst->ownerElementId, elemMat)) {
+                        const float elemPos[3] = {elemMat[12], elemMat[13], elemMat[14]};
+                        audioEngine_->SetSoundPos3D(inst->audioEngineVoiceId, elemPos);
+                        continue;
+                    }
+                }
+            }
             if (auto* owner = FindControlObject(inst->ownerObjectHandle); owner && !owner->deletedInEngine) {
                 audioEngine_->SetSoundPos3D(inst->audioEngineVoiceId, owner->worldPos);
             }
+        }
+        for (uint32_t sh : finishedOneShots) {
+            DestroySoundInstance(sh);
         }
         uint32_t listenerCamH = mod.activeCameraHandle;
         for (const auto& v : mod.views) {
@@ -3145,7 +3663,10 @@ void RuntimeJniBridge::UpdateModuleWorld3D(RuntimeModule& mod, float dtSec) {
             }
         }
         if (auto* cam = FindCamera(listenerCamH)) {
-            audioEngine_->SetListener(cam->pos, cam->forward, cam->up);
+            // RuntimeCamera::forward stores camera col2 (+Z back); camera looks along -forward
+            // SRC: ChromeEngine2.c:24476-24482 (local_34 = -col2 before CSoundMixer::SetListenerOrientation)
+            const float lookForward[3] = {-cam->forward[0], -cam->forward[1], -cam->forward[2]};
+            audioEngine_->SetListener(cam->pos, lookForward, cam->up);
         }
     }
 
@@ -3222,7 +3743,8 @@ bool RuntimeJniBridge::InvokeMeshOnGlassBreak(uint32_t meshObjHandle, int32_t el
 }
 
 void RuntimeJniBridge::SetupModuleEnvCallbacks(RuntimeModule& mod) {
-    // SRC: ChromeEngine2.c:155750-156150 (hide element flag 0x40 + disable collision + OnGlassBreak)
+    // SRC: ChromeEngine2.c:155750-156150 (hide element flag 0x40 + disable collision + OnGlassBreak),
+    //      156042/156471 (FUN_1002a080 element world matrix for shard transform & explosion bounds)
     mod.brokenGlassManager.SetElementStateCallback([this](uint32_t meshObjH, int32_t elemIdx, bool hidden) {
         if (auto* mo = FindMeshObject(meshObjH)) {
             if (elemIdx >= 0 && static_cast<size_t>(elemIdx) < mo->hiddenElements.size()) {
@@ -3232,6 +3754,12 @@ void RuntimeJniBridge::SetupModuleEnvCallbacks(RuntimeModule& mod) {
                 mo->elementCollisionEnabled[static_cast<size_t>(elemIdx)] = !hidden;
             }
         }
+    });
+    mod.brokenGlassManager.SetElementMatrixCallback([this](uint32_t meshObjH, int32_t elemIdx, float outMat[16]) -> bool {
+        if (auto* mo = FindMeshObject(meshObjH)) {
+            return ComputeMeshElementWorldMatrix(*mo, elemIdx, outMat);
+        }
+        return false;
     });
     mod.brokenGlassManager.SetBreakCallback([this](uint32_t meshObjH, int32_t elemIdx, bool isBullet, const float hitPos[3]) {
         InvokeMeshOnGlassBreak(meshObjH, elemIdx, isBullet, hitPos);

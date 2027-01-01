@@ -243,6 +243,7 @@ public:
     void SetWorldPosChrome(const float posChrome[3]);
     void GetWorldPosChrome(float outPosChrome[3]) const;
     void SetDesiredVelocityChrome(const float velChrome[3], float walkAccelChrome = 0.0f);
+    void SetMaxFallSpeedChrome(const float maxFallSpeedChrome[3]);
     void TriggerJumpChrome(const float jumpVelChrome[3]);
 
     // Ground & slope status (updated after collision from contact joints of type dJointTypeContact = 4)
@@ -354,6 +355,8 @@ private:
     std::array<int32_t, 5> savedCollisionResponse_{};
     float desiredVelChrome_[3] = {0.0f, 0.0f, 0.0f};
     float walkAccelChrome_ = 0.0f;
+    // SRC: ChromeEngine2.c:113469 (FUN_100f7550: +0x58=0xf149f2ca=-1e30f), 113858-113863 (FUN_100f8da0)
+    float maxFallSpeedChrome_[3] = {0.0f, -1e30f, 0.0f};
     bool hasJumpPending_ = false;
     float pendingJumpVelChrome_[3] = {0.0f, 0.0f, 0.0f};
     bool jumpingInAir_ = false;

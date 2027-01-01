@@ -80,6 +80,23 @@ struct DiskTreeType {
 };
 static_assert(sizeof(DiskTreeType) == 0x88);
 
+// CTrees visibility range sub-chunks inside 0x0008 (IChunkLoader subobject at CTrees+4)
+// SRC: ChromeEngine2.c:45177-45180 (FUN_10044490 CTrees defaults), 49419-49425 (0x000F), 49456-49464 (0x004F)
+struct DiskTreesVisibilityV1 {
+    float vis_far;             // +0x00: CTrees+0x20d8 (this_loader+0x20d4)
+    float param_20dc;          // +0x04: CTrees+0x20dc (this_loader+0x20d8)
+    float lod_scale;           // +0x08: CTrees+0x20e0 (this_loader+0x20dc)
+};
+static_assert(sizeof(DiskTreesVisibilityV1) == 0x0C);
+
+struct DiskTreesVisibilityV2 {
+    float vis_far;             // +0x00: CTrees+0x20d8 (this_loader+0x20d4)
+    float param_20dc;          // +0x04: CTrees+0x20dc (this_loader+0x20d8)
+    float lod_scale;           // +0x08: CTrees+0x20e0 (this_loader+0x20dc)
+    float vis_near;            // +0x0C: CTrees+0x20d4 (this_loader+0x20d0)
+};
+static_assert(sizeof(DiskTreesVisibilityV2) == 0x10);
+
 // Root chunk 0x0011 -> sub-chunk 0x0060 — CGrass serialized quadtree header
 // SRC: ChromeEngine2.c:18721 (ChunkSaveStart 0x11), 40873-40965 (FUN_1003d210), 41217 (this+0x44 visMultiplier)
 struct DiskGrassHeader {
@@ -138,6 +155,32 @@ struct DiskLightObjectChunkTail {
     float attenuation_at_max;  // +0x08: CLight +0x214
 };
 static_assert(sizeof(DiskLightObjectChunkTail) == 0x0C);
+
+// Water sub-chunk 0x0046 fixed header (0x2D B) followed by Stl2 material path — CWater::SaveChunk/LoadChunk (chunk 0x0019)
+// SRC: ChromeEngine2.c:18725-18729 (ChunkSaveStart 0x19 -> CWater), 37690-37709 (FUN_10037390 CWater defaults +0x34..+0x48, +0x128..+0x13C)
+struct DiskWaterChunk0046Header {
+    uint8_t enabled;           // +0x00: CWater +0x13C
+    float   pos[3];            // +0x01: CWater +0x34..+0x3C (pos[1] = water level Y)
+    float   size[3];           // +0x0D: CWater +0x40..+0x48 (water quadtree XZ size)
+    float   wave_params[5];    // +0x19: CWater +0x128..+0x138 (default 6, 10, 10, 4, 0.003)
+};
+static_assert(sizeof(DiskWaterChunk0046Header) == 0x2D);
+
+// Water sub-chunk 0x0068 underwater parameters (0x34 B) — CWater::SaveChunk/LoadChunk (chunk 0x0019)
+// SRC: ChromeEngine2.c:18725-18729, 37740-37758 (FUN_10037390 CWater +0x15C..+0x1CD)
+struct DiskWaterChunk0068 {
+    float   fov_wave_speed_lr;      // +0x00: CWater +0x170
+    float   fov_wave_speed_tb;      // +0x04: CWater +0x174
+    float   fov_wave_amplitude;     // +0x08: CWater +0x178
+    uint8_t underwater_fog_enabled; // +0x0C: CWater +0x1CC
+    float   underwater_fog_color[3];// +0x0D: CWater +0x1B8..+0x1C0
+    float   underwater_fog_near;    // +0x19: CWater +0x1C4
+    float   underwater_fog_far;     // +0x1D: CWater +0x1C8
+    uint8_t underwater_sky_visible; // +0x21: CWater +0x16C
+    float   underwater_color[4];    // +0x22: CWater +0x15C..+0x168
+    uint8_t tail_flags[2];          // +0x32: CWater +0x1CD + pad
+};
+static_assert(sizeof(DiskWaterChunk0068) == 0x34);
 #pragma pack(pop)
 
 enum class MapBaseType : uint32_t {
@@ -577,6 +620,27 @@ struct RuntimeGrassMapData {
     std::vector<RuntimeGrassMapInstance> instances;
 };
 
+// Parsed CWater data from root chunk 0x0019 -> sub-chunks 0x0046 & 0x0068
+// SRC: ChromeEngine2.c:18725-18729 (ChunkSaveStart 0x19), 37690-37758 (FUN_10037390 CWater ctor)
+struct RuntimeLevelWater {
+    bool present = false;
+    bool enabled = false;
+    float pos[3] = {0.0f, 1.0f, 0.0f};
+    float size[3] = {10000.0f, 0.0f, 10000.0f};
+    float wave_params[5] = {6.0f, 10.0f, 10.0f, 4.0f, 0.003f};
+    std::string material_path;
+    bool has_underwater_params = false;
+    float fov_wave_speed_lr = 3.0f;
+    float fov_wave_speed_tb = 3.3f;
+    float fov_wave_amplitude = 0.01f;
+    bool underwater_fog_enabled = true;
+    float underwater_fog_color[3] = {0.234375f, 0.32421875f, 0.33984375f};
+    float underwater_fog_near = 0.0f;
+    float underwater_fog_far = 100.0f;
+    bool underwater_sky_visible = false;
+    float underwater_color[4] = {0.234375f, 0.32421875f, 0.33984375f, 1.0f};
+};
+
 struct RuntimeLevelMap {
     std::string level_name;
     std::string instance_name;
@@ -585,6 +649,7 @@ struct RuntimeLevelMap {
     RuntimeTerrainDescriptor terrain;
     RuntimeLevelFog fog;
     RuntimeLevelSky sky;
+    RuntimeLevelWater water;                           // Chunk 0x0019 (CWater — ChromeEngine2.c:18725-18729)
     std::vector<RuntimeMapObject> objects;
     std::vector<RuntimeMapObject> non_spatial_objects; // Chunk 0x03EC (Objective, Trigger, ActionChain, Dialog, Movie, Music — RE-023)
     RuntimeLevelRootAttributes root_attributes;        // Root chunk 0x03E9 (cStartAction, sInGameMap, etc. — RE-023)
@@ -593,8 +658,17 @@ struct RuntimeLevelMap {
     std::vector<uint8_t> raw_root_03e9_payload;
     std::vector<RuntimeTreeType> tree_types;
     std::vector<RuntimeTreeInstance> trees;
+    // CTrees visibility range from 0x0008 -> 0x000F / 0x004F (defaults match FUN_10044490)
+    // SRC: ChromeEngine2.c:45177-45180 (FUN_10044490), 49419-49425 (0x000F), 49456-49464 (0x004F)
+    bool has_trees_visibility = false;
+    float trees_vis_near = 15000.0f;
+    float trees_vis_far = 22000.0f;
+    float trees_lod_scale = 0.3f;
     RuntimeGrassMapData grass;                         // Chunk 0x0011 (CGrass — ChromeEngine2.c:18721)
     std::vector<RuntimeMovie> movies; // Chunk 0x0020 (CMovieManager — RE-017)
+    // Movie-owned virtual objects from chunk 0x167A inside 0x0020 (CMovieManager+0x370)
+    // SRC: ChromeEngine2.c:227189-227193 (FUN_101bd940), 225546-225595 (FUN_101ba390 CMovieTrackObject::FindObject)
+    std::vector<RuntimeMapObject> movie_objects;
     size_t skipped_chunks_count = 0;
     bool has_vegetation_chunk = false;
     bool has_terrain_cache_chunk = false;

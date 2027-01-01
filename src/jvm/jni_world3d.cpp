@@ -708,6 +708,16 @@ bool ComputeElementObjectSpaceMatrix(RuntimeJniBridge& b,
         return false;
     }
 
+    // SRC: ChromeEngine2.c:225133 (FUN_101b99e0 sets EFlags._NO_ANIMATION_REFRESH 0x0002),
+    //      225442 (FUN_101b9cf0 -> FUN_1002a6b0 evaluates movie pose directly),
+    //      Original/ChromeEngine2.dll:0x1007E4CC (CModelObject::UpdateAnim skips matrix refresh under 0x0002)
+    if (mo.hasMovieElementWorldMats &&
+        (mo.flags & 0x0002u) != 0u &&
+        static_cast<size_t>(elemId) < mo.movieElementWorldMats.size()) {
+        std::memcpy(outObjMat, mo.movieElementWorldMats[static_cast<size_t>(elemId)].data(), sizeof(float) * 16u);
+        return true;
+    }
+
     // Check per-frame object-space element matrix cache (invalidated when animation state changes)
     // SRC: ChromeEngine2.c:30918-30946 (FUN_1002a080)
     const size_t elemCount = baseMesh->elements.size();
@@ -1628,19 +1638,19 @@ void JNICALL JniMeshLoadMesh(JNIEnv* env, jobject thiz) {
             if (mesh->has_collision && !mesh->collision.Empty()) {
                 chrome::level::Runtime3daCollisionData copyColl = mesh->collision;
                 const uint32_t collMeshIdx = mod->collisionWorld.AddCollisionMesh(std::move(copyColl));
-                // SRC: ChromeEngine2.c:19106/19301 (0x09), 99031/211413 (0x21), JavaChromeEngine/Enums/EFlags.java:11,29,41
+                // SRC: ChromeEngine2.c:19106/19301 (0x09), 99031/211413 (0x21), 177992 (0x2000), JavaChromeEngine/Enums/EFlags.java:11,29,41,63
                 const bool blocksMove = (mo->flags & 0x0020u) != 0u;
                 const bool blocksTrace = (mo->flags & 0x0008u) != 0u;
-                if (mod->collisionWorld.AddInstance(mo->handleId, false, collMeshIdx, worldMat, blocksMove, blocksTrace)) {
+                const bool blocksFxParticle = (mo->flags & 0x2000u) != 0u;
+                if (mod->collisionWorld.AddInstance(mo->handleId, false, collMeshIdx, worldMat, blocksMove, blocksTrace, blocksFxParticle)) {
                     mo->collisionInstanceId = static_cast<uint32_t>(mod->collisionWorld.instances.size());
                     b->SyncControlObjectCollision(*mo);
                     mod->collisionWorld.BuildSpatialGrid(1000.0f);
                 }
             }
-            // Auto-register breakable glass elements (surfaceType == 4 GLASS, age=5.0f, maxFrag=60.0f)
-            // SRC: ChromeEngine2.c:60430-60495 (FUN_1007b2a0)
-            const std::filesystem::path dataDir = b->ResolveGamePath("Data");
-            mod->brokenGlassManager.AutoRegisterGlassElements(mo->handleId, *mesh, dataDir, worldMat);
+            // Auto-register breakable glass elements (surfaceType == 4 SRF_GLASS, age=5.0f, maxFrag=60.0f)
+            // SRC: ChromeEngine2.c:60428-60501 (FUN_1007b2a0 called from CMeshObject::LoadMesh FUN_1007b390)
+            b->RegisterMeshBrokenGlass(*mo);
         }
     }
 }
@@ -3727,21 +3737,36 @@ jint JNICALL JniMeshGetMatCulling(JNIEnv*, jobject thiz, jint matIdx) {
     return mo->materialCulling[static_cast<size_t>(matIdx)];
 }
 
-// Element-attached 3D sound (SRC: ChromeEngine2.c:63844-63940 FUN_10085350, sets _NOT_STATIC = 0x100000)
+// Element-attached 3D sound (SRC: ChromeEngine2.c:63844-63940 FUN_10085350/5440, sets _NOT_STATIC = 0x100000)
 jint JNICALL JniMeshAttachSound(JNIEnv* env, jobject thiz, jint elemId, jstring jname, jfloat minDist, jfloat maxDist) {
     RuntimeJniBridge* b = nullptr;
     auto* mo = ResolveMesh(thiz, b);
     if (!mo) return 0;
     mo->flags |= 0x100000u; // EFlags._NOT_STATIC (SRC: ChromeEngine2.c:63890)
+    float attachPos[3] = {mo->worldPos[0], mo->worldPos[1], mo->worldPos[2]};
+    if (elemId >= 0) {
+        float elemMat[16]{};
+        if (b->ComputeMeshElementWorldMatrix(*mo, elemId, elemMat)) {
+            attachPos[0] = elemMat[12];
+            attachPos[1] = elemMat[13];
+            attachPos[2] = elemMat[14];
+        }
+    }
     auto inst = std::make_unique<RuntimeSoundInstance>();
     inst->ownerObjectHandle = mo->handleId;
+    inst->ownerModuleHandle = mo->ownerModuleHandle;
     inst->ownerElementId = elemId;
     inst->soundName = JStringToStd(env, jname);
-    inst->minDist = (minDist > 0.0f) ? minDist : b->defaultSoundMinDist_;
-    inst->maxDist = (maxDist > 0.0f) ? maxDist : b->defaultSoundMaxDist_;
+    // Pass negative ranges through so RuntimeAudioEngine consults sounds.ini templates first
+    // SRC: Original/ChromeEngine2.dll:0x101c0600-0x101c06e6 (CSoundMixerDS3D::CreateSoundInstance)
+    inst->minDist = minDist;
+    inst->maxDist = maxDist;
     inst->loop = true;
     if (auto* ae = b->AudioEngine()) {
-        inst->audioEngineVoiceId = ae->AttachSound3D(inst->soundName, mo->worldPos, true, 1.0f, inst->minDist, inst->maxDist);
+        inst->audioEngineVoiceId = ae->AttachSound3D(inst->soundName, attachPos, true, 1.0f, minDist, maxDist);
+        if (inst->audioEngineVoiceId <= 0) {
+            return 0;
+        }
     }
     const uint32_t h = b->RegisterSoundInstance(std::move(inst));
     mo->attachedSoundHandles.push_back(h);
@@ -4057,6 +4082,20 @@ const chrome::level::Runtime3daMesh* RuntimeJniBridge::GetCached3da(uint32_t mes
         return nullptr;
     }
     return mesh3daCache_[meshAssetId - 1].get();
+}
+
+void RuntimeJniBridge::RegisterMeshBrokenGlass(RuntimeMeshObject& mo) {
+    // SRC: ChromeEngine2.c:60428-60501 (FUN_1007b2a0 called from CMeshObject::LoadMesh FUN_1007b390:
+    //      any element whose material has SurfaceID == 4 SRF_GLASS registers breakable glass age=5.0f, maxFrag=60.0f)
+    if (mo.meshAssetId == 0) return;
+    const auto* mesh = GetCached3da(mo.meshAssetId);
+    if (!mesh) return;
+    auto* mod = ResolveOwnerModule(&mo);
+    if (!mod) return;
+    float worldMat[16]{};
+    BuildObjectWorldMatrix(mo, worldMat);
+    const std::filesystem::path dataDir = ResolveGamePath("Data");
+    mod->brokenGlassManager.AutoRegisterGlassElements(mo.handleId, *mesh, dataDir, worldMat);
 }
 
 bool RuntimeJniBridge::InvokeCameraViewCallback(uint32_t camHandle, const char* methodName, int32_t viewId) {
@@ -4703,11 +4742,13 @@ bool RuntimeJniBridge::ApplyMeshMovieAnimAtTime(RuntimeMeshObject& mo,
     const float finalFrame = ComputeMovieAnimKeyFrame(seq, repeats, fps, startFrame, elapsedSec);
 
     if (IsPrimaryAnimElementByIndex(mesh, elemIdx)) {
-        const bool same = (!mo.anim.playing && mo.anim.hasManualFrame &&
+        // SRC: ChromeEngine2.c:61686-61722 (FUN_1007dd10 -> FUN_1002a5a0:31185-31195):
+        //      NEVER clears playing (+0x105) so AI IsPlaying("") (NewAIHuman.java:835) stays unchanged;
+        //      propagates to descendants with +0x106 != 0 (!movieBlocked), preserving movie-driven child channels (Face/Eyes/Eyelids/LIPS).
+        const bool same = (mo.anim.hasManualFrame &&
                            mo.anim.activeSeqId == seqIdx && mo.anim.prevSeqId == -1 &&
                            std::fabs(mo.anim.currentFrame - finalFrame) <= 1e-4f &&
                            std::fabs(mo.anim.morphAlpha - 1.0f) <= 1e-4f);
-        mo.anim.playing = false;
         mo.anim.hasManualFrame = true;
         mo.anim.activeSeqId = seqIdx;
         mo.anim.primaryElementIndex = elemIdx;
@@ -4715,24 +4756,45 @@ bool RuntimeJniBridge::ApplyMeshMovieAnimAtTime(RuntimeMeshObject& mo,
         mo.anim.currentFrame = finalFrame;
         mo.anim.prevSeqId = -1;
         mo.anim.morphAlpha = 1.0f;
-        if (!same) {
+        bool erasedChildChannel = false;
+        for (auto it = mo.anim.elementChannels.begin(); it != mo.anim.elementChannels.end();) {
+            if (!it->second.movieBlocked &&
+                (it->first == elemIdx || IsMeshElementInSubtree(mesh, it->first, elemIdx))) {
+                it = mo.anim.elementChannels.erase(it);
+                erasedChildChannel = true;
+            } else {
+                ++it;
+            }
+        }
+        if (!same || erasedChildChannel) {
             ClearSubtreeLocalOverrides(mesh, mo.anim, elemIdx);
             ++mo.anim.animRevision;
         }
     } else {
         auto& ch = mo.anim.elementChannels[elemIdx];
-        const bool same = (!ch.playing && ch.hasManualFrame &&
+        const bool same = (ch.hasManualFrame && ch.movieBlocked &&
                            ch.activeSeqId == seqIdx && ch.prevSeqId == -1 &&
                            std::fabs(ch.currentFrame - finalFrame) <= 1e-4f &&
                            std::fabs(ch.morphAlpha - 1.0f) <= 1e-4f);
         ch.elementIndex = elemIdx;
-        ch.playing = false;
         ch.hasManualFrame = true;
+        ch.movieBlocked = true; // SRC: ChromeEngine2.c:61716 (FUN_1007dd10 sets elem+0x106 = 0)
         ch.activeSeqId = seqIdx;
         ch.currentFrame = finalFrame;
         ch.prevSeqId = -1;
         ch.morphAlpha = 1.0f;
-        if (!same) {
+        // SRC: ChromeEngine2.c:31195 (FUN_1002a5a0: propagate to strict descendants with +0x106 != 0)
+        bool erasedChildChannel = false;
+        for (auto it = mo.anim.elementChannels.begin(); it != mo.anim.elementChannels.end();) {
+            if (it->first != elemIdx && !it->second.movieBlocked &&
+                IsMeshElementInSubtree(mesh, it->first, elemIdx)) {
+                it = mo.anim.elementChannels.erase(it);
+                erasedChildChannel = true;
+            } else {
+                ++it;
+            }
+        }
+        if (!same || erasedChildChannel) {
             ClearSubtreeLocalOverrides(mesh, mo.anim, elemIdx);
             ++mo.anim.animRevision;
         }
@@ -4750,7 +4812,7 @@ bool RuntimeJniBridge::ApplyMeshMovieAnimMorph(RuntimeMeshObject& mo,
                                                const std::string& nextSeqName,
                                                float morphAlpha,
                                                float nextStartFrame) {
-    // SRC: ChromeEngine2.c:61726-61750 (FUN_1007de20 -> FUN_1002a620: inter-key morph blend)
+    // SRC: ChromeEngine2.c:61726-61750 (FUN_1007de20 -> FUN_1002a620: inter-key morph blend; never clears +0x105 playing)
     if (prevSeqName.empty() || nextSeqName.empty()) return false;
     const auto* mesh = GetCached3da(mo.meshAssetId);
     const int32_t prevSeqIdx = FindSeqIndexByName(mo.anim, prevSeqName);
@@ -4769,7 +4831,6 @@ bool RuntimeJniBridge::ApplyMeshMovieAnimMorph(RuntimeMeshObject& mo,
     const float clampedAlpha = std::clamp(morphAlpha, 0.0f, 1.0f);
 
     if (IsPrimaryAnimElementByIndex(mesh, elemIdx)) {
-        mo.anim.playing = false;
         mo.anim.hasManualFrame = true;
         mo.anim.prevSeqId = prevSeqIdx;
         mo.anim.morphFromFrame = prevFrame;
@@ -4778,22 +4839,91 @@ bool RuntimeJniBridge::ApplyMeshMovieAnimMorph(RuntimeMeshObject& mo,
         mo.anim.activeSeqName = nextSeq.name;
         mo.anim.currentFrame = nextFrame;
         mo.anim.morphAlpha = clampedAlpha;
+        // SRC: ChromeEngine2.c:31227 (FUN_1002a620: propagate to descendants with +0x106 != 0)
+        for (auto it = mo.anim.elementChannels.begin(); it != mo.anim.elementChannels.end();) {
+            if (!it->second.movieBlocked &&
+                (it->first == elemIdx || IsMeshElementInSubtree(mesh, it->first, elemIdx))) {
+                it = mo.anim.elementChannels.erase(it);
+            } else {
+                ++it;
+            }
+        }
         ClearSubtreeLocalOverrides(mesh, mo.anim, elemIdx);
         ++mo.anim.animRevision;
     } else {
         auto& ch = mo.anim.elementChannels[elemIdx];
         ch.elementIndex = elemIdx;
-        ch.playing = false;
         ch.hasManualFrame = true;
+        ch.movieBlocked = true; // SRC: ChromeEngine2.c:61744 (FUN_1007de20 sets elem+0x106 = 0)
         ch.prevSeqId = prevSeqIdx;
         ch.morphFromFrame = prevFrame;
         ch.activeSeqId = nextSeqIdx;
         ch.currentFrame = nextFrame;
         ch.morphAlpha = clampedAlpha;
+        // SRC: ChromeEngine2.c:31227 (FUN_1002a620: propagate to strict descendants with +0x106 != 0)
+        for (auto it = mo.anim.elementChannels.begin(); it != mo.anim.elementChannels.end();) {
+            if (it->first != elemIdx && !it->second.movieBlocked &&
+                IsMeshElementInSubtree(mesh, it->first, elemIdx)) {
+                it = mo.anim.elementChannels.erase(it);
+            } else {
+                ++it;
+            }
+        }
         ClearSubtreeLocalOverrides(mesh, mo.anim, elemIdx);
         ++mo.anim.animRevision;
     }
     return true;
+}
+
+void RuntimeJniBridge::RefreshMeshMovieElementMatrices(RuntimeMeshObject& mo) {
+    // SRC: ChromeEngine2.c:225429-225445 (FUN_101b9cf0: CMovieTrackObject::SetFrame calls FUN_1002a6b0 directly
+    //      after CMKAnimTrack::SetFrame & CMKSoundTrack::SetFrame, bypassing EFlags._NO_ANIMATION_REFRESH 0x0002)
+    const auto* baseMesh = GetCached3da(mo.meshAssetId);
+    if (!baseMesh || baseMesh->elements.empty()) {
+        return;
+    }
+    const auto resolveSeqMesh = [&](int32_t seqIdx) -> const chrome::level::Runtime3daMesh* {
+        if (seqIdx >= 0 && static_cast<size_t>(seqIdx) < mo.anim.sequences.size()) {
+            const auto& seq = mo.anim.sequences[static_cast<size_t>(seqIdx)];
+            if (!seq.external3daPath.empty()) {
+                std::string animErr;
+                const uint32_t animId = LoadOrGetCached3da(seq.external3daPath, animErr);
+                if (animId != 0) {
+                    if (const auto* ext = GetCached3da(animId)) {
+                        return ext;
+                    }
+                }
+            }
+        }
+        return baseMesh;
+    };
+    EvaluateMeshAnimElementWorldMatrices(*baseMesh, mo.anim, resolveSeqMesh, mo.movieElementWorldMats);
+    mo.hasMovieElementWorldMats = (mo.movieElementWorldMats.size() == baseMesh->elements.size());
+    ++mo.moviePoseRevision;
+    if (!mo.childHandles.empty()) {
+        SyncMeshElementAttachedChildren(mo);
+    }
+}
+
+void RuntimeJniBridge::ClearMeshMovieAnimState(RuntimeMeshObject& mo, bool clearPrimaryManualFrame) {
+    // SRC: ChromeEngine2.c:225181-225189 (FUN_101b9b40: CMovieTrackObject::Deactivate resets elem+0x106 = 1 on all elements)
+    mo.hasMovieElementWorldMats = false;
+    mo.movieElementWorldMats.clear();
+    if (clearPrimaryManualFrame) {
+        mo.anim.hasManualFrame = false;
+    }
+    for (auto it = mo.anim.elementChannels.begin(); it != mo.anim.elementChannels.end();) {
+        it->second.movieBlocked = false;
+        if (!it->second.playing && it->second.hasManualFrame) {
+            it->second.hasManualFrame = false;
+            if (it->second.morphTime <= 0.001f) {
+                it = mo.anim.elementChannels.erase(it);
+                continue;
+            }
+        }
+        ++it;
+    }
+    ++mo.anim.animRevision;
 }
 
 void EvaluateMeshAnimElementWorldMatrices(

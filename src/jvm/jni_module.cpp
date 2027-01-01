@@ -204,15 +204,17 @@ void JNICALL JniModuleInitGrid(JNIEnv*, jobject thiz, jfloat x, jfloat y, jfloat
     }
 }
 
-// Module stubs for future milestones (RE-009 section 4.B)
-void JNICALL JniModuleMuteAllSounds(JNIEnv*, jobject) {
-    if (auto* b = RuntimeJniBridge::ActiveInstance(); b != nullptr && b->AudioEngine() != nullptr) {
-        b->AudioEngine()->SetMuted(true);
+// Per-module sound mute/unmute (pauses ONLY this module's ControlObject sounds & PlayWave streams)
+// SRC: ChromeEngine2.c:17237-17264, 17339-17341 (FUN_1000d3f0/d520), 57656-57699 (FUN_10060150/1a0),
+//      233596-233626 (FUN_101c7b60/ba0)
+void JNICALL JniModuleMuteAllSounds(JNIEnv*, jobject thiz) {
+    if (auto* b = RuntimeJniBridge::ActiveInstance(); b != nullptr && thiz != nullptr) {
+        b->MuteAllSoundsForModule(b->ReadThisIdFromJava(thiz));
     }
 }
-void JNICALL JniModuleUnMuteAllSounds(JNIEnv*, jobject) {
-    if (auto* b = RuntimeJniBridge::ActiveInstance(); b != nullptr && b->AudioEngine() != nullptr) {
-        b->AudioEngine()->SetMuted(false);
+void JNICALL JniModuleUnMuteAllSounds(JNIEnv*, jobject thiz) {
+    if (auto* b = RuntimeJniBridge::ActiveInstance(); b != nullptr && thiz != nullptr) {
+        b->UnMuteAllSoundsForModule(b->ReadThisIdFromJava(thiz));
     }
 }
 void JNICALL JniModuleListenerOnViewActive(JNIEnv*, jobject thiz, jint viewId, jboolean active) {

@@ -110,11 +110,19 @@ RuntimeAudioEngine::~RuntimeAudioEngine() {
 }
 
 float RuntimeAudioEngine::ComputePerceptualGain(float linear01) {
+    // SRC: ChromeEngine2.c:229706-229720 (FUN_101c1580),
+    //      Original/ChromeEngine2.dll:0x101bd340-0x101bd384 (dB100 = max(-10000, int(1000.0 * ln(vol))))
     if (linear01 <= 0.0f) {
         return 0.0f;
     }
-    const float clamped = std::clamp(linear01, 0.0f, 1.0f);
-    return std::pow(clamped, 1.6f);
+    if (linear01 >= 1.0f) {
+        return 1.0f;
+    }
+    const int dB100 = static_cast<int>(1000.0 * std::log(static_cast<double>(linear01)));
+    if (dB100 <= -10000) {
+        return 0.0f;
+    }
+    return static_cast<float>(std::pow(10.0, static_cast<double>(dB100) / 2000.0));
 }
 
 bool RuntimeAudioEngine::Initialize(const std::filesystem::path& gameDir,
@@ -251,9 +259,16 @@ float RuntimeAudioEngine::ComputeSlotGain(const RuntimeAudioStreamSlot& slot) co
     if (!IsAudioEnabled() || slot.paused) {
         return 0.0f;
     }
-    const int32_t sliderVol = (slot.channel == RuntimeWaveChannel::Music)
-                                  ? std::clamp(settings_.cd_volume, 0, 10)
-                                  : std::clamp(settings_.fx_volume, 0, 10);
+    // SRC: ChromeEngine2.c:230349 (FUN_101c2140 CSoundMixer::SetWaveVolume +0x08),
+    //      Original/ChromeEngine2.dll:0x101c340a, 0x101c44fa (CStreamingSoundDS3D multiplies waveVolume * streamVol)
+    int32_t sliderVol = 10;
+    if (slot.channel == RuntimeWaveChannel::Music) {
+        sliderVol = std::clamp(settings_.cd_volume, 0, 10);
+    } else if (slot.channel == RuntimeWaveChannel::Wave) {
+        sliderVol = std::clamp(settings_.wave_volume, 0, 10);
+    } else {
+        sliderVol = std::clamp(settings_.fx_volume, 0, 10);
+    }
     const float channelLinear = static_cast<float>(sliderVol) * 0.1f;
     const float combined = channelLinear * std::clamp(slot.base_volume, 0.0f, 1.0f) *
                            std::clamp(slot.fade_volume, 0.0f, 1.0f);
@@ -828,6 +843,35 @@ int64_t RuntimeAudioEngine::GetPlayingWavePos(int32_t waveId) const {
     return 0;
 }
 
+void RuntimeAudioEngine::SetPlayingWavePos(int32_t waveId, uint64_t pcmFramePos) {
+    // SRC: Original/ChromeEngine2.dll:0x100bdeb0 (SetPlayingWavePos), 0x101c42b0 (COggStreamingSoundDS3D::SetPos)
+    auto* slot = FindStream(waveId);
+    if (slot == nullptr) {
+        return;
+    }
+    const uint64_t clampedPos = (slot->total_frames > 0)
+                                    ? std::min<uint64_t>(pcmFramePos, slot->total_frames)
+                                    : pcmFramePos;
+    slot->eof_reached = false;
+    if (slot->is_ogg && slot->ogg_stream) {
+        slot->ogg_stream->SeekFrame(clampedPos);
+        slot->current_frame = slot->ogg_stream->TellFrame();
+    } else if (slot->wav_pcm) {
+        slot->wav_cursor_frame = clampedPos;
+        slot->current_frame = clampedPos;
+    } else {
+        slot->current_frame = clampedPos;
+    }
+    slot->current_time_sec = static_cast<double>(slot->current_frame) /
+                             static_cast<double>(std::max<uint32_t>(1u, slot->sample_rate));
+    if (slot->sdl_stream != nullptr) {
+        SDL_ClearAudioStream(static_cast<SDL_AudioStream*>(slot->sdl_stream));
+        if (!slot->paused) {
+            PumpStreamSlot(*slot);
+        }
+    }
+}
+
 int64_t RuntimeAudioEngine::GetPlayingWaveLen(int32_t waveId) const {
     // SRC: JavaChromeEngine/GameObject.java:2789 (GetPlayingWaveLen(int iWaveID): PCM frame count matching GetPlayingWavePos)
     if (const auto* slot = FindStream(waveId)) {
@@ -995,7 +1039,8 @@ int32_t RuntimeAudioEngine::PlaySound3D(std::string_view path,
                                         float volume,
                                         float minDist,
                                         float maxDist) {
-    return AttachSound3D(path, pos, false, volume, minDist, maxDist);
+    // SRC: ChromeEngine2.c:230881-230910 (FUN_101c2930/2960: fire-and-forget sets 0x80000000 auto-reap)
+    return AttachSound3D(path, pos, false, volume, minDist, maxDist, true);
 }
 
 int32_t RuntimeAudioEngine::AttachSound3D(std::string_view path,
@@ -1003,7 +1048,8 @@ int32_t RuntimeAudioEngine::AttachSound3D(std::string_view path,
                                           bool looping,
                                           float volume,
                                           float minDist,
-                                          float maxDist) {
+                                          float maxDist,
+                                          bool autoReap) {
     if (!initialized_ || path.empty() || pos == nullptr) {
         return 0;
     }
@@ -1037,6 +1083,7 @@ int32_t RuntimeAudioEngine::AttachSound3D(std::string_view path,
     voice.sound_id = nextSound3DId_++;
     voice.is_3d = true;
     voice.looping = looping;
+    voice.auto_reap = autoReap;
     voice.paused = false;
     voice.playing = true;
     voice.pos[0] = pos[0];
@@ -1153,8 +1200,15 @@ void RuntimeAudioEngine::SetSoundVolume3D(int32_t soundId, float volume) {
 }
 
 void RuntimeAudioEngine::SetSoundFreq3D(int32_t soundId, float freqRatio) {
+    // SRC: Original/ChromeEngine2.dll:0x101c0f10-0x101c0f6a (CSoundEffect::SetFreq: <=0 -> 1.0f, >5.0f -> 5.0f)
     if (auto* v = FindVoice3DMutable(soundId)) {
-        v->freq_ratio = std::clamp(freqRatio, 0.25f, 4.0f);
+        if (freqRatio <= 0.0f) {
+            v->freq_ratio = 1.0f;
+        } else if (freqRatio > 5.0f) {
+            v->freq_ratio = 5.0f;
+        } else {
+            v->freq_ratio = freqRatio;
+        }
     }
 }
 
@@ -1233,9 +1287,11 @@ size_t RuntimeAudioEngine::Mix3DVoices(float* outInterleavedStereo, size_t numFr
             continue;
         }
 
+        // SRC: Original/ChromeEngine2.dll:0x101c0f10-0x101c0f6a (CSoundEffect::SetFreq: (0, 5.0f], <=0 -> 1.0f)
+        const float clampedFreq = (voice.freq_ratio <= 0.0f) ? 1.0f : std::min(voice.freq_ratio, 5.0f);
         const double step = (static_cast<double>(voice.pcm->sample_rate) /
                              static_cast<double>(std::max<uint32_t>(1u, mixSampleRate_))) *
-                            static_cast<double>(std::clamp(voice.freq_ratio, 0.25f, 4.0f));
+                            static_cast<double>(clampedFreq);
         const float gainL = voice.last_gain_left;
         const float gainR = voice.last_gain_right;
 
@@ -1307,9 +1363,11 @@ size_t RuntimeAudioEngine::Mix3DVoices(float* outInterleavedStereo, size_t numFr
         }
     }
 
-    // Reap finished non-looping voices
+    // Reap finished fire-and-forget (auto_reap) non-looping voices only;
+    // attached object sounds (auto_reap=false) stay alive across StopSound3D/MuteAllSounds until detached
+    // SRC: ChromeEngine2.c:230849 (FUN_101c28a0: reaps only (flags & 0x80000000) != 0 && (flags & 2) == 0)
     for (size_t i = 0; i < voices3d_.size();) {
-        if (!voices3d_[i].looping && !voices3d_[i].playing) {
+        if (voices3d_[i].auto_reap && !voices3d_[i].looping && !voices3d_[i].playing) {
             voices3d_.erase(voices3d_.begin() + static_cast<std::ptrdiff_t>(i));
         } else {
             ++i;

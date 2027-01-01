@@ -112,6 +112,8 @@ struct RuntimeWaterState {
     std::string borderTexturePath;
     float terrainSizeUvScale = 1.0f / 70000.0f; // From $TERRAINSIZE in *_Water.mat
     float waterLevel = 1.0f;                    // SRC: ChromeEngine2.c:37691 (+0x38)
+    float waterPos[3] = {0.0f, 1.0f, 0.0f};     // SRC: ChromeEngine2.c:37694-37696 (+0x34..+0x3C)
+    float waterSize[3] = {10000.0f, 0.0f, 10000.0f}; // SRC: ChromeEngine2.c:37697-37699 (+0x40..+0x48)
     int32_t treeLod = 0;
 
     // Underwater defaults from FUN_10037390 (ChromeEngine2.c:37735-37758)
@@ -141,6 +143,7 @@ enum class GlassState : int32_t {
 // Single glass shard simulated under gravity
 // SRC: ChromeEngine2.c:155360-155520 (FUN_1013c440/FUN_1013ca30), 155750-156150 (FUN_1013d940)
 struct RuntimeGlassShard {
+    float localSrcVerts[3][3] = {}; // Element-local triangle vertices (+0x20 in CFXBrokenGlassEffect shard)
     float localVerts[4][3] = {};
     float uvs[4][2] = {};
     int32_t vertCount = 3;

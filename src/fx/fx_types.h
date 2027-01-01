@@ -285,7 +285,8 @@ struct RuntimeFxParticleSystemDef {
 
     FxDynString traceName;
     int32_t traceLinkToObject = 0;
-    int32_t traceEvery = 0;
+    // SRC: ChromeEngine2.c:178887 (CFXParticleSystemDef ctor: param_1[0x22] = 4, +0x88 traceEvery default = 4)
+    int32_t traceEvery = 4;
     int32_t reflectionTraceEvery = 0;
     float reflectionSpeedAttenuation = 0.5f;
 

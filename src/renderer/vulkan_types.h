@@ -127,10 +127,10 @@ static_assert(sizeof(GpuSceneUniforms) == 4240);
 // SRC: docs/re/RE-039-dx8-vs-vulkan-render-loop.md §5, ChromeEngine2.c:322330-322455 (FUN_10244ff0 SetColorGen)
 struct alignas(16) GpuDrawPushConstants {
     float model[16];           // +0x00: 4x4 world matrix (64 B) — directly from RuntimeMapObject::world_matrix
-    float material_params[4];  // +0x40: x=use_lightmap(0/1), y=TMU1(0=off,1=mul,2=add,3=mul2x,<0=-env), z=is_terrain(0/1), w=<0=>sky/unlit, >=0=>emissive_strength
-    float state_params[4];     // +0x50: x=alpha_op(0..6), y=alpha_ref(0..1), z=fog_mode(0=Normal,1=NoFog,2=BlackFog), w=<0=>opaque(a=1), >=0=>blend
+    float material_params[4];  // +0x40: x=packed flags, y=TMU1 mode, z=packed flags (terrain/planar/uv_ch/fog/opaque), w=<0=>sky/unlit, >=0=>emissive
+    float state_params[4];     // +0x50: x=alpha_op(0..6), y=alpha_ref(0..1), z=uv_m10 (dU'/dV), w=uv_m01 (dV'/dU) (TexMod affine, FUN_102457c0)
     float tint_rgba[4];        // +0x60: RGB+A tint from CMeshObject::meshColor[4] / FX q.colorRgba (D3DRS_TEXTUREFACTOR)
-    float uv_transform[4];     // +0x70: xy=scroll_uv, z=scale_u, w=scale_v (TexMod, RE-039B)
+    float uv_transform[4];     // +0x70: xy=tx,ty, z=m00(dU'/dU), w=m11(dV'/dV) (TexMod affine, RE-039B / FUN_102457c0)
 };
 static_assert(sizeof(GpuDrawPushConstants) == 128);
 
@@ -155,6 +155,32 @@ enum class HudAnchorX : uint8_t {
     Right  = 2,
 };
 
+// Fullscreen 2D quad scaling policy on non-4:3 swapchains (16:10, 16:9, 21:9, 5:4).
+// - Default: normal 4:3 uiRect placement (uses BuildHud2DBatches extendFullscreenEdges flag).
+// - CoverTopCropBottom: aspect-preserving cover fill — spans 0..swapW edge-to-edge keeping 4:3 aspect ratio,
+//   top-aligned (y=0) cropping bottom on widescreen (or center-cropping sides on <4:3). Eliminates black pillarbox
+//   bars on 4:3 menu/loading backgrounds (Background_univ.png, Background_loading.png) and ensures Pass 0 fullscreen
+//   menu backgrounds fully occlude Pass 0 sub-viewports (TalkingHeadModule) just as in the original 4:3 framebuffer.
+// - ExtendEdges: keep centered 4:3 rect and clamp-extend edge texels across pillarbox/letterbox margins (uniform dims,
+//   2:1 splash logos with solid borders, 1:1 binoculars visor).
+// - Fit4x3NoExtend: keep uncropped centered 4:3 rect without edge extension (e.g. AVI video playback).
+// - StretchFullWidth: map virtual X [x0..x1] proportionally across full swapchain width [0..swapW] while keeping
+//   vertical mapping inside uiRect (e.g. ChromeMenuModule.cProgressBar loading bar spanning 0..GetScreenWidth()).
+// SRC: ChromeEngine2.c:238867-238930 (FUN_101cf1c0 Pass 0 3D before 2D sprites),
+//      ChromeEngine2.c:242603-242628 (FUN_101d4660 CLoadingProgress OnLoadingProgress),
+//      JavaChromeGame/HUD/HUDCompNiunia.java:400-423 (SetRenderAfterSprites(false) hidden behind fullscreen menu),
+//      Data/Menu/ChromeMenuBackground.scr:350-393 (ID_BACKGROUND_LEFT 1x1, ID_BLACKNESS 800x600 4:3),
+//      Data/Menu/ChromeLoadingScreen.scr:21-34 (Background_loading 800x600 4:3),
+//      JavaChromeGame/ChromeMenuModule.java:73-77,198-210,227-235,420-428 (cProgressBar bottom 8px bar 0..screenW),
+//      JavaChromeGame/Menu/Intro/MovieModule.java:49-107,243-250 (1024x512 logos, 640x480 AVI)
+enum class HudFullscreenMode : uint8_t {
+    Default            = 0,
+    CoverTopCropBottom = 1,
+    ExtendEdges        = 2,
+    Fit4x3NoExtend     = 3,
+    StretchFullWidth   = 4,
+};
+
 // 2D sprite/HUD quad submitted to RuntimeVulkanRenderer::Render2DFrame / RenderAndPresentFrame
 // SRC: ChromeEngine2.c:117980-118290 (CSprite::SetupRendering), JavaChromeEngine/Menu/Sprite.java
 struct VulkanHudQuad {
@@ -170,6 +196,7 @@ struct VulkanHudQuad {
     bool multiply_blend = false;                       // true = Multiply blend (DST_COLOR, ZERO — sprite_blend_mul_wrap.mat, S_BLEND_MUL 0x2500)
     bool has_mask = false;                             // true = use mask_uv[4][2] on TMU 1 (ChromeEngine2.c:118024, 119151)
     HudAnchorX anchor_x = HudAnchorX::Center;          // horizontal edge anchor on widescreen surfaces
+    HudFullscreenMode fullscreen_mode = HudFullscreenMode::Default;
     float mask_uv[4][2] = {{0.0f, 0.0f}, {1.0f, 0.0f}, {1.0f, 1.0f}, {0.0f, 1.0f}};
 };
 
@@ -238,6 +265,92 @@ inline float HudAnchorOffsetX(HudAnchorX anchor, const HudAspectRect& uiRect) {
         case HudAnchorX::Right: return uiRect.x * 2.0f;
         default:                return uiRect.x;
     }
+}
+
+struct HudCoverQuad {
+    float sx0 = 0.0f, sy0 = 0.0f, sx1 = 0.0f, sy1 = 0.0f;
+    float u0 = 0.0f, v0 = 0.0f, u1 = 1.0f, v1 = 1.0f;
+};
+
+// Computes an aspect-preserving edge-to-edge cover quad for a 4:3 fullscreen background on non-4:3 surfaces:
+// - Widescreen (targetAspect > refAspect): fills 0..targetW, top-aligned (y=0), cropping excess height from the bottom
+//   (v1 shortened by refAspect / targetAspect) so square pixels and proportions are preserved with zero pillarbox bars.
+// - Narrower than 4:3 (targetAspect < refAspect): fills 0..targetH, center-cropping excess width symmetrically (u0/u1).
+// - Native 4:3: full surface with unchanged UVs.
+// SRC: JavaChromeEngine/MenuNew/UIWindow.java:322-358 (LogicSize(1,1) fullscreen),
+//      Data/Menu/ChromeMenuBackground.scr:380-393 (ID_BLACKNESS 800x600 4:3),
+//      Data/Menu/ChromeLoadingScreen.scr:21-34 (Background_loading 800x600 4:3),
+//      ChromeEngine2.c:476956-476969 (FUN_102a3220: 4:3 reference aspect)
+inline HudCoverQuad ComputeFullscreenTopCoverQuad(float targetW,
+                                                  float targetH,
+                                                  float u0, float v0, float u1, float v1,
+                                                  float refAspect = kHudReferenceAspect) {
+    HudCoverQuad out{0.0f, 0.0f, targetW, targetH, u0, v0, u1, v1};
+    if (targetW <= 0.0f || targetH <= 0.0f || refAspect <= 0.0f) {
+        return out;
+    }
+    const float targetAspect = targetW / targetH;
+    if (targetAspect > refAspect) {
+        const float visibleFracY = refAspect / targetAspect;
+        out.v1 = v0 + (v1 - v0) * visibleFracY;
+    } else if (targetAspect < refAspect) {
+        const float visibleFracX = targetAspect / refAspect;
+        const float trimU = (u1 - u0) * (1.0f - visibleFracX) * 0.5f;
+        out.u0 = u0 + trimU;
+        out.u1 = u1 - trimU;
+    }
+    return out;
+}
+
+// Classifies how a fullscreen (0..1 x 0..1) unrotated, unmasked, alpha-blended 2D sprite fills a non-4:3 swapchain:
+// - Playing AVI video -> Fit4x3NoExtend (keep full 4:3 frame without cropping or edge smearing).
+// - 4:3 full-screen artwork (sampled texels >= 320x240 and aspect within 4:3 +/- 0.05, e.g. 800x600 sub-rect in
+//   Background_univ.png / Background_loading.png) -> CoverTopCropBottom (edge-to-edge width, top-aligned crop).
+// - Other fullscreen textures (1x1 dim ID_BACKGROUND_LEFT, square CH_P_Dark/er_t_black/CH_lornetka, 2:1 splash logos
+//   Techland_1024x512/Publisher1_1024x512) -> ExtendEdges (centered 4:3 rect with clamped edge extension).
+// SRC: Data/Menu/ChromeMenuBackground.scr:350-393, Data/Menu/ChromeLoadingScreen.scr:21-34,
+//      JavaChromeGame/Menu/Intro/MovieModule.java:49-107,243-250, JavaChromeGame/HUD/HUDBinoculars.java:18-28
+inline HudFullscreenMode ClassifyHudFullscreenMode(float sampledTexW,
+                                                   float sampledTexH,
+                                                   bool isAviVideo) {
+    if (isAviVideo) {
+        return HudFullscreenMode::Fit4x3NoExtend;
+    }
+    if (sampledTexW >= 320.0f && sampledTexH >= 240.0f) {
+        const float aspect = sampledTexW / sampledTexH;
+        if (aspect >= (kHudReferenceAspect - 0.05f) && aspect <= (kHudReferenceAspect + 0.05f)) {
+            return HudFullscreenMode::CoverTopCropBottom;
+        }
+    }
+    return HudFullscreenMode::ExtendEdges;
+}
+
+// Detects a thin bottom-edge horizontal progress bar anchored at virtual (0, virtH - h) whose width grows
+// proportionally from 0 to virtW (e.g. ChromeMenuModule.cProgressBar with nProgressSizeY=8, pos=(0, H-8),
+// size=(fPercent*W, 8)). Height cap (<= 16 px and <= 2% virtH) keeps 32x32 Cursor sprites excluded.
+// SRC: JavaChromeGame/ChromeMenuModule.java:73-77,198-210,227-235,420-428,
+//      JavaChromeEngine/Menu/Cursor.java:75-86, JavaChromeEngine/MenuNew/UICursor.java:39-51
+inline bool IsBottomEdgeProgressBarRect(float x, float y, float w, float h, float virtW, float virtH) {
+    if (virtW <= 0.0f || virtH <= 0.0f || w <= 0.0f || h <= 0.0f) {
+        return false;
+    }
+    const bool atLeftEdge = (x >= -1.0f && x <= 1.0f);
+    const bool atBottomEdge = ((y + h) >= virtH - 1.0f && (y + h) <= virtH + 1.0f);
+    const bool thinBar = (h <= 16.0f && h <= 0.02f * virtH);
+    const bool withinWidth = (w <= virtW + 1.0f);
+    return atLeftEdge && atBottomEdge && thinBar && withinWidth;
+}
+
+// Maps virtual X coordinate onto full swapchain width [0..swapW] proportionally (x / refW * swapW)
+// so a full-width loading progress bar sweeps smoothly from left edge (0) to right edge (swapW)
+// on any aspect ratio without jumping between Center/Left/Center anchors.
+// SRC: JavaChromeGame/ChromeMenuModule.java:227-235,420-428,
+//      ChromeEngine2.c:242603-242628 (FUN_101d4660: CLoadingProgress 0..1 progress)
+inline float MapFullWidthSpanX(float virtualX, float refW, float swapW) {
+    if (refW <= 0.0f || swapW <= 0.0f) {
+        return 0.0f;
+    }
+    return (virtualX / refW) * swapW;
 }
 
 } // namespace chrome::renderer

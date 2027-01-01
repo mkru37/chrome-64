@@ -43,8 +43,13 @@ std::filesystem::path ResolveWaterScriptPath(const std::string& rawPath,
 
     if (auto p = check(std::filesystem::path(rawPath)); !p.empty()) return p;
     if (auto p = check(dataDir / rawPath); !p.empty()) return p;
+    if (auto p = check(dataDir.parent_path() / rawPath); !p.empty()) return p;
     if (auto p = check(dataDir / "materials" / "water" / rawPath); !p.empty()) return p;
     if (auto p = check(dataDir / "materials" / rawPath); !p.empty()) return p;
+    const std::string leaf = std::filesystem::path(rawPath).filename().string();
+    if (!leaf.empty() && leaf != rawPath) {
+        if (auto p = check(dataDir / "materials" / "water" / leaf); !p.empty()) return p;
+    }
     if (rawPath.find('.') == std::string::npos) {
         if (auto p = check(dataDir / "materials" / "water" / (rawPath + ".mat")); !p.empty()) return p;
     }
@@ -63,6 +68,7 @@ bool RuntimeWaterSystem::LoadWater(const std::string& scriptPath,
     // SRC: Original/Data/materials/water/Level00_Water.mat:1-5, ChromeEngine2.c:37658-37760 (FUN_10037390)
     state_.scriptPath = scriptPath;
     state_.waterLevel = waterLevel;
+    state_.waterPos[1] = waterLevel;
     state_.loaded = true;
     state_.enabled = true;
     state_.borderTexturePath.clear();
@@ -106,6 +112,40 @@ bool RuntimeWaterSystem::LoadWater(const std::string& scriptPath,
         }
     }
     return true;
+}
+
+bool RuntimeWaterSystem::LoadFromLevelMap(const chrome::level::RuntimeLevelWater& mapWater,
+                                          const std::filesystem::path& dataDir) {
+    // SRC: ChromeEngine2.c:18725-18729 (chunk 0x0019), 37690-37758 (FUN_10037390 CWater)
+    Clear();
+    if (!mapWater.present) {
+        return false;
+    }
+    const bool scriptOk = LoadWater(mapWater.material_path, mapWater.pos[1], dataDir);
+    state_.loaded = true;
+    state_.enabled = mapWater.enabled;
+    state_.waterPos[0] = mapWater.pos[0];
+    state_.waterPos[1] = mapWater.pos[1];
+    state_.waterPos[2] = mapWater.pos[2];
+    state_.waterSize[0] = mapWater.size[0];
+    state_.waterSize[1] = mapWater.size[1];
+    state_.waterSize[2] = mapWater.size[2];
+    state_.waterLevel = mapWater.pos[1];
+    if (mapWater.has_underwater_params) {
+        SetUnderWaterFOVWave(mapWater.fov_wave_speed_lr, mapWater.fov_wave_speed_tb, mapWater.fov_wave_amplitude);
+        SetUnderWaterFog(mapWater.underwater_fog_enabled,
+                         mapWater.underwater_fog_color[0],
+                         mapWater.underwater_fog_color[1],
+                         mapWater.underwater_fog_color[2],
+                         mapWater.underwater_fog_near,
+                         mapWater.underwater_fog_far);
+        SetUnderWaterParams(mapWater.underwater_color[0],
+                            mapWater.underwater_color[1],
+                            mapWater.underwater_color[2],
+                            mapWater.underwater_color[3],
+                            mapWater.underwater_sky_visible);
+    }
+    return scriptOk || state_.loaded;
 }
 
 void RuntimeWaterSystem::SetUnderWaterFOVWave(float speedLR, float speedTB, float amplitude) {
@@ -182,60 +222,109 @@ void RuntimeWaterSystem::BuildWaterSurfaceMesh(float minX,
                                                float maxZ,
                                                float timeSec,
                                                std::vector<chrome::renderer::GpuVertex3D>& outVerts,
-                                               std::vector<uint32_t>& outIndices) const {
-    // SRC: Original/Data/materials/Templates/_Water.mtt:1-447 (two-layer scrolling noise + border UV)
+                                               std::vector<uint32_t>& outIndices,
+                                               float outerExtent) const {
+    // SRC: Original/Data/materials/Templates/_Water.mtt:421-445 (ShaderQuality 1 planar noise scrolling),
+    //      ChromeEngine2.c:38000-38025 (FUN_10037d20 8 outer water quads),
+    //      ChromeEngine2.dll:0x10038A53-0x10038B85 & 0x102A0A04 (outer water extent = 1000000.0f)
     outVerts.clear();
     outIndices.clear();
-    if (!state_.loaded || !state_.enabled || maxX <= minX || maxZ <= minZ) {
+    if (!state_.loaded || !state_.enabled) {
+        return;
+    }
+    if (maxX < minX || maxZ < minZ) {
+        return;
+    }
+    if (maxX == minX && maxZ == minZ && outerExtent <= 0.0f) {
         return;
     }
 
-    constexpr int kGridN = 16;
-    const float dx = (maxX - minX) / static_cast<float>(kGridN);
-    const float dz = (maxZ - minZ) / static_cast<float>(kGridN);
-    // SRC: Original/Data/materials/Templates/_Water.mtt:22-23
-    // TexMod("scale", "const", 0.0002, 0, 0, "const", 0.0001, 0, 0)
+    // SRC: Original/Data/materials/Templates/_Water.mtt:428-429
+    // TexMod("scale", "const", 0.0004, 0, 0, "const", 0.0002, 0, 0)
     // TexMod("translate", "lin", 0, 0.0001, 0, "lin", 0, 0.01, 0)
     const float scrollU = timeSec * 0.0001f;
     const float scrollV = timeSec * 0.01f;
-    constexpr float kNoiseScaleU = 0.0002f;
-    constexpr float kNoiseScaleV = 0.0001f;
+    constexpr float kNoiseScaleU = 0.0004f;
+    constexpr float kNoiseScaleV = 0.0002f;
 
-    outVerts.reserve(static_cast<size_t>((kGridN + 1) * (kGridN + 1)));
-    for (int gz = 0; gz <= kGridN; ++gz) {
-        const float z = minZ + dz * static_cast<float>(gz);
-        for (int gx = 0; gx <= kGridN; ++gx) {
-            const float x = minX + dx * static_cast<float>(gx);
-            chrome::renderer::GpuVertex3D v{};
-            v.pos[0] = x;
-            v.pos[1] = state_.waterLevel;
-            v.pos[2] = z;
-            v.normal[0] = 0.0f;
-            v.normal[1] = 1.0f;
-            v.normal[2] = 0.0f;
-            v.uv0[0] = x * kNoiseScaleU + scrollU;
-            v.uv0[1] = z * kNoiseScaleV + scrollV;
-            v.uv1[0] = (x - minX) * state_.terrainSizeUvScale;
-            v.uv1[1] = (z - minZ) * state_.terrainSizeUvScale;
-            v.uv_lmap[0] = 0.5f;
-            v.uv_lmap[1] = 0.5f;
-            outVerts.push_back(v);
+    auto makeWaterVertex = [&](float x, float z) -> chrome::renderer::GpuVertex3D {
+        chrome::renderer::GpuVertex3D v{};
+        v.pos[0] = x;
+        v.pos[1] = state_.waterLevel;
+        v.pos[2] = z;
+        v.normal[0] = 0.0f;
+        v.normal[1] = 1.0f;
+        v.normal[2] = 0.0f;
+        v.uv0[0] = x * kNoiseScaleU + scrollU;
+        v.uv0[1] = z * kNoiseScaleV + scrollV;
+        v.uv1[0] = x * state_.terrainSizeUvScale;
+        v.uv1[1] = z * state_.terrainSizeUvScale;
+        v.uv_lmap[0] = 0.5f;
+        v.uv_lmap[1] = 0.5f;
+        return v;
+    };
+
+    auto appendQuad = [&](float x0, float x1, float z0, float z1) {
+        if (x1 <= x0 || z1 <= z0) return;
+        const uint32_t base = static_cast<uint32_t>(outVerts.size());
+        outVerts.push_back(makeWaterVertex(x0, z0));
+        outVerts.push_back(makeWaterVertex(x1, z0));
+        outVerts.push_back(makeWaterVertex(x0, z1));
+        outVerts.push_back(makeWaterVertex(x1, z1));
+        outIndices.push_back(base + 0u);
+        outIndices.push_back(base + 2u);
+        outIndices.push_back(base + 1u);
+        outIndices.push_back(base + 1u);
+        outIndices.push_back(base + 2u);
+        outIndices.push_back(base + 3u);
+    };
+
+    if (maxX > minX && maxZ > minZ) {
+        constexpr int kGridN = 16;
+        const float dx = (maxX - minX) / static_cast<float>(kGridN);
+        const float dz = (maxZ - minZ) / static_cast<float>(kGridN);
+        outVerts.reserve(static_cast<size_t>((kGridN + 1) * (kGridN + 1) + 32));
+        for (int gz = 0; gz <= kGridN; ++gz) {
+            const float z = minZ + dz * static_cast<float>(gz);
+            for (int gx = 0; gx <= kGridN; ++gx) {
+                const float x = minX + dx * static_cast<float>(gx);
+                outVerts.push_back(makeWaterVertex(x, z));
+            }
+        }
+        outIndices.reserve(static_cast<size_t>(kGridN * kGridN * 6 + 48));
+        for (int gz = 0; gz < kGridN; ++gz) {
+            for (int gx = 0; gx < kGridN; ++gx) {
+                const uint32_t i00 = static_cast<uint32_t>(gz * (kGridN + 1) + gx);
+                const uint32_t i10 = i00 + 1u;
+                const uint32_t i01 = i00 + static_cast<uint32_t>(kGridN + 1);
+                const uint32_t i11 = i01 + 1u;
+                outIndices.push_back(i00);
+                outIndices.push_back(i01);
+                outIndices.push_back(i10);
+                outIndices.push_back(i10);
+                outIndices.push_back(i01);
+                outIndices.push_back(i11);
+            }
         }
     }
 
-    outIndices.reserve(static_cast<size_t>(kGridN * kGridN * 6));
-    for (int gz = 0; gz < kGridN; ++gz) {
-        for (int gx = 0; gx < kGridN; ++gx) {
-            const uint32_t i00 = static_cast<uint32_t>(gz * (kGridN + 1) + gx);
-            const uint32_t i10 = i00 + 1u;
-            const uint32_t i01 = i00 + static_cast<uint32_t>(kGridN + 1);
-            const uint32_t i11 = i01 + 1u;
-            outIndices.push_back(i00);
-            outIndices.push_back(i01);
-            outIndices.push_back(i10);
-            outIndices.push_back(i10);
-            outIndices.push_back(i01);
-            outIndices.push_back(i11);
+    // 8 surrounding outer ocean quads extending from [minX..maxX] x [minZ..maxZ] out to +-outerExtent
+    // SRC: ChromeEngine2.dll:0x10038A53-0x10038B85, 0x102A0A04 (1000000.0f), ChromeEngine2.c:38000-38025 (FUN_10037d20)
+    if (outerExtent > 0.0f) {
+        const float loX = std::min(-outerExtent, minX);
+        const float hiX = std::max(outerExtent, maxX);
+        const float loZ = std::min(-outerExtent, minZ);
+        const float hiZ = std::max(outerExtent, maxZ);
+        appendQuad(maxX, hiX, loZ, minZ); // SE corner (+0x50)
+        appendQuad(loX, minX, loZ, minZ); // SW corner (+0x64)
+        appendQuad(maxX, hiX, minZ, maxZ); // East strip (+0x78)
+        appendQuad(loX, minX, minZ, maxZ); // West strip (+0x8C)
+        appendQuad(maxX, hiX, maxZ, hiZ); // NE corner (+0xA0)
+        appendQuad(loX, minX, maxZ, hiZ); // NW corner (+0xB4)
+        appendQuad(minX, maxX, loZ, minZ); // South strip (+0xC8)
+        appendQuad(minX, maxX, maxZ, hiZ); // North strip (+0xDC)
+        if (maxX == minX || maxZ == minZ) {
+            appendQuad(loX, hiX, loZ, hiZ);
         }
     }
 }

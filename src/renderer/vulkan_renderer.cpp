@@ -108,6 +108,16 @@ FrustumPlanes ExtractFrustumPlanesFromViewProj(const float viewProj[16]) {
     for (int i = 0; i < 6; ++i) {
         const float lenSq = raw[i][0] * raw[i][0] + raw[i][1] * raw[i][1] + raw[i][2] * raw[i][2];
         if (!std::isfinite(lenSq) || lenSq <= 1e-12f) {
+            // Infinite Reversed-Z projection (FUN_10217240: proj[10]=0, proj[14]=zNear) yields r2=(0,0,0,zNear),
+            // so plane 5 (-r2) has zero normal and d=-zNear <= 0 (no far clip plane). Keep planes 0..4 active!
+            // SRC: ChromeEngine2.c:285041-285075 (FUN_10217240 infinite-far projection), 285334 (FUN_10217a30)
+            if (i == 5 && std::isfinite(lenSq) && std::isfinite(raw[5][3]) && raw[5][3] <= 0.0f) {
+                f.planes[5][0] = 0.0f;
+                f.planes[5][1] = 0.0f;
+                f.planes[5][2] = 0.0f;
+                f.planes[5][3] = -1.0f;
+                continue;
+            }
             f.valid = false;
             return f;
         }
@@ -421,8 +431,8 @@ bool RuntimeVulkanRenderer::InitCore(uint32_t width,
     cmdAlloc.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
     cmdAlloc.commandPool = commandPool_;
     cmdAlloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    cmdAlloc.commandBufferCount = 1;
-    res = vk.vkAllocateCommandBuffers(device_, &cmdAlloc, &renderCmd_);
+    cmdAlloc.commandBufferCount = kMaxFramesInFlight;
+    res = vk.vkAllocateCommandBuffers(device_, &cmdAlloc, renderCmds_);
     if (res != VK_SUCCESS) {
         outError = "vkAllocateCommandBuffers failed";
         Shutdown();
@@ -431,12 +441,18 @@ bool RuntimeVulkanRenderer::InitCore(uint32_t width,
 
     VkFenceCreateInfo fenceInfo{};
     fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-    res = vk.vkCreateFence(device_, &fenceInfo, nullptr, &renderFence_);
-    if (res != VK_SUCCESS) {
-        outError = "vkCreateFence failed";
-        Shutdown();
-        return false;
+    fenceInfo.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+    for (uint32_t i = 0; i < kMaxFramesInFlight; ++i) {
+        res = vk.vkCreateFence(device_, &fenceInfo, nullptr, &renderFences_[i]);
+        if (res != VK_SUCCESS) {
+            outError = "vkCreateFence failed";
+            Shutdown();
+            return false;
+        }
+        frameSlotInFlight_[i] = false;
     }
+    currentFrame_ = 0u;
+    frameCounter_ = 0u;
 
     // Create samplers (repeat for diffuse/detail, clamp for lightmap/shadow/clamp materials)
     // SRC: ChromeEngine2.c:321121-321288 (FUN_10242f80 RD3DMaterial::SetTexture: trilinear + MaxAnisotropy),
@@ -520,6 +536,13 @@ void RuntimeVulkanRenderer::Shutdown() {
 
     if (device_ != nullptr) {
         for (auto& m : meshes_) {
+            for (uint32_t f = 0; f < kMaxFramesInFlight; ++f) {
+                if (m.dynamic_vb_mapped[f] != nullptr && m.dynamic_vertex_buffers[f].memory != nullptr) {
+                    vk.vkUnmapMemory(device_, m.dynamic_vertex_buffers[f].memory);
+                    m.dynamic_vb_mapped[f] = nullptr;
+                }
+                DestroyBuffer(m.dynamic_vertex_buffers[f]);
+            }
             DestroyBuffer(m.vertex_buffer);
             DestroyBuffer(m.index_buffer);
         }
@@ -531,12 +554,20 @@ void RuntimeVulkanRenderer::Shutdown() {
         textures_.clear();
         materialSets_.clear();
 
-        DestroyBuffer(sceneUboBuffer_);
-        DestroyBuffer(hudVertexBuffer_);
+        for (uint32_t f = 0; f < kMaxFramesInFlight; ++f) {
+            if (sceneUboMapped_[f] != nullptr && sceneUboBuffers_[f].memory != nullptr) {
+                vk.vkUnmapMemory(device_, sceneUboBuffers_[f].memory);
+                sceneUboMapped_[f] = nullptr;
+            }
+            DestroyBuffer(sceneUboBuffers_[f]);
+            if (hudVertexMapped_[f] != nullptr && hudVertexBuffers_[f].memory != nullptr) {
+                vk.vkUnmapMemory(device_, hudVertexBuffers_[f].memory);
+                hudVertexMapped_[f] = nullptr;
+            }
+            DestroyBuffer(hudVertexBuffers_[f]);
+            if (imageAvailableSems_[f]) vk.vkDestroySemaphore(device_, imageAvailableSems_[f], nullptr);
+        }
         hudVertexCapacity_ = 0;
-
-        if (renderFinishedSem_) vk.vkDestroySemaphore(device_, renderFinishedSem_, nullptr);
-        if (imageAvailableSem_) vk.vkDestroySemaphore(device_, imageAvailableSem_, nullptr);
         if (hudMultiplyPipeline_) vk.vkDestroyPipeline(device_, hudMultiplyPipeline_, nullptr);
         if (hudAdditiveOneOnePipeline_) vk.vkDestroyPipeline(device_, hudAdditiveOneOnePipeline_, nullptr);
         if (hudAdditivePipeline_) vk.vkDestroyPipeline(device_, hudAdditivePipeline_, nullptr);
@@ -603,7 +634,9 @@ void RuntimeVulkanRenderer::Shutdown() {
 
         if (samplerClamp_) vk.vkDestroySampler(device_, samplerClamp_, nullptr);
         if (samplerRepeat_) vk.vkDestroySampler(device_, samplerRepeat_, nullptr);
-        if (renderFence_) vk.vkDestroyFence(device_, renderFence_, nullptr);
+        for (uint32_t f = 0; f < kMaxFramesInFlight; ++f) {
+            if (renderFences_[f]) vk.vkDestroyFence(device_, renderFences_[f], nullptr);
+        }
         if (commandPool_) vk.vkDestroyCommandPool(device_, commandPool_, nullptr);
 
         vk.vkDestroyDevice(device_, nullptr);
@@ -616,8 +649,19 @@ void RuntimeVulkanRenderer::Shutdown() {
         vk.vkDestroyInstance(instance_, nullptr);
     }
 
-    renderFinishedSem_ = nullptr;
-    imageAvailableSem_ = nullptr;
+    swapchainRenderFinishedSems_.clear();
+    swapchainImagesInFlight_.clear();
+    for (uint32_t f = 0; f < kMaxFramesInFlight; ++f) {
+        imageAvailableSems_[f] = nullptr;
+        sceneUboMapped_[f] = nullptr;
+        hudVertexMapped_[f] = nullptr;
+        sceneDescriptorSets_[f] = nullptr;
+        renderFences_[f] = nullptr;
+        renderCmds_[f] = nullptr;
+        frameSlotInFlight_[f] = false;
+    }
+    currentFrame_ = 0u;
+    frameCounter_ = 0u;
     hudMultiplyPipeline_ = nullptr;
     hudAdditiveOneOnePipeline_ = nullptr;
     hudAdditivePipeline_ = nullptr;
@@ -681,7 +725,6 @@ void RuntimeVulkanRenderer::Shutdown() {
     shadowSampler_ = nullptr;
     pipelineLayout_ = nullptr;
     descriptorPool_ = nullptr;
-    sceneDescriptorSet_ = nullptr;
     materialSetLayout_ = nullptr;
     sceneSetLayout_ = nullptr;
     offscreenFramebuffer_ = nullptr;
@@ -691,8 +734,6 @@ void RuntimeVulkanRenderer::Shutdown() {
     samplerAnisotropyEnabled_ = false;
     maxSamplerAnisotropy_ = 1.0f;
     rgba8SupportsLinearBlit_ = false;
-    renderFence_ = nullptr;
-    renderCmd_ = nullptr;
     commandPool_ = nullptr;
     graphicsQueue_ = nullptr;
     device_ = nullptr;
@@ -1056,9 +1097,12 @@ bool RuntimeVulkanRenderer::CreateOffscreenRenderPassAndFramebuffer(std::string&
     VkSubpassDependency deps[2]{};
     deps[0].srcSubpass = VK_SUBPASS_EXTERNAL;
     deps[0].dstSubpass = 0;
-    deps[0].srcStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
-    deps[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT;
-    deps[0].srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+    deps[0].srcStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
+                           VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+    deps[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                           VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+    deps[0].srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT |
+                            VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
     deps[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
 
     deps[1].srcSubpass = 0;
@@ -1147,9 +1191,9 @@ bool RuntimeVulkanRenderer::CreateShadowResources(std::string& outError) {
     VkSubpassDependency deps[2]{};
     deps[0].srcSubpass = VK_SUBPASS_EXTERNAL;
     deps[0].dstSubpass = 0;
-    deps[0].srcStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
-    deps[0].dstStageMask = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT;
-    deps[0].srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    deps[0].srcStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+    deps[0].dstStageMask = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+    deps[0].srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
     deps[0].dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
 
     deps[1].srcSubpass = 0;
@@ -1262,7 +1306,7 @@ bool RuntimeVulkanRenderer::CreateDescriptorsAndPipelines(std::string& outError)
         return false;
     }
 
-    // Descriptor pool (1 scene set + 1 composite set + up to 16384 material sets, freeable on module unload)
+    // Descriptor pool (kMaxFramesInFlight scene sets + 1 composite set + up to 16384 material sets, freeable on module unload)
     // SRC: ChromeEngine2.c:291560-291850 (CMaterialMgr::LoadMaterial resource pool & lifecycle across levels)
     VkDescriptorPoolSize poolSizes[2] = {
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 8},
@@ -1279,30 +1323,34 @@ bool RuntimeVulkanRenderer::CreateDescriptorsAndPipelines(std::string& outError)
         return false;
     }
 
-    // Create host-visible scene UBO buffer (TRANSFER_DST supports vkCmdUpdateBuffer for post-HUD 3D overlays)
-    if (!CreateBuffer(sizeof(GpuSceneUniforms),
-                      VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                      sceneUboBuffer_,
-                      outError)) {
-        return false;
+    // Create per-frame host-visible scene UBO buffers (persistently mapped; TRANSFER_DST supports vkCmdUpdateBuffer for 3D overlays)
+    // SRC: ChromeEngine2.c:238664-239050 (CGame::Render; Etap 11.1 2 Frames-in-Flight UBO ring)
+    VkDescriptorSetLayout sceneLayouts[kMaxFramesInFlight]{};
+    for (uint32_t f = 0; f < kMaxFramesInFlight; ++f) {
+        sceneLayouts[f] = sceneSetLayout_;
+        if (!CreateBuffer(sizeof(GpuSceneUniforms),
+                          VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                          sceneUboBuffers_[f],
+                          outError)) {
+            return false;
+        }
+        if (vk.vkMapMemory(device_, sceneUboBuffers_[f].memory, 0, sizeof(GpuSceneUniforms), 0, &sceneUboMapped_[f]) != VK_SUCCESS) {
+            outError = "vkMapMemory (scene UBO persistent) failed";
+            return false;
+        }
     }
 
-    // Allocate & bind scene descriptor set
+    // Allocate & bind per-frame scene descriptor sets
     VkDescriptorSetAllocateInfo allocInfo{};
     allocInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
     allocInfo.descriptorPool = descriptorPool_;
-    allocInfo.descriptorSetCount = 1;
-    allocInfo.pSetLayouts = &sceneSetLayout_;
-    if (vk.vkAllocateDescriptorSets(device_, &allocInfo, &sceneDescriptorSet_) != VK_SUCCESS) {
+    allocInfo.descriptorSetCount = kMaxFramesInFlight;
+    allocInfo.pSetLayouts = sceneLayouts;
+    if (vk.vkAllocateDescriptorSets(device_, &allocInfo, sceneDescriptorSets_) != VK_SUCCESS) {
         outError = "vkAllocateDescriptorSets (scene) failed";
         return false;
     }
-
-    VkDescriptorBufferInfo bufInfo{};
-    bufInfo.buffer = sceneUboBuffer_.buffer;
-    bufInfo.offset = 0;
-    bufInfo.range = sizeof(GpuSceneUniforms);
 
     VkDescriptorImageInfo shadowImgInfo{};
     shadowImgInfo.sampler = shadowSampler_;
@@ -1314,26 +1362,33 @@ bool RuntimeVulkanRenderer::CreateDescriptorsAndPipelines(std::string& outError)
     localShadowImgInfo.imageView = localShadowDepth_.view;
     localShadowImgInfo.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
 
-    VkWriteDescriptorSet sceneWrites[3]{};
-    sceneWrites[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-    sceneWrites[0].dstSet = sceneDescriptorSet_;
-    sceneWrites[0].dstBinding = 0;
-    sceneWrites[0].descriptorCount = 1;
-    sceneWrites[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-    sceneWrites[0].pBufferInfo = &bufInfo;
-    sceneWrites[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-    sceneWrites[1].dstSet = sceneDescriptorSet_;
-    sceneWrites[1].dstBinding = 1;
-    sceneWrites[1].descriptorCount = 1;
-    sceneWrites[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    sceneWrites[1].pImageInfo = &shadowImgInfo;
-    sceneWrites[2].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-    sceneWrites[2].dstSet = sceneDescriptorSet_;
-    sceneWrites[2].dstBinding = 2;
-    sceneWrites[2].descriptorCount = 1;
-    sceneWrites[2].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    sceneWrites[2].pImageInfo = &localShadowImgInfo;
-    vk.vkUpdateDescriptorSets(device_, 3, sceneWrites, 0, nullptr);
+    for (uint32_t f = 0; f < kMaxFramesInFlight; ++f) {
+        VkDescriptorBufferInfo bufInfo{};
+        bufInfo.buffer = sceneUboBuffers_[f].buffer;
+        bufInfo.offset = 0;
+        bufInfo.range = sizeof(GpuSceneUniforms);
+
+        VkWriteDescriptorSet sceneWrites[3]{};
+        sceneWrites[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        sceneWrites[0].dstSet = sceneDescriptorSets_[f];
+        sceneWrites[0].dstBinding = 0;
+        sceneWrites[0].descriptorCount = 1;
+        sceneWrites[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        sceneWrites[0].pBufferInfo = &bufInfo;
+        sceneWrites[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        sceneWrites[1].dstSet = sceneDescriptorSets_[f];
+        sceneWrites[1].dstBinding = 1;
+        sceneWrites[1].descriptorCount = 1;
+        sceneWrites[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        sceneWrites[1].pImageInfo = &shadowImgInfo;
+        sceneWrites[2].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        sceneWrites[2].dstSet = sceneDescriptorSets_[f];
+        sceneWrites[2].dstBinding = 2;
+        sceneWrites[2].descriptorCount = 1;
+        sceneWrites[2].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        sceneWrites[2].pImageInfo = &localShadowImgInfo;
+        vk.vkUpdateDescriptorSets(device_, 3, sceneWrites, 0, nullptr);
+    }
 
     // Pipeline layout (2 sets + 80 B push constants)
     VkDescriptorSetLayout setLayouts[2] = {sceneSetLayout_, materialSetLayout_};
@@ -1896,22 +1951,44 @@ bool RuntimeVulkanRenderer::UploadDynamicMesh(const std::vector<GpuVertex3D>& ve
     mesh.vertex_count = static_cast<uint32_t>(vertices.size());
     mesh.index_count = static_cast<uint32_t>(indices.size());
     mesh.is_dynamic = true;
+    mesh.active_vb_slot = 0u;
+    mesh.last_update_frame_id = UINT64_MAX;
     mesh.has_aabb = ComputeVerticesAabb(vertices, mesh.aabb_min, mesh.aabb_max);
 
-    if (!CreateBuffer(vbSize, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
-                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                      mesh.vertex_buffer, outError) ||
-        !CreateBuffer(ibSize, VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
-                      VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, mesh.index_buffer, outError)) {
-        DestroyBuffer(mesh.vertex_buffer);
+    auto cleanupDynamicMesh = [&]() {
+        for (uint32_t f = 0; f < kMaxFramesInFlight; ++f) {
+            if (mesh.dynamic_vb_mapped[f] != nullptr && mesh.dynamic_vertex_buffers[f].memory != nullptr) {
+                vk.vkUnmapMemory(device_, mesh.dynamic_vertex_buffers[f].memory);
+                mesh.dynamic_vb_mapped[f] = nullptr;
+            }
+            DestroyBuffer(mesh.dynamic_vertex_buffers[f]);
+        }
         DestroyBuffer(mesh.index_buffer);
+    };
+
+    for (uint32_t f = 0; f < kMaxFramesInFlight; ++f) {
+        if (!CreateBuffer(vbSize, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                          mesh.dynamic_vertex_buffers[f], outError)) {
+            cleanupDynamicMesh();
+            DestroyBuffer(ibStage);
+            return false;
+        }
+        if (vk.vkMapMemory(device_, mesh.dynamic_vertex_buffers[f].memory, 0, vbSize, 0, &mesh.dynamic_vb_mapped[f]) != VK_SUCCESS) {
+            outError = "vkMapMemory (dynamic mesh VB) failed";
+            cleanupDynamicMesh();
+            DestroyBuffer(ibStage);
+            return false;
+        }
+        std::memcpy(mesh.dynamic_vb_mapped[f], vertices.data(), static_cast<size_t>(vbSize));
+    }
+
+    if (!CreateBuffer(ibSize, VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+                      VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, mesh.index_buffer, outError)) {
+        cleanupDynamicMesh();
         DestroyBuffer(ibStage);
         return false;
     }
-
-    vk.vkMapMemory(device_, mesh.vertex_buffer.memory, 0, vbSize, 0, &mapped);
-    std::memcpy(mapped, vertices.data(), static_cast<size_t>(vbSize));
-    vk.vkUnmapMemory(device_, mesh.vertex_buffer.memory);
 
     const bool ok = ExecuteImmediateCommands([&](VkCommandBuffer cmd) {
         VkBufferCopy c2{0, 0, ibSize};
@@ -1920,8 +1997,7 @@ bool RuntimeVulkanRenderer::UploadDynamicMesh(const std::vector<GpuVertex3D>& ve
 
     DestroyBuffer(ibStage);
     if (!ok) {
-        DestroyBuffer(mesh.vertex_buffer);
-        DestroyBuffer(mesh.index_buffer);
+        cleanupDynamicMesh();
         return false;
     }
 
@@ -1940,14 +2016,19 @@ bool RuntimeVulkanRenderer::UpdateMeshVertices(uint32_t meshHandle,
     // SRC: ChromeEngine2.c:172750-172759 (CFXManager::Create), 173517-173680 (FUN_10168ab0 FlushQuads)
     if (!mesh.is_dynamic || vertices.empty() || vertices.size() > mesh.vertex_count) return false;
 
-    const auto& vk = loader_.Fn();
-    const VkDeviceSize vbSize = vertices.size() * sizeof(GpuVertex3D);
-    void* mapped = nullptr;
-    if (vk.vkMapMemory(device_, mesh.vertex_buffer.memory, 0, vbSize, 0, &mapped) != VK_SUCCESS) {
-        return false;
+    // Etap 11.1: Wait for the N-2 frame slot before writing dynamic vertices so the previous in-flight
+    // frame (N-1) continues reading the other slot undisturbed with zero CPU/GPU race.
+    EnsureCurrentFrameSlotIdle();
+    if (mesh.last_update_frame_id != frameCounter_) {
+        mesh.active_vb_slot = 1u - mesh.active_vb_slot;
+        mesh.last_update_frame_id = frameCounter_;
     }
+
+    void* mapped = mesh.dynamic_vb_mapped[mesh.active_vb_slot];
+    if (mapped == nullptr) return false;
+
+    const VkDeviceSize vbSize = vertices.size() * sizeof(GpuVertex3D);
     std::memcpy(mapped, vertices.data(), static_cast<size_t>(vbSize));
-    vk.vkUnmapMemory(device_, mesh.vertex_buffer.memory);
     mesh.has_aabb = ComputeVerticesAabb(vertices, mesh.aabb_min, mesh.aabb_max);
     ++framePerf_.vbUpdates;
     framePerf_.vbUpdateBytes += static_cast<uint64_t>(vbSize);
@@ -2362,7 +2443,7 @@ void RuntimeVulkanRenderer::RecordShadowPass(VkCommandBuffer cmd,
 
     vk.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowPipeline_);
     vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_,
-                               0, 1, &sceneDescriptorSet_, 0, nullptr);
+                               0, 1, &sceneDescriptorSets_[currentFrame_], 0, nullptr);
 
     // Pre-collect eligible shadow casters and their world-space AABBs once across all 4 CSM cascades
     struct ShadowCaster {
@@ -2463,7 +2544,8 @@ void RuntimeVulkanRenderer::RecordShadowPass(VkCommandBuffer cmd,
 
             if (item.mesh_handle != currentMeshHandle) {
                 const VkDeviceSize vbOffset = 0;
-                vk.vkCmdBindVertexBuffers(cmd, 0, 1, &mesh.vertex_buffer.buffer, &vbOffset);
+                const VkBuffer vb = ActiveVertexBuffer(mesh);
+                vk.vkCmdBindVertexBuffers(cmd, 0, 1, &vb, &vbOffset);
                 vk.vkCmdBindIndexBuffer(cmd, mesh.index_buffer.buffer, 0, VK_INDEX_TYPE_UINT32);
                 currentMeshHandle = item.mesh_handle;
             }
@@ -2503,7 +2585,7 @@ void RuntimeVulkanRenderer::RecordLocalShadowPass(VkCommandBuffer cmd,
 
     vk.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowPipeline_);
     vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_,
-                               0, 1, &sceneDescriptorSet_, 0, nullptr);
+                               0, 1, &sceneDescriptorSets_[currentFrame_], 0, nullptr);
 
     struct LocalCaster {
         const VulkanDrawItem* item = nullptr;
@@ -2614,7 +2696,8 @@ void RuntimeVulkanRenderer::RecordLocalShadowPass(VkCommandBuffer cmd,
 
                 if (item.mesh_handle != currentMeshHandle) {
                     const VkDeviceSize vbOffset = 0;
-                    vk.vkCmdBindVertexBuffers(cmd, 0, 1, &mesh.vertex_buffer.buffer, &vbOffset);
+                    const VkBuffer vb = ActiveVertexBuffer(mesh);
+                    vk.vkCmdBindVertexBuffers(cmd, 0, 1, &vb, &vbOffset);
                     vk.vkCmdBindIndexBuffer(cmd, mesh.index_buffer.buffer, 0, VK_INDEX_TYPE_UINT32);
                     currentMeshHandle = item.mesh_handle;
                 }
@@ -2690,7 +2773,7 @@ void RuntimeVulkanRenderer::RecordOffscreenPass(VkCommandBuffer cmd,
     vk.vkCmdSetScissor(cmd, 0, 1, &scissor);
 
     vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_,
-                               0, 1, &sceneDescriptorSet_, 0, nullptr);
+                               0, 1, &sceneDescriptorSets_[currentFrame_], 0, nullptr);
 
     // Order draws: Background (Skybox) -> Opaque (sorted by pipeline/material/mesh) -> Decal -> Translucent (back-to-front) -> AlwaysOnTop
     // SRC: ChromeEngine2.c:285334 (FUN_10217a30 frustum), 272638 (FUN_102030f0 AABB cull),
@@ -2749,6 +2832,7 @@ void RuntimeVulkanRenderer::RecordOffscreenPass(VkCommandBuffer cmd,
         uint32_t mesh_handle;
         uint8_t layer; // 0 = world, 1 = always_on_top (FPP hands/weapon)
         uint8_t bucket;
+        uint8_t bg_sub_order; // 0 = CSky dome, 1 = non-sky Background (CTerrain::RenderHorizon)
         uint8_t pass_index; // 0..3 multi-pass order (FUN_102486a0)
         float dist_sq;
     };
@@ -2845,6 +2929,7 @@ void RuntimeVulkanRenderer::RecordOffscreenPass(VkCommandBuffer cmd,
             item.mesh_handle,
             item.always_on_top ? uint8_t{1} : uint8_t{0},
             b,
+            (b == static_cast<uint8_t>(SortBucket::Background) && !item.is_sky) ? uint8_t{1} : uint8_t{0},
             item.pass_index,
             d2
         });
@@ -2853,6 +2938,9 @@ void RuntimeVulkanRenderer::RecordOffscreenPass(VkCommandBuffer cmd,
     std::stable_sort(order.begin(), order.end(), [](const DrawOrderEntry& a, const DrawOrderEntry& b) {
         if (a.layer != b.layer) return a.layer < b.layer;
         if (a.bucket != b.bucket) return a.bucket < b.bucket;
+        // Inside Background, draw CSky dome (bg_sub_order=0) strictly before CTerrain::RenderHorizon (bg_sub_order=1)
+        // SRC: ChromeEngine2.c:21149-21153 (FUN_10035b50 CSky::Render -> FUN_1002f160 CTerrain::RenderHorizon)
+        if (a.bg_sub_order != b.bg_sub_order) return a.bg_sub_order < b.bg_sub_order;
         if (a.bucket == static_cast<uint8_t>(SortBucket::Translucent)) {
             if (a.dist_sq != b.dist_sq) return a.dist_sq > b.dist_sq; // back-to-front
             // Preserve Pass #1..#4 order for co-located multi-pass translucent geometry (FUN_102486a0)
@@ -2894,7 +2982,18 @@ void RuntimeVulkanRenderer::RecordOffscreenPass(VkCommandBuffer cmd,
             ++framePerf_.pipelineSwitches3D;
         }
 
-        VkDescriptorSet matSet = materialSets_[item.material_binding];
+        uint32_t activeBinding = item.material_binding;
+        if (item.anim_frame_count > 1u && item.anim_fps > 0.0f) {
+            // SRC: ChromeEngine2.c:321139-321155 (FUN_10242f80 SetTexture: frameIdx = (uint)(int)(timeSec * animFps) % frameCount)
+            const uint32_t frameIdx = static_cast<uint32_t>(
+                std::max(0.0f, uniforms.camera_pos[3] * item.anim_fps)) % item.anim_frame_count;
+            if (frameIdx < kMaxMaterialAnimFrames &&
+                item.anim_material_bindings[frameIdx] != 0u &&
+                item.anim_material_bindings[frameIdx] < materialSets_.size()) {
+                activeBinding = item.anim_material_bindings[frameIdx];
+            }
+        }
+        VkDescriptorSet matSet = materialSets_[activeBinding];
         if (matSet == nullptr) {
             matSet = materialSets_[whiteMaterialBinding_];
         }
@@ -2907,6 +3006,25 @@ void RuntimeVulkanRenderer::RecordOffscreenPass(VkCommandBuffer cmd,
         GpuDrawPushConstants pc{};
         std::memcpy(pc.model, item.model, sizeof(pc.model));
         if (item.follow_camera_translation) {
+            if (item.sky_bound_radius > 1e-3f) {
+                // SRC: ChromeEngine2.dll:0x10035416-0x10035498 (CSky::SetData scales sky mesh by 1000000.0f / R; 0x49742400 at 0x102A09CC),
+                //      ChromeEngine2.c:285041-285075 (FUN_10217240 infinite-far projection);
+                //      Use exact 1000000.0f under Infinite Reversed-Z (proj[10]==0), clamping only for finite-far callers.
+                constexpr float kOriginalSkyRadius = 1000000.0f;
+                const bool infiniteFar = std::fabs(uniforms.proj[10]) <= 1e-6f;
+                float targetR = kOriginalSkyRadius;
+                if (!infiniteFar) {
+                    const float zNear = std::max(0.5f, uniforms.clip_params[0]);
+                    const float zFar = std::max(zNear + 10.0f, uniforms.clip_params[1]);
+                    targetR = std::min(kOriginalSkyRadius, std::max(zFar * 0.85f, 0.5f * (zNear + zFar)));
+                }
+                const float skyScale = targetR / item.sky_bound_radius;
+                for (int col = 0; col < 3; ++col) {
+                    pc.model[col * 4 + 0] *= skyScale;
+                    pc.model[col * 4 + 1] *= skyScale;
+                    pc.model[col * 4 + 2] *= skyScale;
+                }
+            }
             pc.model[12] = camX;
             pc.model[13] = camY;
             pc.model[14] = camZ;
@@ -2931,7 +3049,8 @@ void RuntimeVulkanRenderer::RecordOffscreenPass(VkCommandBuffer cmd,
         pc.material_params[0] = static_cast<float>(
             lmBit | (lmaskBits << 1u) | tmu0EnvBit | detailTexModBit | vdiffUv1Bit | detailMulSiBit |
             specMaskBit | (specStrQ << 12u) | (specPowQ << 16u));
-        // SRC: ChromeEngine2.c:295499-295545 (ColorOp D3DTOP_MODULATE/ADD/MODULATE2X/MULTIPLYADD), 294845 (PixelShader),
+        // SRC: ChromeEngine2.c:295499-295545 (ColorOp D3DTOP_MODULATE/ADD/MODULATE2X/SUBTRACT/MULTIPLYADD), 294845 (PixelShader),
+        //      322301-322305 (FUN_10244b60), Data/Materials/sky/Kosmos1024.mat:29,
         //      Data/materials/Templates/_Tex3_Rotate_NoLightmaps.mtt:37, _Pulsowanie.mtt:43, Sterowka.psh:25-33,
         //      LightmapMask.psh:15-17, Tex_Lightmap_AlphaEnv&SI.psh:10-16, Tex_Lightmap_AlphaEnv&SISin.psh:9-15
         const bool isPostLmapMulAdd = (item.detail_op == DetailColorOp::PostLightmapMulAdd);
@@ -2939,6 +3058,8 @@ void RuntimeVulkanRenderer::RecordOffscreenPass(VkCommandBuffer cmd,
         const bool isAlphaSiNoise = (item.detail_op == DetailColorOp::AlphaSiNoise);
         const bool isAlphaSiBx2 = (item.detail_op == DetailColorOp::AlphaSiBx2);
         const bool isAlphaSiBx2Noise = (item.detail_op == DetailColorOp::AlphaSiBx2Noise);
+        const bool isDetailSubTexCur = (item.detail_op == DetailColorOp::SubtractTexCurrent);
+        const bool isDetailSubCurTex = (item.detail_op == DetailColorOp::SubtractCurrentTex);
         const bool isDetailMul2x = (item.detail_op == DetailColorOp::Multiply2x);
         const bool isDetailAdd = item.detail_additive || (item.detail_op == DetailColorOp::Add);
         if (isAlphaSiBx2) {
@@ -2952,25 +3073,39 @@ void RuntimeVulkanRenderer::RecordOffscreenPass(VkCommandBuffer cmd,
         } else if (isAlphaSiNoise) {
             pc.material_params[1] = item.use_detail ? 4.0f : 5.0f;
         } else if (item.use_detail) {
-            pc.material_params[1] = isDetailMul2x ? 3.0f : (isDetailAdd ? 2.0f : 1.0f);
+            if (isDetailSubCurTex) pc.material_params[1] = 10.0f;
+            else if (isDetailSubTexCur) pc.material_params[1] = 9.0f;
+            else pc.material_params[1] = isDetailMul2x ? 3.0f : (isDetailAdd ? 2.0f : 1.0f);
         } else {
             pc.material_params[1] = (item.env_reflect_strength > 0.0f) ? -item.env_reflect_strength : 0.0f;
         }
         // Pack is_terrain (bit 0) + tmu0_planar_texgen (bit 1) + detail_planar_texgen (bit 2)
         // + dual_uv_scale_mode (bit 3: TMU0 scale in uv_transform.zw, detail scale in uv_transform.xy)
-        // SRC: ChromeEngine2.c:295053-295092 (TexGen), 321318-321341 (FUN_10243340 case 1: planar = worldPos.xz),
-        //      322469-322590 (FUN_102454d0 SetTexMod per TMU), Data/materials/Templates/_PowierzchniaPozioma.mtt:18-29
+        // + detail_uses_uv0 (bit 4: Stream() TexCoord maps detail TMU to SS_TEXCOORD0 instead of SS_TEXCOORD1)
+        // + tmu0_uses_uv1 (bit 5: Stream() TexCoord maps TMU0 to SS_TEXCOORD1 instead of SS_TEXCOORD0)
+        // + fog_mode (bits 6..7: 0=Normal, 1=NoFog, 2=BlackFog) + is_opaque_alpha (bit 8: blend_mode == Opaque)
+        // SRC: ChromeEngine2.c:293655-293669 (FUN_10226b30 s_TexCoord), 295632-295652 (FUN_102285a0), 295053-295092 (TexGen),
+        //      322469-322745 (FUN_102454d0/FUN_102457c0 CalcTexMods), Data/materials/Templates/_PowierzchniaPozioma.mtt:18-29,
+        //      Data/Materials/Templates/_Pulsowanie.mtt:13, Data/Materials/Templates/_Tex3_Rotate_NoLightmaps.mtt:11-52
         const bool useDualUvScale = item.has_tex_mod && !item.tex_mod_on_detail &&
                                     item.use_detail && item.has_detail_tex_mod &&
-                                    !item.tex_mod.has_translate && !item.detail_tex_mod.has_translate;
+                                    !item.tex_mod.has_translate && !item.detail_tex_mod.has_translate &&
+                                    !item.tex_mod.has_rotate && !item.detail_tex_mod.has_rotate;
         const uint32_t terrBit = item.is_terrain ? 1u : 0u;
         const uint32_t tmu0PlanarBit = item.tmu0_planar_texgen ? (1u << 1u) : 0u;
         const uint32_t detailPlanarBit = (item.use_detail && item.detail_planar_texgen) ? (1u << 2u) : 0u;
         const uint32_t dualUvScaleBit = useDualUvScale ? (1u << 3u) : 0u;
-        pc.material_params[2] = static_cast<float>(terrBit | tmu0PlanarBit | detailPlanarBit | dualUvScaleBit);
+        const uint32_t detailUv0Bit = (item.use_detail && item.detail_uses_uv0) ? (1u << 4u) : 0u;
+        const uint32_t tmu0Uv1Bit = item.tmu0_uses_uv1 ? (1u << 5u) : 0u;
+        // Only true CSky domes force NoFog; non-sky Background (CTerrain::RenderHorizon / _Horizon.mtt) uses normal level fog
+        // SRC: Original/Data/materials/Templates/_Horizon.mtt:1-37 (no NoFog directive), ChromeEngine2.c:33620-33740
+        const uint32_t fogModeBits = static_cast<uint32_t>(static_cast<uint8_t>(item.is_sky ? FogMode::NoFog : item.fog_mode) & 0x03u) << 6u;
+        const uint32_t opaqueAlphaBit = (item.blend_mode == BlendMode::Opaque) ? (1u << 8u) : 0u;
+        pc.material_params[2] = static_cast<float>(
+            terrBit | tmu0PlanarBit | detailPlanarBit | dualUvScaleBit | detailUv0Bit | tmu0Uv1Bit | fogModeBits | opaqueAlphaBit);
     // SRC: ChromeEngine2.c:294228 (EmissiveColor), 322330-322455 (FUN_10244ff0 SetColorGen)
     // Additive non-sky unlit FX (lasers, sparks, muzzle flashes, explosions) encode -2.0f for Etap 10.2 HDR boost in Dynamic mode
-    const bool isAdditiveFx = !isSky && item.unlit &&
+    const bool isAdditiveFx = !isSky && item.unlit && !item.disable_hdr_additive_boost &&
                               (item.blend_mode == BlendMode::Additive ||
                                item.blend_mode == BlendMode::AdditiveOneOne ||
                                item.blend_mode == BlendMode::AdditiveSrcColor);
@@ -2979,12 +3114,8 @@ void RuntimeVulkanRenderer::RecordOffscreenPass(VkCommandBuffer cmd,
                                 : ((isSky || item.unlit) ? -1.0f : std::clamp(item.emissive_strength, 0.0f, 1.0f));
         pc.state_params[0] = static_cast<float>(static_cast<uint8_t>(item.alpha_op));
         pc.state_params[1] = item.alpha_ref;
-        pc.state_params[2] = static_cast<float>(static_cast<uint8_t>(isSky ? FogMode::NoFog : item.fog_mode));
-        // SRC: Data/materials/Templates/SpecularMask.psh:14-15 (+mov r0.a, c0.a),
-        //      Data/materials/Templates/@SpecularMask.mtt:2,76,144 (RGBA A = specular mask, not opacity),
-        //      ChromeEngine2.c:238932-238970 (FUN_101cf1c0: opaque meshes in renderAfterSprites overwrite backbuffer),
-        //      ChromeEngine2.c:322330-322455 (FUN_10244ff0 SetColorGen tint_rgba)
-        pc.state_params[3] = (item.blend_mode == BlendMode::Opaque) ? -1.0f : 1.0f;
+        pc.state_params[2] = 0.0f; // uv_m10 (dU'/dV)
+        pc.state_params[3] = 0.0f; // uv_m01 (dV'/dU)
         std::memcpy(pc.tint_rgba, item.tint_rgba, sizeof(pc.tint_rgba));
         // Apply dynamic ColorGen("tfactor", ...) RGB waveform when present
         // SRC: ChromeEngine2.c:294264-294303 (ColorGen), 322405-322460 (FUN_102452f0)
@@ -2994,8 +3125,9 @@ void RuntimeVulkanRenderer::RecordOffscreenPass(VkCommandBuffer cmd,
             pc.tint_rgba[1] *= cg;
             pc.tint_rgba[2] *= cg;
         }
-        // SRC: ChromeEngine2.c:295429 (TexMod), 322460-322650 (FUN_102454d0 SetTexMod per TMU),
-        //      Data/materials/Templates/_PowierzchniaPozioma.mtt:19,29 (separate TEX1SCALE and TEX2SCALE)
+        // SRC: ChromeEngine2.c:295429 (TexMod), 322460-322745 (FUN_102454d0/FUN_102457c0 CalcTexMods per TMU),
+        //      Data/materials/Templates/_PowierzchniaPozioma.mtt:19,29 (separate TEX1SCALE and TEX2SCALE),
+        //      Data/Materials/Templates/_Tex3_Rotate_NoLightmaps.mtt:26-29,40-43 (2D affine translate+rotate+translate)
         if (useDualUvScale) {
             float tm0Eval[4] = {0.0f, 0.0f, 1.0f, 1.0f};
             float tmDetEval[4] = {0.0f, 0.0f, 1.0f, 1.0f};
@@ -3006,7 +3138,10 @@ void RuntimeVulkanRenderer::RecordOffscreenPass(VkCommandBuffer cmd,
             pc.uv_transform[2] = tm0Eval[2];
             pc.uv_transform[3] = tm0Eval[3];
         } else if (item.has_tex_mod) {
-            EvaluateMaterialUvTransform(item.tex_mod, uniforms.camera_pos[3], pc.uv_transform);
+            float uvCross[2] = {0.0f, 0.0f};
+            EvaluateMaterialUvAffine(item.tex_mod, uniforms.camera_pos[3], pc.uv_transform, uvCross);
+            pc.state_params[2] = uvCross[0];
+            pc.state_params[3] = uvCross[1];
         } else {
             std::memcpy(pc.uv_transform, item.uv_transform, sizeof(pc.uv_transform));
         }
@@ -3016,7 +3151,8 @@ void RuntimeVulkanRenderer::RecordOffscreenPass(VkCommandBuffer cmd,
 
         if (item.mesh_handle != currentMeshHandle) {
             const VkDeviceSize vbOffset = 0;
-            vk.vkCmdBindVertexBuffers(cmd, 0, 1, &mesh.vertex_buffer.buffer, &vbOffset);
+            const VkBuffer vb = ActiveVertexBuffer(mesh);
+            vk.vkCmdBindVertexBuffers(cmd, 0, 1, &vb, &vbOffset);
             vk.vkCmdBindIndexBuffer(cmd, mesh.index_buffer.buffer, 0, VK_INDEX_TYPE_UINT32);
             currentMeshHandle = item.mesh_handle;
         }
@@ -3460,23 +3596,39 @@ bool RuntimeVulkanRenderer::CreateSwapchainAndComposite(std::string& outError) {
             return false;
         }
 
-        // Pre-allocate dynamic host-visible HUD vertex buffer (4096 quads * 6 verts = 24576 verts = 768 KB)
+        // Pre-allocate per-frame dynamic host-visible HUD vertex buffers (persistently mapped)
         hudVertexCapacity_ = 8192u * 6u;
-        if (!CreateBuffer(static_cast<VkDeviceSize>(hudVertexCapacity_) * sizeof(GpuVertex2D),
-                          VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
-                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                          hudVertexBuffer_,
-                          outError)) {
-            return false;
+        const VkDeviceSize hudBufSize = static_cast<VkDeviceSize>(hudVertexCapacity_) * sizeof(GpuVertex2D);
+        for (uint32_t f = 0; f < kMaxFramesInFlight; ++f) {
+            if (!CreateBuffer(hudBufSize,
+                              VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                              VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                              hudVertexBuffers_[f],
+                              outError)) {
+                return false;
+            }
+            if (vk.vkMapMemory(device_, hudVertexBuffers_[f].memory, 0, hudBufSize, 0, &hudVertexMapped_[f]) != VK_SUCCESS) {
+                outError = "vkMapMemory (hud VB persistent) failed";
+                return false;
+            }
         }
     }
 
     VkSemaphoreCreateInfo semInfo{};
     semInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
-    if (vk.vkCreateSemaphore(device_, &semInfo, nullptr, &imageAvailableSem_) != VK_SUCCESS ||
-        vk.vkCreateSemaphore(device_, &semInfo, nullptr, &renderFinishedSem_) != VK_SUCCESS) {
-        outError = "vkCreateSemaphore failed";
-        return false;
+    for (uint32_t f = 0; f < kMaxFramesInFlight; ++f) {
+        if (vk.vkCreateSemaphore(device_, &semInfo, nullptr, &imageAvailableSems_[f]) != VK_SUCCESS) {
+            outError = "vkCreateSemaphore (imageAvailable) failed";
+            return false;
+        }
+    }
+    swapchainRenderFinishedSems_.assign(swapchainImages_.size(), nullptr);
+    swapchainImagesInFlight_.assign(swapchainImages_.size(), nullptr);
+    for (size_t i = 0; i < swapchainImages_.size(); ++i) {
+        if (vk.vkCreateSemaphore(device_, &semInfo, nullptr, &swapchainRenderFinishedSems_[i]) != VK_SUCCESS) {
+            outError = "vkCreateSemaphore (renderFinished) failed";
+            return false;
+        }
     }
 
     return true;
@@ -3487,6 +3639,11 @@ void RuntimeVulkanRenderer::DestroySwapchainImagesAndViews() {
     if (device_ == nullptr) {
         return;
     }
+    for (VkSemaphore sem : swapchainRenderFinishedSems_) {
+        if (sem) vk.vkDestroySemaphore(device_, sem, nullptr);
+    }
+    swapchainRenderFinishedSems_.clear();
+    swapchainImagesInFlight_.clear();
     for (VkFramebuffer fb : swapchainFramebuffers_) {
         if (fb) vk.vkDestroyFramebuffer(device_, fb, nullptr);
     }
@@ -3565,6 +3722,9 @@ bool RuntimeVulkanRenderer::RecreateSwapchainAndOffscreen(uint32_t requestedWidt
     }
 
     vk.vkDeviceWaitIdle(device_);
+    for (uint32_t f = 0; f < kMaxFramesInFlight; ++f) {
+        frameSlotInFlight_[f] = false;
+    }
 
     DestroySwapchainImagesAndViews();
     if (swapchain_ != nullptr) {
@@ -3686,6 +3846,27 @@ bool RuntimeVulkanRenderer::RecreateSwapchainAndOffscreen(uint32_t requestedWidt
         }
     }
 
+    VkSemaphoreCreateInfo semInfo{};
+    semInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+    for (uint32_t f = 0; f < kMaxFramesInFlight; ++f) {
+        if (imageAvailableSems_[f]) {
+            vk.vkDestroySemaphore(device_, imageAvailableSems_[f], nullptr);
+            imageAvailableSems_[f] = nullptr;
+        }
+        if (vk.vkCreateSemaphore(device_, &semInfo, nullptr, &imageAvailableSems_[f]) != VK_SUCCESS) {
+            outError = "vkCreateSemaphore (imageAvailable resize) failed";
+            return false;
+        }
+    }
+    swapchainRenderFinishedSems_.assign(scImgCount, nullptr);
+    swapchainImagesInFlight_.assign(scImgCount, nullptr);
+    for (uint32_t i = 0; i < scImgCount; ++i) {
+        if (vk.vkCreateSemaphore(device_, &semInfo, nullptr, &swapchainRenderFinishedSems_[i]) != VK_SUCCESS) {
+            outError = "vkCreateSemaphore (renderFinished resize) failed";
+            return false;
+        }
+    }
+
     return true;
 }
 
@@ -3698,10 +3879,10 @@ void RuntimeVulkanRenderer::BuildHud2DBatches(const std::vector<VulkanHudQuad>& 
                                               uint32_t* outNextVertex) {
     outBatches.clear();
     if (outNextVertex) *outNextVertex = baseVertex;
-    if (quads.empty() || hudPipeline_ == nullptr || hudVertexBuffer_.buffer == nullptr || baseVertex >= hudVertexCapacity_) {
+    void* hudMapped = hudVertexMapped_[currentFrame_];
+    if (quads.empty() || hudPipeline_ == nullptr || hudMapped == nullptr || baseVertex >= hudVertexCapacity_) {
         return;
     }
-    const auto& vk = loader_.Fn();
     const float swapW = static_cast<float>(std::max<uint32_t>(1u, swapchainExtent_.width));
     const float swapH = static_cast<float>(std::max<uint32_t>(1u, swapchainExtent_.height));
     const float refW = (coordWidth > 0.0f) ? coordWidth : swapW;
@@ -3723,11 +3904,6 @@ void RuntimeVulkanRenderer::BuildHud2DBatches(const std::vector<VulkanHudQuad>& 
     }
 
     const uint32_t maxVerts = baseVertex + static_cast<uint32_t>(mapQuads * 6u);
-    void* hudMapped = nullptr;
-    if (vk.vkMapMemory(device_, hudVertexBuffer_.memory, 0, VK_WHOLE_SIZE, 0, &hudMapped) != VK_SUCCESS) {
-        return;
-    }
-
     auto* dst = static_cast<GpuVertex2D*>(hudMapped);
     uint32_t vertCursor = baseVertex;
 
@@ -3807,6 +3983,36 @@ void RuntimeVulkanRenderer::BuildHud2DBatches(const std::vector<VulkanHudQuad>& 
         const bool rotated = (std::fabs(q.angle_rad) > 1e-6f);
         const float cosA = rotated ? std::cos(q.angle_rad) : 1.0f;
         const float sinA = rotated ? std::sin(q.angle_rad) : 0.0f;
+
+        // Fullscreen 4:3 background artwork (e.g. menu/loading backgrounds): aspect-preserving cover fill
+        // spanning 0..swapW edge-to-edge, top-aligned cropping bottom on widescreen (or center-cropping sides on <4:3).
+        // Ensures zero pillarbox black bars and full occlusion of Pass 0 sub-viewports (TalkingHeadModule).
+        // SRC: ChromeEngine2.c:238867-238930 (FUN_101cf1c0), Data/Menu/ChromeMenuBackground.scr:380-393,
+        //      Data/Menu/ChromeLoadingScreen.scr:21-34, JavaChromeGame/HUD/HUDCompNiunia.java:400-423
+        if (!rotated && !q.has_mask && q.anchor_x == HudAnchorX::Center &&
+            q.fullscreen_mode == HudFullscreenMode::CoverTopCropBottom &&
+            q.x0 <= 1.0f && q.x1 >= refW - 1.0f && q.y0 <= 1.0f && q.y1 >= refH - 1.0f) {
+            const HudCoverQuad cover = ComputeFullscreenTopCoverQuad(swapW, swapH, q.u0, q.v0, q.u1, q.v1);
+            emitScreenQuad(cover.sx0, cover.sy0, cover.sx1, cover.sy1,
+                           cover.u0, cover.v0, cover.u1, cover.v1,
+                           false, 0.0f, 0.0f, 1.0f, 0.0f, q);
+            continue;
+        }
+
+        // Full-width horizontal progress bar (e.g. ChromeMenuModule.cProgressBar at bottom edge):
+        // map virtual X [0..refW] directly across [0..swapW] so progress sweeps edge-to-edge on widescreen.
+        // SRC: JavaChromeGame/ChromeMenuModule.java:227-235,420-428,
+        //      ChromeEngine2.c:242603-242628 (FUN_101d4660: CLoadingProgress OnLoadingProgress)
+        if (!rotated && !q.has_mask && q.fullscreen_mode == HudFullscreenMode::StretchFullWidth) {
+            const float sx0 = MapFullWidthSpanX(q.x0, refW, swapW);
+            const float sx1 = MapFullWidthSpanX(q.x1, refW, swapW);
+            const float sy0 = uiRect.y + q.y0 * scaleY;
+            const float sy1 = uiRect.y + q.y1 * scaleY;
+            emitScreenQuad(sx0, sy0, sx1, sy1, q.u0, q.v0, q.u1, q.v1,
+                           false, 0.0f, 0.0f, 1.0f, 0.0f, q);
+            continue;
+        }
+
         const float baseX = HudAnchorOffsetX(q.anchor_x, uiRect);
         const float sx0 = baseX + q.x0 * scaleX;
         const float sy0 = uiRect.y + q.y0 * scaleY;
@@ -3818,9 +4024,13 @@ void RuntimeVulkanRenderer::BuildHud2DBatches(const std::vector<VulkanHudQuad>& 
         emitScreenQuad(sx0, sy0, sx1, sy1, q.u0, q.v0, q.u1, q.v1,
                        rotated, pivotSx, pivotSy, cosA, sinA, q);
 
-        // Extend full-width horizontal strips (cutscene letterbox bars, fade-to-black, sniper scope, binoculars)
-        // across widescreen pillarbox edges, and full-height vertical strips across 5:4 letterbox edges.
-        if (extendFullscreenEdges && !rotated && !q.has_mask && q.anchor_x == HudAnchorX::Center) {
+        // Extend full-width horizontal strips (cutscene letterbox bars, fade-to-black, sniper scope, binoculars,
+        // uniform menu dims, 2:1 splash logos with solid borders) across widescreen pillarbox edges, and
+        // full-height vertical strips across 5:4 letterbox edges. Never extend AVI videos (Fit4x3NoExtend).
+        const bool wantExtendEdges =
+            (q.fullscreen_mode == HudFullscreenMode::ExtendEdges) ||
+            (extendFullscreenEdges && q.fullscreen_mode != HudFullscreenMode::Fit4x3NoExtend);
+        if (wantExtendEdges && !rotated && !q.has_mask && q.anchor_x == HudAnchorX::Center) {
             const bool fullWidth = (q.x0 <= 1.0f && q.x1 >= refW - 1.0f);
             const bool fullHeight = (q.y0 <= 1.0f && q.y1 >= refH - 1.0f);
             if (fullWidth && uiRect.x > 0.5f) {
@@ -3837,7 +4047,6 @@ void RuntimeVulkanRenderer::BuildHud2DBatches(const std::vector<VulkanHudQuad>& 
             }
         }
     }
-    vk.vkUnmapMemory(device_, hudVertexBuffer_.memory);
     if (outNextVertex) *outNextVertex = vertCursor;
 }
 
@@ -3847,7 +4056,7 @@ void RuntimeVulkanRenderer::RecordHud2DBatches(VkCommandBuffer cmd, const std::v
     }
     const auto& vk = loader_.Fn();
     const VkDeviceSize vbOffset = 0;
-    vk.vkCmdBindVertexBuffers(cmd, 0, 1, &hudVertexBuffer_.buffer, &vbOffset);
+    vk.vkCmdBindVertexBuffers(cmd, 0, 1, &hudVertexBuffers_[currentFrame_].buffer, &vbOffset);
 
     VkPipeline boundPipeline = nullptr;
     for (const auto& batch : batches) {
@@ -3911,10 +4120,10 @@ void RuntimeVulkanRenderer::BuildScreenSpaceQuads(const std::vector<VulkanHudQua
                                                   uint32_t* outNextVertex) {
     outBatches.clear();
     if (outNextVertex) *outNextVertex = baseVertex;
-    if (quads.empty() || hudPipeline_ == nullptr || hudVertexBuffer_.buffer == nullptr || baseVertex >= hudVertexCapacity_) {
+    void* hudMapped = hudVertexMapped_[currentFrame_];
+    if (quads.empty() || hudPipeline_ == nullptr || hudMapped == nullptr || baseVertex >= hudVertexCapacity_) {
         return;
     }
-    const auto& vk = loader_.Fn();
     const float swapW = static_cast<float>(std::max<uint32_t>(1u, swapchainExtent_.width));
     const float swapH = static_cast<float>(std::max<uint32_t>(1u, swapchainExtent_.height));
     const float invSwapW = 2.0f / swapW;
@@ -3925,10 +4134,6 @@ void RuntimeVulkanRenderer::BuildScreenSpaceQuads(const std::vector<VulkanHudQua
     const size_t count = std::min(quads.size(), maxQuads);
     if (count == 0) return;
 
-    void* hudMapped = nullptr;
-    if (vk.vkMapMemory(device_, hudVertexBuffer_.memory, 0, VK_WHOLE_SIZE, 0, &hudMapped) != VK_SUCCESS) {
-        return;
-    }
     auto* dst = static_cast<GpuVertex2D*>(hudMapped);
     uint32_t vertCursor = baseVertex;
 
@@ -3966,8 +4171,49 @@ void RuntimeVulkanRenderer::BuildScreenSpaceQuads(const std::vector<VulkanHudQua
             outBatches.push_back({binding, firstV, 6u, false, false, false});
         }
     }
-    vk.vkUnmapMemory(device_, hudVertexBuffer_.memory);
     if (outNextVertex) *outNextVertex = vertCursor;
+}
+
+void RuntimeVulkanRenderer::EnsureCurrentFrameSlotIdle() {
+    if (!device_ || !frameSlotInFlight_[currentFrame_]) {
+        return;
+    }
+    const auto& vk = loader_.Fn();
+    const auto t0 = std::chrono::steady_clock::now();
+    vk.vkWaitForFences(device_, 1, &renderFences_[currentFrame_], VK_TRUE, UINT64_MAX);
+    const auto t1 = std::chrono::steady_clock::now();
+    framePerf_.waitFenceMs += std::chrono::duration<double, std::milli>(t1 - t0).count();
+    frameSlotInFlight_[currentFrame_] = false;
+    for (VkFence& f : swapchainImagesInFlight_) {
+        if (f == renderFences_[currentFrame_]) {
+            f = nullptr;
+        }
+    }
+}
+
+void RuntimeVulkanRenderer::WaitForSwapchainImageInFlight(uint32_t imageIndex) {
+    if (!device_ || imageIndex >= swapchainImagesInFlight_.size()) {
+        return;
+    }
+    VkFence inFlightFence = swapchainImagesInFlight_[imageIndex];
+    if (inFlightFence == nullptr) {
+        return;
+    }
+    const auto& vk = loader_.Fn();
+    const auto t0 = std::chrono::steady_clock::now();
+    vk.vkWaitForFences(device_, 1, &inFlightFence, VK_TRUE, UINT64_MAX);
+    const auto t1 = std::chrono::steady_clock::now();
+    framePerf_.waitFenceMs += std::chrono::duration<double, std::milli>(t1 - t0).count();
+    for (uint32_t f = 0; f < kMaxFramesInFlight; ++f) {
+        if (renderFences_[f] == inFlightFence) {
+            frameSlotInFlight_[f] = false;
+        }
+    }
+    for (VkFence& f : swapchainImagesInFlight_) {
+        if (f == inFlightFence) {
+            f = nullptr;
+        }
+    }
 }
 
 bool RuntimeVulkanRenderer::RenderOffscreenFrame(const GpuSceneUniforms& uniforms,
@@ -4007,42 +4253,44 @@ bool RuntimeVulkanRenderer::RenderOffscreenFrame(const GpuSceneUniforms& uniform
     }
     FillGraphicsParamsUbo(frameUbo, dynamicSun);
 
-    // Update scene UBO
-    void* mapped = nullptr;
-    if (vk.vkMapMemory(device_, sceneUboBuffer_.memory, 0, sizeof(GpuSceneUniforms), 0, &mapped) != VK_SUCCESS) {
-        outError = "vkMapMemory (scene UBO) failed";
+    // Update scene UBO for active frame slot
+    EnsureCurrentFrameSlotIdle();
+    const uint32_t slot = currentFrame_;
+    VkCommandBuffer cmd = renderCmds_[slot];
+    VkFence fence = renderFences_[slot];
+    if (sceneUboMapped_[slot] == nullptr) {
+        outError = "Scene UBO persistent mapping is null";
         return false;
     }
-    std::memcpy(mapped, &frameUbo, sizeof(GpuSceneUniforms));
-    vk.vkUnmapMemory(device_, sceneUboBuffer_.memory);
+    std::memcpy(sceneUboMapped_[slot], &frameUbo, sizeof(GpuSceneUniforms));
 
-    vk.vkResetFences(device_, 1, &renderFence_);
-    vk.vkResetCommandBuffer(renderCmd_, 0);
+    vk.vkResetFences(device_, 1, &fence);
+    vk.vkResetCommandBuffer(cmd, 0);
 
     VkCommandBufferBeginInfo beginInfo{};
     beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    if (vk.vkBeginCommandBuffer(renderCmd_, &beginInfo) != VK_SUCCESS) {
+    if (vk.vkBeginCommandBuffer(cmd, &beginInfo) != VK_SUCCESS) {
         outError = "vkBeginCommandBuffer failed";
         return false;
     }
 
     if (dynamicSun && gfxParams_.enableSunCsm && frameUbo.dyn_light_meta[1] <= 0.5f) {
-        RecordShadowPass(renderCmd_, frameUbo, drawItems);
+        RecordShadowPass(cmd, frameUbo, drawItems);
     }
     if (dynamicSun && gfxParams_.enableLocalShadows && !localShadowSlots.empty()) {
-        RecordLocalShadowPass(renderCmd_, frameUbo, localShadowSlots, drawItems);
+        RecordLocalShadowPass(cmd, frameUbo, localShadowSlots, drawItems);
     }
-    RecordOffscreenPass(renderCmd_, frameUbo, drawItems);
+    RecordOffscreenPass(cmd, frameUbo, drawItems);
     const bool needsPostForDebug = (gfxParams_.debugView == GraphicsDebugView::Gtao ||
                                     gfxParams_.debugView == GraphicsDebugView::Ssgi ||
                                     gfxParams_.debugView == GraphicsDebugView::Bloom ||
                                     gfxParams_.debugView == GraphicsDebugView::DepthPlusFx);
     if (dynamicSun || needsPostForDebug) {
-        RecordPostProcessPasses(renderCmd_);
+        RecordPostProcessPasses(cmd);
     }
 
-    if (vk.vkEndCommandBuffer(renderCmd_) != VK_SUCCESS) {
+    if (vk.vkEndCommandBuffer(cmd) != VK_SUCCESS) {
         outError = "vkEndCommandBuffer failed";
         return false;
     }
@@ -4050,16 +4298,19 @@ bool RuntimeVulkanRenderer::RenderOffscreenFrame(const GpuSceneUniforms& uniform
     VkSubmitInfo submit{};
     submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     submit.commandBufferCount = 1;
-    submit.pCommandBuffers = &renderCmd_;
+    submit.pCommandBuffers = &cmd;
 
-    if (vk.vkQueueSubmit(graphicsQueue_, 1, &submit, renderFence_) != VK_SUCCESS) {
+    if (vk.vkQueueSubmit(graphicsQueue_, 1, &submit, fence) != VK_SUCCESS) {
         outError = "vkQueueSubmit (offscreen frame) failed";
         return false;
     }
-    if (vk.vkWaitForFences(device_, 1, &renderFence_, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+    if (vk.vkWaitForFences(device_, 1, &fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
         outError = "vkWaitForFences failed";
         return false;
     }
+    frameSlotInFlight_[slot] = false;
+    currentFrame_ = (currentFrame_ + 1u) % kMaxFramesInFlight;
+    ++frameCounter_;
 
     return true;
 }
@@ -4071,10 +4322,100 @@ bool RuntimeVulkanRenderer::RenderAndPresentFrame(const GpuSceneUniforms& unifor
     return RenderAndPresentFrame(uniforms, drawItems, kEmptyHud, outError);
 }
 
+void RuntimeVulkanRenderer::RecordOverlay3DViews(VkCommandBuffer cmd,
+                                                 uint32_t imageIndex,
+                                                 const std::vector<VulkanOverlay3DView>& overlayViews) {
+    // SRC: ChromeEngine2.c:20146-20165 (FUN_1001a5f0 CLevel::Render), 24332-24340 (FUN_1001fdd0 CLevelView viewport),
+    //      238879-238970 (FUN_101cf1c0 CGame::Render pass 0 & pass 1 renderAfterSprites)
+    if (overlayViews.empty() || swapchainOverlayRenderPass_ == nullptr || loader_.Fn().vkCmdUpdateBuffer == nullptr) {
+        return;
+    }
+    const auto& vk = loader_.Fn();
+    VkDescriptorSet compSets[2] = {sceneDescriptorSets_[currentFrame_], compositeDescriptorSet_};
+    for (const auto& ov : overlayViews) {
+        if (ov.drawItems.empty() || ov.vpW < 1.0f || ov.vpH < 1.0f) {
+            continue;
+        }
+        const float clampedX0 = std::clamp(ov.vpX, 0.0f, static_cast<float>(swapchainExtent_.width));
+        const float clampedY0 = std::clamp(ov.vpY, 0.0f, static_cast<float>(swapchainExtent_.height));
+        const float clampedX1 = std::clamp(ov.vpX + ov.vpW, 0.0f, static_cast<float>(swapchainExtent_.width));
+        const float clampedY1 = std::clamp(ov.vpY + ov.vpH, 0.0f, static_cast<float>(swapchainExtent_.height));
+        const uint32_t scW = static_cast<uint32_t>(std::max(0.0f, clampedX1 - clampedX0));
+        const uint32_t scH = static_cast<uint32_t>(std::max(0.0f, clampedY1 - clampedY0));
+        if (scW == 0 || scH == 0) {
+            continue;
+        }
+
+        GpuSceneUniforms ovUbo = ov.uniforms;
+        ovUbo.dyn_light_meta[2] = gammaExponent_;
+        ovUbo.dyn_light_meta[3] = 0.0f; // Disable full-screen GTAO/SSGI/Bloom on 3D sub-viewport overlays
+        ovUbo.sun_shadow_params[3] = 0.0f; // Disable main-scene CSM shadows on 3D sub-viewport overlays
+        for (uint32_t i = 0; i < kMaxSceneDynamicLights; ++i) {
+            ovUbo.dyn_light_extra[i][1] = 0.0f; // Disable main-scene local Omni/Spot shadow slots
+        }
+        ovUbo.fx_params[3][0] = 0.0f; // Force Final view (no debug view / split screen on sub-viewports)
+        ovUbo.fx_params[3][1] = 0.0f;
+        vk.vkCmdUpdateBuffer(cmd, sceneUboBuffers_[currentFrame_].buffer, 0, sizeof(GpuSceneUniforms), &ovUbo);
+        struct VkMemoryBarrierCompat {
+            uint32_t sType;
+            const void* pNext;
+            VkAccessFlags srcAccessMask;
+            VkAccessFlags dstAccessMask;
+        };
+        // Vulkan 1.0 spec: VK_STRUCTURE_TYPE_MEMORY_BARRIER = 46, VK_ACCESS_UNIFORM_READ_BIT = 0x00000008
+        VkMemoryBarrierCompat memBarrier{46u, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT, 0x00000008u};
+        vk.vkCmdPipelineBarrier(cmd,
+                                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                                0, 1, &memBarrier, 0, nullptr, 0, nullptr);
+
+        BeginDebugLabel(cmd, "Overlay3D", 0.8f, 0.4f, 0.9f);
+        RecordOffscreenPass(cmd, ov.uniforms, ov.drawItems, ov.transparentBackground);
+
+        VkRenderPassBeginInfo ovRp{};
+        ovRp.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+        ovRp.renderPass = swapchainOverlayRenderPass_;
+        ovRp.framebuffer = swapchainFramebuffers_[imageIndex];
+        ovRp.renderArea.offset = {static_cast<int32_t>(clampedX0), static_cast<int32_t>(clampedY0)};
+        ovRp.renderArea.extent = {scW, scH};
+        vk.vkCmdBeginRenderPass(cmd, &ovRp, VK_SUBPASS_CONTENTS_INLINE);
+
+        VkViewport ovVp{ov.vpX, ov.vpY, ov.vpW, ov.vpH, 0.0f, 1.0f};
+        vk.vkCmdSetViewport(cmd, 0, 1, &ovVp);
+        VkRect2D ovSc{{static_cast<int32_t>(clampedX0), static_cast<int32_t>(clampedY0)}, {scW, scH}};
+        vk.vkCmdSetScissor(cmd, 0, 1, &ovSc);
+
+        VkPipeline ovPipe = (ov.transparentBackground && compositeOverlayPipeline_ != nullptr)
+                                ? compositeOverlayPipeline_
+                                : compositePipeline_;
+        vk.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ovPipe);
+        vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, compositePipelineLayout_,
+                                   0, 2, compSets, 0, nullptr);
+        vk.vkCmdDraw(cmd, 3, 1, 0, 0);
+
+        vk.vkCmdEndRenderPass(cmd);
+        EndDebugLabel(cmd);
+    }
+}
+
 bool RuntimeVulkanRenderer::Render2DFrame(const float clearColorRgba[4],
                                           const std::vector<VulkanHudQuad>& quads,
                                           float coordWidth,
                                           float coordHeight,
+                                          std::string& outError) {
+    static const std::vector<VulkanOverlay3DView> kEmptyOverlays;
+    static const std::vector<VulkanHudQuad> kEmptyPostHud;
+    return Render2DFrame(clearColorRgba, quads, coordWidth, coordHeight,
+                         kEmptyOverlays, kEmptyOverlays, kEmptyPostHud, outError);
+}
+
+bool RuntimeVulkanRenderer::Render2DFrame(const float clearColorRgba[4],
+                                          const std::vector<VulkanHudQuad>& quads,
+                                          float coordWidth,
+                                          float coordHeight,
+                                          const std::vector<VulkanOverlay3DView>& preHudOverlayViews,
+                                          const std::vector<VulkanOverlay3DView>& postHudOverlayViews,
+                                          const std::vector<VulkanHudQuad>& postOverlayHudQuads,
                                           std::string& outError) {
     if (!swapchain_) {
         if (surface_ != nullptr) {
@@ -4091,9 +4432,16 @@ bool RuntimeVulkanRenderer::Render2DFrame(const float clearColorRgba[4],
     }
     const auto& vk = loader_.Fn();
 
+    // Etap 11.1: Wait only for N-2 slot so CPU and GPU execute consecutive frames in parallel
+    EnsureCurrentFrameSlotIdle();
+    const uint32_t slot = currentFrame_;
+    VkCommandBuffer cmd = renderCmds_[slot];
+    VkFence fence = renderFences_[slot];
+    VkSemaphore imgAvailSem = imageAvailableSems_[slot];
+
     uint32_t imageIndex = 0;
     const VkResult acqRes =
-        vk.vkAcquireNextImageKHR(device_, swapchain_, UINT64_MAX, imageAvailableSem_, nullptr, &imageIndex);
+        vk.vkAcquireNextImageKHR(device_, swapchain_, UINT64_MAX, imgAvailSem, nullptr, &imageIndex);
     if (acqRes == VK_ERROR_OUT_OF_DATE_KHR) {
         return RecreateSwapchainAndOffscreen(width_, height_, outError);
     }
@@ -4101,20 +4449,25 @@ bool RuntimeVulkanRenderer::Render2DFrame(const float clearColorRgba[4],
         outError = "vkAcquireNextImageKHR (2D) failed (VkResult=" + std::to_string(acqRes) + ")";
         return false;
     }
+    WaitForSwapchainImageInFlight(imageIndex);
+    VkSemaphore renderDoneSem = swapchainRenderFinishedSems_[imageIndex];
 
     std::vector<HudBatch> hudBatches;
-    uint32_t debugBaseVert = 0u;
-    BuildHud2DBatches(quads, coordWidth, coordHeight, false, hudBatches, 0u, &debugBaseVert);
+    uint32_t postOverlayBaseVert = 0u;
+    BuildHud2DBatches(quads, coordWidth, coordHeight, false, hudBatches, 0u, &postOverlayBaseVert);
+    std::vector<HudBatch> postOverlayHudBatches;
+    uint32_t debugBaseVert = postOverlayBaseVert;
+    BuildHud2DBatches(postOverlayHudQuads, coordWidth, coordHeight, false, postOverlayHudBatches, postOverlayBaseVert, &debugBaseVert);
     std::vector<HudBatch> debugOverlayBatches;
     BuildScreenSpaceQuads(debugOverlayQuads_, debugOverlayBatches, debugBaseVert, nullptr);
 
-    vk.vkResetFences(device_, 1, &renderFence_);
-    vk.vkResetCommandBuffer(renderCmd_, 0);
+    vk.vkResetFences(device_, 1, &fence);
+    vk.vkResetCommandBuffer(cmd, 0);
 
     VkCommandBufferBeginInfo beginInfo{};
     beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    if (vk.vkBeginCommandBuffer(renderCmd_, &beginInfo) != VK_SUCCESS) {
+    if (vk.vkBeginCommandBuffer(cmd, &beginInfo) != VK_SUCCESS) {
         outError = "vkBeginCommandBuffer (2D) failed";
         return false;
     }
@@ -4134,23 +4487,72 @@ bool RuntimeVulkanRenderer::Render2DFrame(const float clearColorRgba[4],
     rpBegin.clearValueCount = 1;
     rpBegin.pClearValues = &clearVal;
 
-    vk.vkCmdBeginRenderPass(renderCmd_, &rpBegin, VK_SUBPASS_CONTENTS_INLINE);
+    const bool hasPreHud3D = !preHudOverlayViews.empty() && swapchainOverlayRenderPass_ != nullptr;
+    const bool hasPostPasses = !postHudOverlayViews.empty() || !postOverlayHudBatches.empty();
+
+    vk.vkCmdBeginRenderPass(cmd, &rpBegin, VK_SUBPASS_CONTENTS_INLINE);
 
     VkViewport vp{0.0f, 0.0f, static_cast<float>(swapchainExtent_.width),
                   static_cast<float>(swapchainExtent_.height), 0.0f, 1.0f};
-    vk.vkCmdSetViewport(renderCmd_, 0, 1, &vp);
+    vk.vkCmdSetViewport(cmd, 0, 1, &vp);
     VkRect2D sc{{0, 0}, swapchainExtent_};
-    vk.vkCmdSetScissor(renderCmd_, 0, 1, &sc);
+    vk.vkCmdSetScissor(cmd, 0, 1, &sc);
 
-    RecordHud2DBatches(renderCmd_, hudBatches);
-    if (!debugOverlayBatches.empty()) {
-        RecordHud2DBatches(renderCmd_, debugOverlayBatches);
+    if (!hasPreHud3D) {
+        RecordHud2DBatches(cmd, hudBatches);
+        if (!hasPostPasses && !debugOverlayBatches.empty()) {
+            RecordHud2DBatches(cmd, debugOverlayBatches);
+        }
     }
 
-    vk.vkCmdEndRenderPass(renderCmd_);
+    vk.vkCmdEndRenderPass(cmd);
+
+    // Pass 0 sub-viewport 3D views (renderAfterSprites == false) followed by Pass 0 2D sprites on top
+    // SRC: ChromeEngine2.c:238879-238928 (FUN_101cf1c0 CGame::Render: CModule+0xd90 == 0 3D before 2D sprites)
+    if (hasPreHud3D) {
+        RecordOverlay3DViews(cmd, imageIndex, preHudOverlayViews);
+        if (!hudBatches.empty() || (!hasPostPasses && !debugOverlayBatches.empty())) {
+            VkRenderPassBeginInfo hudRp{};
+            hudRp.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+            hudRp.renderPass = swapchainOverlayRenderPass_;
+            hudRp.framebuffer = swapchainFramebuffers_[imageIndex];
+            hudRp.renderArea.offset = {0, 0};
+            hudRp.renderArea.extent = swapchainExtent_;
+            vk.vkCmdBeginRenderPass(cmd, &hudRp, VK_SUBPASS_CONTENTS_INLINE);
+            vk.vkCmdSetViewport(cmd, 0, 1, &vp);
+            vk.vkCmdSetScissor(cmd, 0, 1, &sc);
+            RecordHud2DBatches(cmd, hudBatches);
+            if (!hasPostPasses && !debugOverlayBatches.empty()) {
+                RecordHud2DBatches(cmd, debugOverlayBatches);
+            }
+            vk.vkCmdEndRenderPass(cmd);
+        }
+    }
+
+    // Pass 1 sub-viewport 3D views (renderAfterSprites == true) + Pass 1 2D sprites
+    // SRC: ChromeEngine2.c:238932-238975 (FUN_101cf1c0 CGame::Render: CModule+0xd90 != 0 after pass 0 sprites)
+    if (hasPostPasses && swapchainOverlayRenderPass_ != nullptr) {
+        RecordOverlay3DViews(cmd, imageIndex, postHudOverlayViews);
+        if (!postOverlayHudBatches.empty() || !debugOverlayBatches.empty()) {
+            VkRenderPassBeginInfo postHudRp{};
+            postHudRp.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+            postHudRp.renderPass = swapchainOverlayRenderPass_;
+            postHudRp.framebuffer = swapchainFramebuffers_[imageIndex];
+            postHudRp.renderArea.offset = {0, 0};
+            postHudRp.renderArea.extent = swapchainExtent_;
+            vk.vkCmdBeginRenderPass(cmd, &postHudRp, VK_SUBPASS_CONTENTS_INLINE);
+            vk.vkCmdSetViewport(cmd, 0, 1, &vp);
+            vk.vkCmdSetScissor(cmd, 0, 1, &sc);
+            RecordHud2DBatches(cmd, postOverlayHudBatches);
+            if (!debugOverlayBatches.empty()) {
+                RecordHud2DBatches(cmd, debugOverlayBatches);
+            }
+            vk.vkCmdEndRenderPass(cmd);
+        }
+    }
     GpuBuffer captureBuf{};
-    const bool didCapture = RecordSwapchainCapture(renderCmd_, imageIndex, captureBuf);
-    if (vk.vkEndCommandBuffer(renderCmd_) != VK_SUCCESS) {
+    const bool didCapture = RecordSwapchainCapture(cmd, imageIndex, captureBuf);
+    if (vk.vkEndCommandBuffer(cmd) != VK_SUCCESS) {
         if (didCapture) DestroyBuffer(captureBuf);
         outError = "vkEndCommandBuffer (2D) failed";
         return false;
@@ -4160,32 +4562,42 @@ bool RuntimeVulkanRenderer::Render2DFrame(const float clearColorRgba[4],
     VkSubmitInfo submit{};
     submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     submit.waitSemaphoreCount = 1;
-    submit.pWaitSemaphores = &imageAvailableSem_;
+    submit.pWaitSemaphores = &imgAvailSem;
     submit.pWaitDstStageMask = &waitStage;
     submit.commandBufferCount = 1;
-    submit.pCommandBuffers = &renderCmd_;
+    submit.pCommandBuffers = &cmd;
     submit.signalSemaphoreCount = 1;
-    submit.pSignalSemaphores = &renderFinishedSem_;
+    submit.pSignalSemaphores = &renderDoneSem;
 
-    if (vk.vkQueueSubmit(graphicsQueue_, 1, &submit, renderFence_) != VK_SUCCESS) {
+    if (vk.vkQueueSubmit(graphicsQueue_, 1, &submit, fence) != VK_SUCCESS) {
         if (didCapture) DestroyBuffer(captureBuf);
         outError = "vkQueueSubmit (2D present frame) failed";
         return false;
+    }
+    frameSlotInFlight_[slot] = true;
+    if (imageIndex < swapchainImagesInFlight_.size()) {
+        swapchainImagesInFlight_[imageIndex] = fence;
     }
 
     VkPresentInfoKHR pres{};
     pres.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
     pres.waitSemaphoreCount = 1;
-    pres.pWaitSemaphores = &renderFinishedSem_;
+    pres.pWaitSemaphores = &renderDoneSem;
     pres.swapchainCount = 1;
     pres.pSwapchains = &swapchain_;
     pres.pImageIndices = &imageIndex;
     const VkResult presRes = vk.vkQueuePresentKHR(graphicsQueue_, &pres);
 
-    vk.vkWaitForFences(device_, 1, &renderFence_, VK_TRUE, UINT64_MAX);
     if (didCapture) {
+        vk.vkWaitForFences(device_, 1, &fence, VK_TRUE, UINT64_MAX);
+        frameSlotInFlight_[slot] = false;
+        if (imageIndex < swapchainImagesInFlight_.size() && swapchainImagesInFlight_[imageIndex] == fence) {
+            swapchainImagesInFlight_[imageIndex] = nullptr;
+        }
         FinalizeSwapchainCapture(captureBuf);
     }
+    currentFrame_ = (currentFrame_ + 1u) % kMaxFramesInFlight;
+    ++frameCounter_;
     ++framesPresented_;
 
     if (presRes == VK_ERROR_OUT_OF_DATE_KHR || presRes == VK_SUBOPTIMAL_KHR || acqRes == VK_SUBOPTIMAL_KHR) {
@@ -4232,6 +4644,20 @@ bool RuntimeVulkanRenderer::RenderAndPresentFrame(const GpuSceneUniforms& unifor
                                                   const std::vector<VulkanOverlay3DView>& overlayViews,
                                                   const std::vector<VulkanHudQuad>& postOverlayHudQuads,
                                                   std::string& outError) {
+    static const std::vector<VulkanOverlay3DView> kEmptyPreHudOverlays;
+    return RenderAndPresentFrame(uniforms, drawItems, hudQuads, hudCoordWidth, hudCoordHeight,
+                                 kEmptyPreHudOverlays, overlayViews, postOverlayHudQuads, outError);
+}
+
+bool RuntimeVulkanRenderer::RenderAndPresentFrame(const GpuSceneUniforms& uniforms,
+                                                  const std::vector<VulkanDrawItem>& drawItems,
+                                                  const std::vector<VulkanHudQuad>& hudQuads,
+                                                  float hudCoordWidth,
+                                                  float hudCoordHeight,
+                                                  const std::vector<VulkanOverlay3DView>& preHudOverlayViews,
+                                                  const std::vector<VulkanOverlay3DView>& postHudOverlayViews,
+                                                  const std::vector<VulkanHudQuad>& postOverlayHudQuads,
+                                                  std::string& outError) {
     if (!swapchain_) {
         if (surface_ != nullptr) {
             if (!RecreateSwapchainAndOffscreen(width_, height_, outError)) {
@@ -4247,9 +4673,16 @@ bool RuntimeVulkanRenderer::RenderAndPresentFrame(const GpuSceneUniforms& unifor
     }
     const auto& vk = loader_.Fn();
 
+    // Etap 11.1: Wait only for N-2 frame slot so CPU simulation/recording overlaps with GPU execution of frame N-1
+    EnsureCurrentFrameSlotIdle();
+    const uint32_t slot = currentFrame_;
+    VkCommandBuffer cmd = renderCmds_[slot];
+    VkFence fence = renderFences_[slot];
+    VkSemaphore imgAvailSem = imageAvailableSems_[slot];
+
     const auto tAcq0 = std::chrono::steady_clock::now();
     uint32_t imageIndex = 0;
-    const VkResult acqRes = vk.vkAcquireNextImageKHR(device_, swapchain_, UINT64_MAX, imageAvailableSem_, nullptr, &imageIndex);
+    const VkResult acqRes = vk.vkAcquireNextImageKHR(device_, swapchain_, UINT64_MAX, imgAvailSem, nullptr, &imageIndex);
     const auto tAcq1 = std::chrono::steady_clock::now();
     framePerf_.acquireMs = std::chrono::duration<double, std::milli>(tAcq1 - tAcq0).count();
     if (acqRes == VK_ERROR_OUT_OF_DATE_KHR) {
@@ -4259,6 +4692,8 @@ bool RuntimeVulkanRenderer::RenderAndPresentFrame(const GpuSceneUniforms& unifor
         outError = "vkAcquireNextImageKHR failed (VkResult=" + std::to_string(acqRes) + ")";
         return false;
     }
+    WaitForSwapchainImageInFlight(imageIndex);
+    VkSemaphore renderDoneSem = swapchainRenderFinishedSems_[imageIndex];
 
     const auto tRec0 = std::chrono::steady_clock::now();
     GpuSceneUniforms frameUbo = uniforms;
@@ -4293,13 +4728,11 @@ bool RuntimeVulkanRenderer::RenderAndPresentFrame(const GpuSceneUniforms& unifor
     }
     FillGraphicsParamsUbo(frameUbo, dynamicSun);
 
-    void* mapped = nullptr;
-    if (vk.vkMapMemory(device_, sceneUboBuffer_.memory, 0, sizeof(GpuSceneUniforms), 0, &mapped) != VK_SUCCESS) {
-        outError = "vkMapMemory (scene UBO) failed";
+    if (sceneUboMapped_[slot] == nullptr) {
+        outError = "Scene UBO persistent mapping is null";
         return false;
     }
-    std::memcpy(mapped, &frameUbo, sizeof(GpuSceneUniforms));
-    vk.vkUnmapMemory(device_, sceneUboBuffer_.memory);
+    std::memcpy(sceneUboMapped_[slot], &frameUbo, sizeof(GpuSceneUniforms));
 
     // Prepare 2D HUD vertices for pass 0 (before 3D overlays), pass 1 (after 3D overlays), and native-pixel debug overlay
     // SRC: ChromeEngine2.c:238890-238975 (FUN_101cf1c0 CGame::Render: split 2D sprites by renderAfterSprites)
@@ -4312,28 +4745,28 @@ bool RuntimeVulkanRenderer::RenderAndPresentFrame(const GpuSceneUniforms& unifor
     std::vector<HudBatch> debugOverlayBatches;
     BuildScreenSpaceQuads(debugOverlayQuads_, debugOverlayBatches, debugOverlayBaseVert, nullptr);
 
-    vk.vkResetFences(device_, 1, &renderFence_);
-    vk.vkResetCommandBuffer(renderCmd_, 0);
+    vk.vkResetFences(device_, 1, &fence);
+    vk.vkResetCommandBuffer(cmd, 0);
 
     VkCommandBufferBeginInfo beginInfo{};
     beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    if (vk.vkBeginCommandBuffer(renderCmd_, &beginInfo) != VK_SUCCESS) {
+    if (vk.vkBeginCommandBuffer(cmd, &beginInfo) != VK_SUCCESS) {
         outError = "vkBeginCommandBuffer failed";
         return false;
     }
 
     // Pass 0a: 4-Cascade Sun CSM Atlas (2048x2048 depth-only, Dynamic lighting mode only, skipped when DefaultLight is off)
     if (dynamicSun && gfxParams_.enableSunCsm && frameUbo.dyn_light_meta[1] <= 0.5f) {
-        RecordShadowPass(renderCmd_, frameUbo, drawItems);
+        RecordShadowPass(cmd, frameUbo, drawItems);
     }
     // Pass 0b: Local Omni/Spot Shadow Atlas (3072x2048 = 6x4 tiles, Dynamic lighting mode only)
     if (dynamicSun && gfxParams_.enableLocalShadows && !localShadowSlots.empty()) {
-        RecordLocalShadowPass(renderCmd_, frameUbo, localShadowSlots, drawItems);
+        RecordLocalShadowPass(cmd, frameUbo, localShadowSlots, drawItems);
     }
 
     // Pass 1: Offscreen MRT (Color + View-Space Normals + Depth)
-    RecordOffscreenPass(renderCmd_, frameUbo, drawItems);
+    RecordOffscreenPass(cmd, frameUbo, drawItems);
 
     // Pass 1.5: Etap 10.2 & 10.3 Post-Processing (Half-Res GTAO+SSGI + Multi-Mip HDR Bloom)
     const bool needsPostForDebug = (gfxParams_.debugView == GraphicsDebugView::Gtao ||
@@ -4341,7 +4774,7 @@ bool RuntimeVulkanRenderer::RenderAndPresentFrame(const GpuSceneUniforms& unifor
                                     gfxParams_.debugView == GraphicsDebugView::Bloom ||
                                     gfxParams_.debugView == GraphicsDebugView::DepthPlusFx);
     if (dynamicSun || needsPostForDebug) {
-        RecordPostProcessPasses(renderCmd_);
+        RecordPostProcessPasses(cmd);
     }
 
     // Pass 2: Fullscreen Composite + 2D HUD Overlay to Swapchain
@@ -4360,98 +4793,59 @@ bool RuntimeVulkanRenderer::RenderAndPresentFrame(const GpuSceneUniforms& unifor
     compRp.clearValueCount = 1;
     compRp.pClearValues = &clearVal;
 
-    BeginDebugLabel(renderCmd_, "CompositeAndHUD", 0.3f, 0.9f, 0.4f);
-    vk.vkCmdBeginRenderPass(renderCmd_, &compRp, VK_SUBPASS_CONTENTS_INLINE);
+    const bool hasPreHud3D = !preHudOverlayViews.empty() && swapchainOverlayRenderPass_ != nullptr;
+
+    BeginDebugLabel(cmd, "CompositeAndHUD", 0.3f, 0.9f, 0.4f);
+    vk.vkCmdBeginRenderPass(cmd, &compRp, VK_SUBPASS_CONTENTS_INLINE);
 
     VkViewport vp{0.0f, 0.0f, static_cast<float>(swapchainExtent_.width), static_cast<float>(swapchainExtent_.height), 0.0f, 1.0f};
-    vk.vkCmdSetViewport(renderCmd_, 0, 1, &vp);
+    vk.vkCmdSetViewport(cmd, 0, 1, &vp);
     VkRect2D sc{{0, 0}, swapchainExtent_};
-    vk.vkCmdSetScissor(renderCmd_, 0, 1, &sc);
+    vk.vkCmdSetScissor(cmd, 0, 1, &sc);
 
-    vk.vkCmdBindPipeline(renderCmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, compositePipeline_);
-    VkDescriptorSet compSets[2] = {sceneDescriptorSet_, compositeDescriptorSet_};
-    vk.vkCmdBindDescriptorSets(renderCmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, compositePipelineLayout_,
+    vk.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, compositePipeline_);
+    VkDescriptorSet compSets[2] = {sceneDescriptorSets_[slot], compositeDescriptorSet_};
+    vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, compositePipelineLayout_,
                                0, 2, compSets, 0, nullptr);
-    vk.vkCmdDraw(renderCmd_, 3, 1, 0, 0);
+    vk.vkCmdDraw(cmd, 3, 1, 0, 0);
 
-    BeginDebugLabel(renderCmd_, "Hud2D", 0.9f, 0.8f, 0.2f);
-    RecordHud2DBatches(renderCmd_, hudBatches);
-    if (swapchainOverlayRenderPass_ == nullptr && !debugOverlayBatches.empty()) {
-        RecordHud2DBatches(renderCmd_, debugOverlayBatches);
+    if (!hasPreHud3D) {
+        BeginDebugLabel(cmd, "Hud2D", 0.9f, 0.8f, 0.2f);
+        RecordHud2DBatches(cmd, hudBatches);
+        if (swapchainOverlayRenderPass_ == nullptr && !debugOverlayBatches.empty()) {
+            RecordHud2DBatches(cmd, debugOverlayBatches);
+        }
+        EndDebugLabel(cmd);
     }
-    EndDebugLabel(renderCmd_);
 
-    vk.vkCmdEndRenderPass(renderCmd_);
-    EndDebugLabel(renderCmd_);
+    vk.vkCmdEndRenderPass(cmd);
+    EndDebugLabel(cmd);
+
+    // Pass 2b/2c (optional): Pre-HUD 3D sub-viewport views (renderAfterSprites == false) followed by Pass 0 2D HUD
+    // SRC: ChromeEngine2.c:238879-238928 (FUN_101cf1c0 CGame::Render: CModule+0xd90 == 0 3D before 2D sprites)
+    if (hasPreHud3D) {
+        RecordOverlay3DViews(cmd, imageIndex, preHudOverlayViews);
+        if (!hudBatches.empty()) {
+            VkRenderPassBeginInfo hudRp{};
+            hudRp.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+            hudRp.renderPass = swapchainOverlayRenderPass_;
+            hudRp.framebuffer = swapchainFramebuffers_[imageIndex];
+            hudRp.renderArea.offset = {0, 0};
+            hudRp.renderArea.extent = swapchainExtent_;
+
+            BeginDebugLabel(cmd, "Hud2D", 0.9f, 0.8f, 0.2f);
+            vk.vkCmdBeginRenderPass(cmd, &hudRp, VK_SUBPASS_CONTENTS_INLINE);
+            vk.vkCmdSetViewport(cmd, 0, 1, &vp);
+            vk.vkCmdSetScissor(cmd, 0, 1, &sc);
+            RecordHud2DBatches(cmd, hudBatches);
+            vk.vkCmdEndRenderPass(cmd);
+            EndDebugLabel(cmd);
+        }
+    }
 
     // Pass 3 (optional): Post-HUD 3D sub-viewport overlays (renderAfterSprites == true, e.g. TalkingHeadModule)
     // SRC: ChromeEngine2.c:238932-238970 (FUN_101cf1c0), JavaChromeGame/HUD/TalkingHeads/TalkingHeadModule.java:91-126
-    if (swapchainOverlayRenderPass_ != nullptr && vk.vkCmdUpdateBuffer != nullptr) {
-        for (const auto& ov : overlayViews) {
-            if (ov.drawItems.empty() || ov.vpW < 1.0f || ov.vpH < 1.0f) {
-                continue;
-            }
-            const float clampedX0 = std::clamp(ov.vpX, 0.0f, static_cast<float>(swapchainExtent_.width));
-            const float clampedY0 = std::clamp(ov.vpY, 0.0f, static_cast<float>(swapchainExtent_.height));
-            const float clampedX1 = std::clamp(ov.vpX + ov.vpW, 0.0f, static_cast<float>(swapchainExtent_.width));
-            const float clampedY1 = std::clamp(ov.vpY + ov.vpH, 0.0f, static_cast<float>(swapchainExtent_.height));
-            const uint32_t scW = static_cast<uint32_t>(std::max(0.0f, clampedX1 - clampedX0));
-            const uint32_t scH = static_cast<uint32_t>(std::max(0.0f, clampedY1 - clampedY0));
-            if (scW == 0 || scH == 0) {
-                continue;
-            }
-
-            GpuSceneUniforms ovUbo = ov.uniforms;
-            ovUbo.dyn_light_meta[2] = gammaExponent_;
-            ovUbo.dyn_light_meta[3] = 0.0f; // Disable full-screen GTAO/SSGI/Bloom on TalkingHead 3D sub-overlays
-            ovUbo.sun_shadow_params[3] = 0.0f; // Disable main-scene CSM shadows on TalkingHead 3D sub-overlays
-            for (uint32_t i = 0; i < kMaxSceneDynamicLights; ++i) {
-                ovUbo.dyn_light_extra[i][1] = 0.0f; // Disable main-scene local Omni/Spot shadow slots
-            }
-            ovUbo.fx_params[3][0] = 0.0f; // Force Final view (no debug view / split screen on TalkingHead)
-            ovUbo.fx_params[3][1] = 0.0f;
-            vk.vkCmdUpdateBuffer(renderCmd_, sceneUboBuffer_.buffer, 0, sizeof(GpuSceneUniforms), &ovUbo);
-            struct VkMemoryBarrierCompat {
-                uint32_t sType;
-                const void* pNext;
-                VkAccessFlags srcAccessMask;
-                VkAccessFlags dstAccessMask;
-            };
-            // Vulkan 1.0 spec: VK_STRUCTURE_TYPE_MEMORY_BARRIER = 46, VK_ACCESS_UNIFORM_READ_BIT = 0x00000008
-            VkMemoryBarrierCompat memBarrier{46u, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT, 0x00000008u};
-            vk.vkCmdPipelineBarrier(renderCmd_,
-                                    VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                    VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                                    0, 1, &memBarrier, 0, nullptr, 0, nullptr);
-
-            BeginDebugLabel(renderCmd_, "Overlay3D", 0.8f, 0.4f, 0.9f);
-            RecordOffscreenPass(renderCmd_, ov.uniforms, ov.drawItems, ov.transparentBackground);
-
-            VkRenderPassBeginInfo ovRp{};
-            ovRp.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
-            ovRp.renderPass = swapchainOverlayRenderPass_;
-            ovRp.framebuffer = swapchainFramebuffers_[imageIndex];
-            ovRp.renderArea.offset = {static_cast<int32_t>(clampedX0), static_cast<int32_t>(clampedY0)};
-            ovRp.renderArea.extent = {scW, scH};
-            vk.vkCmdBeginRenderPass(renderCmd_, &ovRp, VK_SUBPASS_CONTENTS_INLINE);
-
-            VkViewport ovVp{ov.vpX, ov.vpY, ov.vpW, ov.vpH, 0.0f, 1.0f};
-            vk.vkCmdSetViewport(renderCmd_, 0, 1, &ovVp);
-            VkRect2D ovSc{{static_cast<int32_t>(clampedX0), static_cast<int32_t>(clampedY0)}, {scW, scH}};
-            vk.vkCmdSetScissor(renderCmd_, 0, 1, &ovSc);
-
-            VkPipeline ovPipe = (ov.transparentBackground && compositeOverlayPipeline_ != nullptr)
-                                    ? compositeOverlayPipeline_
-                                    : compositePipeline_;
-            vk.vkCmdBindPipeline(renderCmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, ovPipe);
-            vk.vkCmdBindDescriptorSets(renderCmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, compositePipelineLayout_,
-                                       0, 2, compSets, 0, nullptr);
-            vk.vkCmdDraw(renderCmd_, 3, 1, 0, 0);
-
-            vk.vkCmdEndRenderPass(renderCmd_);
-            EndDebugLabel(renderCmd_);
-        }
-    }
+    RecordOverlay3DViews(cmd, imageIndex, postHudOverlayViews);
 
     // Pass 4 (optional): Post-overlay 2D HUD sprites + native-pixel ReShade-style Graphics Studio Overlay
     // SRC: ChromeEngine2.c:238932-238975 (FUN_101cf1c0 CGame::Render: pass 1 2D CSpriteManager after pass 1 3D modules)
@@ -4463,27 +4857,27 @@ bool RuntimeVulkanRenderer::RenderAndPresentFrame(const GpuSceneUniforms& unifor
         postHudRp.renderArea.offset = {0, 0};
         postHudRp.renderArea.extent = swapchainExtent_;
 
-        BeginDebugLabel(renderCmd_, "PostOverlayHud2D", 0.95f, 0.65f, 0.15f);
-        vk.vkCmdBeginRenderPass(renderCmd_, &postHudRp, VK_SUBPASS_CONTENTS_INLINE);
+        BeginDebugLabel(cmd, "PostOverlayHud2D", 0.95f, 0.65f, 0.15f);
+        vk.vkCmdBeginRenderPass(cmd, &postHudRp, VK_SUBPASS_CONTENTS_INLINE);
 
         VkViewport postVp{0.0f, 0.0f, static_cast<float>(swapchainExtent_.width), static_cast<float>(swapchainExtent_.height), 0.0f, 1.0f};
-        vk.vkCmdSetViewport(renderCmd_, 0, 1, &postVp);
+        vk.vkCmdSetViewport(cmd, 0, 1, &postVp);
         VkRect2D postSc{{0, 0}, swapchainExtent_};
-        vk.vkCmdSetScissor(renderCmd_, 0, 1, &postSc);
+        vk.vkCmdSetScissor(cmd, 0, 1, &postSc);
 
         if (!postOverlayHudBatches.empty()) {
-            RecordHud2DBatches(renderCmd_, postOverlayHudBatches);
+            RecordHud2DBatches(cmd, postOverlayHudBatches);
         }
         if (!debugOverlayBatches.empty()) {
-            RecordHud2DBatches(renderCmd_, debugOverlayBatches);
+            RecordHud2DBatches(cmd, debugOverlayBatches);
         }
 
-        vk.vkCmdEndRenderPass(renderCmd_);
-        EndDebugLabel(renderCmd_);
+        vk.vkCmdEndRenderPass(cmd);
+        EndDebugLabel(cmd);
     }
     GpuBuffer captureBuf{};
-    const bool didCapture = RecordSwapchainCapture(renderCmd_, imageIndex, captureBuf);
-    if (vk.vkEndCommandBuffer(renderCmd_) != VK_SUCCESS) {
+    const bool didCapture = RecordSwapchainCapture(cmd, imageIndex, captureBuf);
+    if (vk.vkEndCommandBuffer(cmd) != VK_SUCCESS) {
         if (didCapture) DestroyBuffer(captureBuf);
         outError = "vkEndCommandBuffer failed";
         return false;
@@ -4496,23 +4890,27 @@ bool RuntimeVulkanRenderer::RenderAndPresentFrame(const GpuSceneUniforms& unifor
     VkSubmitInfo submit{};
     submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     submit.waitSemaphoreCount = 1;
-    submit.pWaitSemaphores = &imageAvailableSem_;
+    submit.pWaitSemaphores = &imgAvailSem;
     submit.pWaitDstStageMask = &waitStage;
     submit.commandBufferCount = 1;
-    submit.pCommandBuffers = &renderCmd_;
+    submit.pCommandBuffers = &cmd;
     submit.signalSemaphoreCount = 1;
-    submit.pSignalSemaphores = &renderFinishedSem_;
+    submit.pSignalSemaphores = &renderDoneSem;
 
-    if (vk.vkQueueSubmit(graphicsQueue_, 1, &submit, renderFence_) != VK_SUCCESS) {
+    if (vk.vkQueueSubmit(graphicsQueue_, 1, &submit, fence) != VK_SUCCESS) {
         if (didCapture) DestroyBuffer(captureBuf);
         outError = "vkQueueSubmit (present frame) failed";
         return false;
+    }
+    frameSlotInFlight_[slot] = true;
+    if (imageIndex < swapchainImagesInFlight_.size()) {
+        swapchainImagesInFlight_[imageIndex] = fence;
     }
 
     VkPresentInfoKHR pres{};
     pres.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
     pres.waitSemaphoreCount = 1;
-    pres.pWaitSemaphores = &renderFinishedSem_;
+    pres.pWaitSemaphores = &renderDoneSem;
     pres.swapchainCount = 1;
     pres.pSwapchains = &swapchain_;
     pres.pImageIndices = &imageIndex;
@@ -4520,12 +4918,18 @@ bool RuntimeVulkanRenderer::RenderAndPresentFrame(const GpuSceneUniforms& unifor
     const auto tSub1 = std::chrono::steady_clock::now();
     framePerf_.submitMs = std::chrono::duration<double, std::milli>(tSub1 - tRec1).count();
 
-    vk.vkWaitForFences(device_, 1, &renderFence_, VK_TRUE, UINT64_MAX);
-    const auto tWait1 = std::chrono::steady_clock::now();
-    framePerf_.waitFenceMs = std::chrono::duration<double, std::milli>(tWait1 - tSub1).count();
     if (didCapture) {
+        vk.vkWaitForFences(device_, 1, &fence, VK_TRUE, UINT64_MAX);
+        const auto tWait1 = std::chrono::steady_clock::now();
+        framePerf_.waitFenceMs += std::chrono::duration<double, std::milli>(tWait1 - tSub1).count();
+        frameSlotInFlight_[slot] = false;
+        if (imageIndex < swapchainImagesInFlight_.size() && swapchainImagesInFlight_[imageIndex] == fence) {
+            swapchainImagesInFlight_[imageIndex] = nullptr;
+        }
         FinalizeSwapchainCapture(captureBuf);
     }
+    currentFrame_ = (currentFrame_ + 1u) % kMaxFramesInFlight;
+    ++frameCounter_;
     ++framesPresented_;
 
     if (presRes == VK_ERROR_OUT_OF_DATE_KHR || presRes == VK_SUBOPTIMAL_KHR || acqRes == VK_SUBOPTIMAL_KHR) {
@@ -4552,11 +4956,14 @@ bool RuntimeVulkanRenderer::RecordSwapchainCapture(VkCommandBuffer cmd,
     const VkDeviceSize byteSize =
         static_cast<VkDeviceSize>(swapchainExtent_.width) * swapchainExtent_.height * 4u;
     std::string bufErr;
-    if (!CreateBuffer(byteSize,
-                      VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                      outStagingBuf,
-                      bufErr)) {
+    // Prefer HOST_CACHED + HOST_COHERENT staging memory for GPU->CPU screenshot readback to avoid
+    // ~1.3s uncached write-combined read stalls on 2560x1600 swapchains.
+    const VkMemoryPropertyFlags cachedHostFlags =
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    const VkMemoryPropertyFlags fallbackHostFlags =
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    if (!CreateBuffer(byteSize, VK_BUFFER_USAGE_TRANSFER_DST_BIT, cachedHostFlags, outStagingBuf, bufErr) &&
+        !CreateBuffer(byteSize, VK_BUFFER_USAGE_TRANSFER_DST_BIT, fallbackHostFlags, outStagingBuf, bufErr)) {
         captureNextFrame_ = false;
         return false;
     }
@@ -4761,16 +5168,34 @@ void RuntimeVulkanRenderer::ReleaseMesh(uint32_t meshHandle) {
         return;
     }
     auto& m = meshes_[meshHandle];
-    if (m.vertex_buffer.buffer == nullptr && m.index_buffer.buffer == nullptr) {
+    bool hasAnyBuffer = (m.vertex_buffer.buffer != nullptr || m.index_buffer.buffer != nullptr);
+    for (uint32_t f = 0; f < kMaxFramesInFlight; ++f) {
+        hasAnyBuffer = hasAnyBuffer || (m.dynamic_vertex_buffers[f].buffer != nullptr);
+    }
+    if (!hasAnyBuffer) {
         return;
     }
-    loader_.Fn().vkDeviceWaitIdle(device_);
+    const auto& vk = loader_.Fn();
+    vk.vkDeviceWaitIdle(device_);
     ++framePerf_.waitIdleCalls;
+    for (uint32_t f = 0; f < kMaxFramesInFlight; ++f) {
+        frameSlotInFlight_[f] = false;
+        if (m.dynamic_vb_mapped[f] != nullptr && m.dynamic_vertex_buffers[f].memory != nullptr) {
+            vk.vkUnmapMemory(device_, m.dynamic_vertex_buffers[f].memory);
+            m.dynamic_vb_mapped[f] = nullptr;
+        }
+        DestroyBuffer(m.dynamic_vertex_buffers[f]);
+    }
+    for (VkFence& f : swapchainImagesInFlight_) {
+        f = nullptr;
+    }
     DestroyBuffer(m.vertex_buffer);
     DestroyBuffer(m.index_buffer);
     m.vertex_count = 0;
     m.index_count = 0;
     m.is_dynamic = false;
+    m.active_vb_slot = 0u;
+    m.last_update_frame_id = UINT64_MAX;
 }
 
 void RuntimeVulkanRenderer::ReleaseTexture(uint32_t texHandle) {
@@ -5186,7 +5611,7 @@ void RuntimeVulkanRenderer::RecordPostProcessPasses(VkCommandBuffer cmd) {
         vk.vkCmdSetScissor(cmd, 0, 1, &sc);
 
         vk.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
-        VkDescriptorSet sets[2] = {sceneDescriptorSet_, set1};
+        VkDescriptorSet sets[2] = {sceneDescriptorSets_[currentFrame_], set1};
         vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, postPipelineLayout_, 0, 2, sets, 0, nullptr);
         vk.vkCmdPushConstants(cmd, postPipelineLayout_, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16, pc);
         vk.vkCmdDraw(cmd, 3, 1, 0, 0);

@@ -46,6 +46,31 @@ using FxTextureDimResolver = std::function<bool(const std::string& filePath,
 // SRC: ChromeEngine2.c:191130 (CFXTraceProjected element visibility check flag & 0x40)
 using FxElementVisibilityResolver = std::function<bool(uint32_t objectHandle, int32_t elementIndex)>;
 
+// Skinned mesh vertex & triangle input for CFXTraceProjectedObject (0xA02B / 0xA007)
+// SRC: ChromeEngine2.c:191797-191940 (FUN_10182560), 193297-193480 (FUN_10184800/FUN_101849e0)
+struct FxSkinnedVertex {
+    float restPos[3] = {0.0f, 0.0f, 0.0f};
+    float worldPos[3] = {0.0f, 0.0f, 0.0f};
+    uint8_t boneIdx[2] = {0xFFu, 0xFFu};
+    float weight[2] = {1.0f, 0.0f};
+};
+
+struct FxSkinnedTriangle {
+    FxSkinnedVertex v[3];
+};
+
+// Collects currently-skinned world-space triangles belonging to boneElemIdx on a skinned MeshObject.
+// SRC: ChromeEngine2.c:191797 (FUN_10028e40 bone face bucket), 193430-193480 (FUN_101849e0)
+using FxSkinnedMeshCollector = std::function<bool(uint32_t objectHandle,
+                                                  int32_t boneElemIdx,
+                                                  std::vector<FxSkinnedTriangle>& outTriangles)>;
+
+// Resolves current world-space skinning matrix M_elemWorld * M_inv_bind for a single bone element.
+// SRC: ChromeEngine2.c:193430-193480 (FUN_101849e0: FUN_1002a080 * invBind)
+using FxBoneSkinMatrixResolver = std::function<bool(uint32_t objectHandle,
+                                                    int32_t boneElemIdx,
+                                                    float outSkinWorldMat[16])>;
+
 // Active dynamic light emitted by CFXLightObject (0xA009) inside an FX Sequence
 // SRC: ChromeEngine2.c:168090-168150, 172045-172220 (FUN_10161db0 / FUN_10156190)
 struct FxEvaluatedLight {
@@ -75,6 +100,8 @@ public:
     void SetTextureDimResolver(FxTextureDimResolver resolver) { texDimResolver_ = std::move(resolver); }
     void SetTransformResolver(FxTransformResolver resolver) { defaultTransformResolver_ = std::move(resolver); }
     void SetElementVisibilityResolver(FxElementVisibilityResolver resolver) { elemVisibilityResolver_ = std::move(resolver); }
+    void SetSkinnedMeshCollector(FxSkinnedMeshCollector collector) { skinnedMeshCollector_ = std::move(collector); }
+    void SetBoneSkinMatrixResolver(FxBoneSkinMatrixResolver resolver) { boneSkinMatrixResolver_ = std::move(resolver); }
 
     // Clears all active runtime instances on level unload/reload while preserving global registry.
     // SRC: docs/re/RE-031-fx-and-particles.md §5
@@ -112,7 +139,9 @@ public:
                            const std::string& attachElemName = {},
                            const FxDynFieldResolver* dynResolver = nullptr,
                            const chrome::scene::RuntimeCollisionWorld* collision = nullptr,
-                           const chrome::scene::RuntimeTerrainSampler* terrain = nullptr);
+                           const chrome::scene::RuntimeTerrainSampler* terrain = nullptr,
+                           int32_t projectedBoneElemIdx = -1,
+                           int32_t onlyCollisionInstIdx = -1);
     bool DeleteFXTrace(int32_t id);
 
     int32_t ExecuteFXLensFlare(const std::string& flareName,
@@ -316,6 +345,7 @@ private:
         float extraVel[3] = {0.0f, 0.0f, 0.0f};
 
         std::string traceName;
+        int32_t traceLinkToObject = 0; // SRC: ChromeEngine2.c:178065 (FUN_10144e30 -> FUN_101708e0 +0x198), FXBlood.java:131
         int32_t traceEvery = 0;
         int32_t reflectionTraceEvery = 0;
         float reflectionSpeedAtten = 0.5f;
@@ -348,16 +378,26 @@ private:
         std::vector<LiveParticle> particles;
     };
 
-    // Pre-clipped triangle (stored as degenerate quad) for CFXTraceProjected / CFXTraceClipped
-    // SRC: ChromeEngine2.c:191100-191300 (FUN_101817d0/1840/1a80/1c90)
+    // Pre-clipped triangle (stored as degenerate quad) for CFXTraceClipped / CFXTerrainTraceProjected
+    // SRC: ChromeEngine2.c:189750-190320 (CFXTraceClipObject), 194183-194510 (CFXTerrainTraceProjectedObject)
     struct ProjectedTraceTri {
         float pos[3][3] = {};
+        float uv[3][2] = {};
+    };
+
+    // Dynamically re-skinned clipped triangle for CFXTraceProjectedObject (0xA02B / 0xA007)
+    // SRC: ChromeEngine2.c:191541-192600 (FUN_10182250/2560/3690/39e0), 193297-193480 (FUN_10184800/49e0)
+    struct ProjectedSkinnedTri {
+        FxSkinnedVertex srcVerts[3];
+        float bary[3][3] = {}; // barycentric weights of each clipped vertex within srcVerts[0..2]
         float uv[3][2] = {};
     };
 
     struct ActiveTrace {
         int32_t id = -1;
         FxTraceKind kind = FxTraceKind::Plain;
+        bool isProjectedMeshTrace = false; // CFXTraceProjectedObject (0xA007) on skinned mesh
+        bool clippedInAttachLocalSpace = false; // CFXTraceClipObject attached to moving object (ChromeEngine2.c:190160-190190)
         float elapsedMs = 0.0f;
         float localPos[3] = {0.0f, 0.0f, 0.0f};
         float localRight[3] = {1.0f, 0.0f, 0.0f};
@@ -368,11 +408,17 @@ private:
         float basisRight[3] = {1.0f, 0.0f, 0.0f};
         float basisUp[3] = {0.0f, 1.0f, 0.0f};
         float basisForward[3] = {0.0f, 0.0f, 1.0f};
+        float attachOrigin[3] = {0.0f, 0.0f, 0.0f};
+        float attachRight[3] = {1.0f, 0.0f, 0.0f};
+        float attachUp[3] = {0.0f, 1.0f, 0.0f};
+        float attachForward[3] = {0.0f, 0.0f, 1.0f};
         uint32_t attachObjHandle = 0;
         int32_t attachElemIdx = -1;
+        int32_t projectedBoneElemIdx = -1;
         std::string attachElemName;
         EvaluatedExpl expl;
         std::vector<ProjectedTraceTri> projectedTris;
+        std::vector<ProjectedSkinnedTri> projectedSkinnedTris;
     };
 
     struct ActiveLensFlare {
@@ -493,6 +539,8 @@ private:
     FxTextureDimResolver texDimResolver_;
     FxTransformResolver defaultTransformResolver_;
     FxElementVisibilityResolver elemVisibilityResolver_;
+    FxSkinnedMeshCollector skinnedMeshCollector_;
+    FxBoneSkinMatrixResolver boneSkinMatrixResolver_;
     std::mt19937 rng_{0xC403E64u};
     int32_t nextId_ = 1;
     float lastLevelTimeMs_ = 0.0f;

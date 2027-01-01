@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <string>
@@ -69,15 +70,31 @@ enum class DetailColorOp : uint8_t {
     //      Tex_Lightmap_AlphaEnv&SISin.psh:9-15 (DX8 ps.1.1 signed bias-and-scale t0_bx2.a = saturate((a - 0.5) * 2))
     AlphaSiBx2Noise = 6,    // PixelShader("Tex_Lightmap_AlphaEnv&SI.psh"): albedo*(lmap + detail.b*saturate((albedo.a-0.5)*2))
     AlphaSiBx2 = 7,         // PixelShader("Tex_Lightmap_AlphaEnv&SISin.psh"|"AlphaEnv.psh"|"Tex2_Lightmap_AlphaEnv&SI.psh"): albedo*(lmap + tfactor*saturate((albedo.a-0.5)*2))
+    // SRC: ChromeEngine2.c:295499-295545 (ColorOp), 322301-322305 (FUN_10244b60 D3DTSS_COLOROP=D3DTOP_SUBTRACT),
+    //      Data/Materials/sky/Kosmos1024.mat:29 (ColorOp("sub", "texture", "current", "current"))
+    SubtractTexCurrent = 8, // ColorOp("sub", "texture", "current", ...): saturate(detail - albedo)
+    SubtractCurrentTex = 9, // ColorOp("sub", "current", "texture", ...): saturate(albedo - detail)
 };
 
-// SRC: ChromeEngine2.c:295429 (TexMod), 322460-322650 (FUN_102454d0 / FUN_102457c0 SetTexMod)
+// SRC: ChromeEngine2.c:295429 (TexMod), 296601-296725 (FUN_1022a590), 322460-322745 (FUN_102454d0 / FUN_102457c0)
 enum class TexModWaveFunc : uint8_t {
     None = 0,
     Const = 1,
     Linear = 2,
     Sin = 3,
+    Step = 5, // ChromeEngine2.c:322634, 322668-322672 (floor(freq * t) * ampl + base)
 };
+
+// Ordered TexMod opcodes matching ChromeEngine2.c:322615/322649/322694 (FUN_102457c0 CalcTexMods)
+enum class TexModOp : uint8_t {
+    None = 0,
+    Translate = 1, // 1.4013e-45
+    Rotate = 2,    // 2.8026e-45 (degrees, PTR_FUN_103006c8, ChromeEngine2.c:57107)
+    Scale = 3,     // 4.2039e-45
+};
+
+// Maximum ordered TexMod slots per TMU (ChromeEngine2.c:295477-295496, 322610-322745: 4 slots * 9 dwords at tmu+0xb0)
+constexpr size_t kMaxTexModSlots = 4u;
 
 struct RuntimeTexModAxis {
     TexModWaveFunc func = TexModWaveFunc::None;
@@ -86,7 +103,19 @@ struct RuntimeTexModAxis {
     float p2 = 0.0f; // amplitude
 };
 
+struct RuntimeTexModSlot {
+    TexModOp op = TexModOp::None;
+    RuntimeTexModAxis u{};
+    RuntimeTexModAxis v{};
+};
+
 struct RuntimeTexModDesc {
+    // Ordered TexMod pipeline (up to 4 slots per TMU), applied in script order slot[0] -> slot[1] -> slot[2] -> slot[3]
+    // SRC: ChromeEngine2.c:295477-295496 (FUN_102285a0), 322592-322745 (FUN_102457c0 CalcTexMods)
+    uint8_t slot_count = 0;
+    RuntimeTexModSlot slots[kMaxTexModSlots] = {};
+
+    // Legacy summary fields kept in sync with slots[] for compatibility with direct unit-test construction
     bool has_translate = false;
     RuntimeTexModAxis trans_u{};
     RuntimeTexModAxis trans_v{};
@@ -99,7 +128,40 @@ struct RuntimeTexModDesc {
     // SRC: ChromeEngine2.c:322592-322732 (FUN_102457c0 CalcTexMods multiplies slots in reverse order)
     bool translate_before_scale = false;
 
-    bool AnyActive() const { return has_translate || has_scale || has_rotate; }
+    bool AnyActive() const { return slot_count > 0u || has_translate || has_scale || has_rotate; }
+
+    // True when at least one TexMod slot deviates from the UV identity transform (trans=(0,0), scale=(1,1), rot=0).
+    // Prevents identity TexMod("translate","lin",0,0,0,"lin",0,0,0) on TMU0 from shadowing an active TMU1 TexMod.
+    // SRC: ChromeEngine2.c:322460-322745 (FUN_102454d0/FUN_102457c0), Data/materials/common/Ekran02 MT SI.mat:12-15
+    bool IsNonIdentity() const {
+        auto axisNotVal = [](const RuntimeTexModAxis& ax, float idVal) -> bool {
+            switch (ax.func) {
+                case TexModWaveFunc::Const:
+                    return std::fabs(ax.p0 - idVal) > 1e-6f;
+                case TexModWaveFunc::Linear:
+                    return std::fabs(ax.p0 - idVal) > 1e-6f || std::fabs(ax.p1) > 1e-6f;
+                case TexModWaveFunc::Sin:
+                case TexModWaveFunc::Step:
+                    return std::fabs(ax.p0 - idVal) > 1e-6f || std::fabs(ax.p2) > 1e-6f;
+                case TexModWaveFunc::None:
+                default:
+                    return false;
+            }
+        };
+        if (slot_count > 0u) {
+            for (uint8_t i = 0; i < slot_count && i < kMaxTexModSlots; ++i) {
+                const auto& s = slots[i];
+                if (s.op == TexModOp::Translate && (axisNotVal(s.u, 0.0f) || axisNotVal(s.v, 0.0f))) return true;
+                if (s.op == TexModOp::Scale && (axisNotVal(s.u, 1.0f) || axisNotVal(s.v, 1.0f))) return true;
+                if (s.op == TexModOp::Rotate && (axisNotVal(s.u, 0.0f) || axisNotVal(s.v, 0.0f))) return true;
+            }
+            return false;
+        }
+        if (has_translate && (axisNotVal(trans_u, 0.0f) || axisNotVal(trans_v, 0.0f))) return true;
+        if (has_scale && (axisNotVal(scale_u, 1.0f) || axisNotVal(scale_v, 1.0f))) return true;
+        if (has_rotate && axisNotVal(rotate, 0.0f)) return true;
+        return false;
+    }
 };
 
 struct RuntimeMaterialState {
@@ -122,11 +184,20 @@ struct RuntimeMaterialState {
 // SRC: ChromeEngine2.c:323909-324007 (FUN_102486a0 RD3DSurface::DrawMultiPass)
 constexpr size_t kMaxMaterialPasses = 4u;
 
+// Maximum animated texture frames per TMU Texture() block (Image(...) slots param_2[0x1c..0x23], count param_2[0x24])
+// SRC: ChromeEngine2.c:296018-296065 (FUN_10229440: if (7 < uVar14) throw "too many texture frames defined"),
+//      321139-321155 (FUN_10242f80 SetTexture: frame = (uint)(int)(timeSec * animFps) % frameCount)
+constexpr size_t kMaxMaterialAnimFrames = 8u;
+
 // Secondary pass (#2..#4) state & texture bindings inside the active Shader() block.
 // SRC: ChromeEngine2.c:323909-324007 (FUN_102486a0 RD3DSurface::DrawMultiPass),
 //      322168-322326 (FUN_10244b60 RD3DMaterial::SetPass)
 struct RuntimeMaterialPass {
     std::string diffuse_tex;
+    // Animated diffuse TMU frame list (size 2..8 when AnimFPS > 0 and frames differ)
+    // SRC: ChromeEngine2.c:296018-296065 (Image), 296247-296265 (AnimFPS), 321139-321155 (FUN_10242f80)
+    std::vector<std::string> diffuse_anim_frames;
+    float diffuse_anim_fps = 0.0f;
     std::string detail_tex;
     std::string env_tex;
     float ref_strength = 0.0f;
@@ -134,6 +205,17 @@ struct RuntimeMaterialPass {
     bool unlit = false;
     bool detail_additive = false;
     DetailColorOp detail_op = DetailColorOp::Multiply;
+    // True when Stream() binds the diffuse TMU stage to "SS_TEXCOORD1" instead of "SS_TEXCOORD0"
+    // SRC: ChromeEngine2.c:293655-293669 (FUN_10226b30 s_TexCoord), 295632-295652 (FUN_102285a0),
+    //      Data/Materials/Templates/_Tex3_Rotate_NoLightmaps.mtt:13,189
+    bool tmu0_uses_uv1 = false;
+    // True when Stream() binds the detail TMU stage to "SS_TEXCOORD0" instead of "SS_TEXCOORD1"
+    // SRC: ChromeEngine2.c:293655-293669 (FUN_10226b30 s_TexCoord), 295632-295652 (FUN_102285a0),
+    //      Data/Materials/Templates/_Pulsowanie.mtt:13, Data/materials/Templates/_Tex2_Scroll_NoLightmaps.mtt:11-12
+    bool detail_uses_uv0 = false;
+    // True for additive passes synthesized from a 3rd+ ColorOp("add") TMU in a single DX8 pass (matches GF3 TMU brightness 1:1)
+    // SRC: Data/Materials/Templates/_Tex3_Rotate_NoLightmaps.mtt:40-52,185-221
+    bool disable_hdr_additive_boost = false;
     // True when a DX8 PixelShader combines TMU0*TMU1 (mul r0, t0, t1) alongside AlphaSi/AlphaSiBx2
     // SRC: ChromeEngine2.c:294845 (s_PixelShader), Data/materials/Templates/Tex2_Lightmap_AlphaEnv&SI.psh:11,
     //      Tex2_Lightmap_AlphaSI.psh:9, Tex2_Lightmap_AlphaSINoise.psh:10 (mul r0, t0, t1)
@@ -188,15 +270,34 @@ struct RuntimeMaterialPass {
 struct RuntimeMaterialDesc {
     std::string name;
     std::string diffuse_tex;    // $TEXTURE1 / $COLORMAP
+    // Animated diffuse TMU frame list (size 2..8 when AnimFPS > 0 and frames differ)
+    // SRC: ChromeEngine2.c:296018-296065 (Image), 296247-296265 (AnimFPS), 321139-321155 (FUN_10242f80)
+    std::vector<std::string> diffuse_anim_frames;
+    float diffuse_anim_fps = 0.0f;
     std::string detail_tex;     // $TEXTURE2 / $DETAILTEXTURE
     std::string colormap_tex;   // $COLORMAP
     std::string env_tex;        // $CUBEMAP_FRONT / $ENVMAP when TexGen("reflection") or CubeMap(...) is used
     float ref_strength = 0.0f;  // $REF_STRENGTH (DiffuseColor.a for D3DTOP_BLENDDIFFUSEALPHA reflection)
-    bool uses_lightmap = false; // Lightmap() pass or *Lightmap*.mtt include
+    bool uses_lightmap = false; // Explicit Lightmap() directive inside active Shader() Pass() TMU (FUN_10229440)
+    // Explicit NoLightmaps() directive before first Pass()/Light() in first Shader() (mat+0x158 = -1);
+    // when false, CMaterialMgr::LoadMaterial auto-appends a multiplicative lightmap pass on lightmapped meshes.
+    // SRC: ChromeEngine2.c:293427-293544 (FUN_10225c20 s_NoLightmaps), 291864-292045 (CMaterialMgr::LoadMaterial)
+    bool no_lightmaps = false;
     bool unlit = false;         // TMU0 ColorOp("arg1", "texture", ...) without diffuse modulation (e.g. @Glass1*.mtt)
     // SRC: ChromeEngine2.c:295499-295545 (ColorOp), Data/materials/Templates/_Tex3_Rotate_NoLightmaps.mtt:37
     bool detail_additive = false; // legacy alias: detail_op == DetailColorOp::Add
     DetailColorOp detail_op = DetailColorOp::Multiply;
+    // True when Stream() binds the diffuse TMU stage to "SS_TEXCOORD1" instead of "SS_TEXCOORD0"
+    // SRC: ChromeEngine2.c:293655-293669 (FUN_10226b30 s_TexCoord), 295632-295652 (FUN_102285a0),
+    //      Data/Materials/Templates/_Tex3_Rotate_NoLightmaps.mtt:13,189
+    bool tmu0_uses_uv1 = false;
+    // True when Stream() binds the detail TMU stage to "SS_TEXCOORD0" instead of "SS_TEXCOORD1"
+    // SRC: ChromeEngine2.c:293655-293669 (FUN_10226b30 s_TexCoord), 295632-295652 (FUN_102285a0),
+    //      Data/Materials/Templates/_Pulsowanie.mtt:13, Data/materials/Templates/_Tex2_Scroll_NoLightmaps.mtt:11-12
+    bool detail_uses_uv0 = false;
+    // True for additive passes synthesized from a 3rd+ ColorOp("add") TMU in a single DX8 pass (matches GF3 TMU brightness 1:1)
+    // SRC: Data/Materials/Templates/_Tex3_Rotate_NoLightmaps.mtt:40-52,185-221
+    bool disable_hdr_additive_boost = false;
     // True when a DX8 PixelShader combines TMU0*TMU1 (mul r0, t0, t1) alongside AlphaSi/AlphaSiBx2
     // SRC: ChromeEngine2.c:294845 (s_PixelShader), Data/materials/Templates/Tex2_Lightmap_AlphaEnv&SI.psh:11,
     //      Tex2_Lightmap_AlphaSI.psh:9, Tex2_Lightmap_AlphaSINoise.psh:10 (mul r0, t0, t1)
@@ -258,8 +359,17 @@ struct RuntimeMaterialDesc {
     size_t PassCount() const { return 1u + extra_passes.size(); }
 };
 
-// Evaluates TMU0/detail TexMod UV transform (xy = scroll_uv, z = scale_u, w = scale_v) at timeSec.
-// SRC: ChromeEngine2.c:295429 (TexMod), 322460-322650 (FUN_102454d0 / FUN_102457c0 SetTexMod)
+// Evaluates TMU0/detail TexMod 2D affine UV matrix at timeSec:
+//   u' = m00 * u + m10 * v + tx,  v' = m01 * u + m11 * v + ty
+//   outUvTransform = {tx, ty, m00, m11},  outCrossTerms = {m10, m01}
+// SRC: ChromeEngine2.c:295429-295496 (TexMod), 296601-296725 (FUN_1022a590), 322592-322745 (FUN_102457c0 CalcTexMods)
+void EvaluateMaterialUvAffine(const RuntimeTexModDesc& tm,
+                              float timeSec,
+                              float outUvTransform[4],
+                              float outCrossTerms[2]);
+
+// Evaluates TMU0/detail TexMod UV transform (xy = tx,ty, z = m00, w = m11) at timeSec.
+// SRC: ChromeEngine2.c:295429 (TexMod), 322460-322745 (FUN_102454d0 / FUN_102457c0 SetTexMod)
 void EvaluateMaterialUvTransform(const RuntimeTexModDesc& tm, float timeSec, float outUvTransform[4]);
 
 // Evaluates ColorGen("tfactor", ...) RGB scalar multiplier in [0, 1] at timeSec.

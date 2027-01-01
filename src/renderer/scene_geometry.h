@@ -52,6 +52,14 @@ bool BuildTerrainGeometry(const chrome::level::RuntimeHeightMap& heightMap,
                           BuiltTerrainGeometry& outGeo,
                           std::string& outError);
 
+// Builds CTerrain infinite horizon plane: 4 outer strips at Y=0 extending from [0..sizeX]x[0..sizeZ]
+// out to +-outerExtent (1000000 cm) plus base quad at Y=-1 under the heightmap.
+// SRC: ChromeEngine2.c:33620-34470 (FUN_1002f160 CTerrain::RenderHorizon, FUN_1002f1a0)
+bool BuildTerrainHorizonGeometry(const chrome::level::RuntimeTerrainDescriptor& desc,
+                                 std::vector<GpuVertex3D>& outVerts,
+                                 std::vector<uint32_t>& outIndices,
+                                 float outerExtent = 1000000.0f);
+
 // Builds renderable submeshes from a .3da mesh, optionally applying baked lightmap geometry & remapped UVs.
 // Set bakeElementRestTransform=false for keyframe-animated objects (doors, gates) whose element matrices are updated per frame.
 bool Build3daSubmeshes(const chrome::level::Runtime3daMesh& mesh,
@@ -180,7 +188,9 @@ inline bool ShouldCullObjectByCameraFrustum(const float worldCenter[3],
     const float distSq = dx * dx + dy * dy + dz * dz;
     const float dist = std::sqrt(distSq);
 
-    const bool culledByFar = (dist > effectiveFar + objRadius);
+    // SRC: ChromeEngine2.c:285041-285075 (FUN_10217240 infinite-far projection), 15205-15224 (FUN_1000a940)
+    // effectiveFar <= 0 disables far-plane distance culling (only side/near frustum & r_dist_cull apply).
+    const bool culledByFar = (effectiveFar > 0.0f) && (dist > effectiveFar + objRadius);
     const bool culledByDistSize =
         meshCullSizeEnable &&
         objWorldMaxExtent > 0.0f &&

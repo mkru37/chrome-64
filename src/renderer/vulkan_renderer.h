@@ -31,10 +31,28 @@ struct VulkanDrawItem {
     // SRC: ChromeEngine2.c:295499-295545 (ColorOp D3DTOP_MODULATE/ADD/MODULATE2X), 294845 (s_PixelShader)
     DetailColorOp detail_op = DetailColorOp::Multiply;
     bool detail_mul_with_si = false;        // Tex2_Lightmap_AlphaEnv&SI.psh:11 / AlphaSI.psh:9 (mul r0, t0, t1)
+    // True when Stream() binds TMU0 to SS_TEXCOORD1 instead of SS_TEXCOORD0 (_Tex3_Rotate_NoLightmaps.mtt:13,189)
+    // SRC: ChromeEngine2.c:293655-293669 (FUN_10226b30 s_TexCoord), 295632-295652 (FUN_102285a0)
+    bool tmu0_uses_uv1 = false;
+    // True when Stream() binds the detail TMU stage to SS_TEXCOORD0 instead of SS_TEXCOORD1
+    // SRC: ChromeEngine2.c:293655-293669 (FUN_10226b30 s_TexCoord), 295632-295652 (FUN_102285a0),
+    //      Data/Materials/Templates/_Pulsowanie.mtt:13, Data/materials/Templates/_Tex2_Scroll_NoLightmaps.mtt:11-12
+    bool detail_uses_uv0 = false;
+    // True for additive passes synthesized from a 3rd+ ColorOp("add") TMU in a single DX8 pass
+    // SRC: Data/Materials/Templates/_Tex3_Rotate_NoLightmaps.mtt:40-52,185-221
+    bool disable_hdr_additive_boost = false;
+    // Animated diffuse TMU bindings (up to 8 frames from Image() + AnimFPS())
+    // SRC: ChromeEngine2.c:296018-296065 (s_Image), 296247-296265 (s_AnimFPS), 321139-321155 (FUN_10242f80)
+    uint8_t anim_frame_count = 0;
+    float anim_fps = 0.0f;
+    uint32_t anim_material_bindings[kMaxMaterialAnimFrames] = {};
     bool is_terrain = false;
     bool is_sky = false;
     bool unlit = false;                     // FX 3D quads: full texture brightness without sun/lightmap (RE-031)
     bool follow_camera_translation = false; // Skybox CSky: translate to camera_pos, no rotation
+    // Whole-skybox bounding radius in mesh local space for CSky::SetData uniform scaling (1000000.0f / R)
+    // SRC: ChromeEngine2.dll:0x10035416-0x10035498 (CSky::SetData), ChromeEngine2.c:285050-285075 (FUN_10217240)
+    float sky_bound_radius = 0.0f;
     bool always_on_top = false;             // FPP viewmodel (EFlags._ALWAYS_ON_TOP): clears depth before draw
     MaterialCullMode cull_mode = MaterialCullMode::CW;
     AlphaCompareOp alpha_op = AlphaCompareOp::None;
@@ -261,6 +279,17 @@ public:
                                const std::vector<VulkanOverlay3DView>& overlayViews,
                                const std::vector<VulkanHudQuad>& postOverlayHudQuads,
                                std::string& outError);
+    // SRC: ChromeEngine2.c:238867-238975 (FUN_101cf1c0 CGame::Render), 20146-20165 (FUN_1001a5f0 CLevel::Render),
+    //      24332-24340 (FUN_1001fdd0 sub-viewport CLevelView for both pass 0 pre-HUD and pass 1 post-HUD)
+    bool RenderAndPresentFrame(const GpuSceneUniforms& uniforms,
+                               const std::vector<VulkanDrawItem>& drawItems,
+                               const std::vector<VulkanHudQuad>& hudQuads,
+                               float hudCoordWidth,
+                               float hudCoordHeight,
+                               const std::vector<VulkanOverlay3DView>& preHudOverlayViews,
+                               const std::vector<VulkanOverlay3DView>& postHudOverlayViews,
+                               const std::vector<VulkanHudQuad>& postOverlayHudQuads,
+                               std::string& outError);
 
     // Renders a pure 2D frame (Main Menu / Loading Screen) directly to the swapchain.
     // coordWidth/coordHeight define the virtual 2D coordinate space mapped onto the full swapchain
@@ -269,6 +298,15 @@ public:
                        const std::vector<VulkanHudQuad>& quads,
                        float coordWidth,
                        float coordHeight,
+                       std::string& outError);
+    // SRC: ChromeEngine2.c:238867-238975 (FUN_101cf1c0 CGame::Render: pass 0/1 sub-viewport 3D views + 2D sprites without main 3D scene)
+    bool Render2DFrame(const float clearColorRgba[4],
+                       const std::vector<VulkanHudQuad>& quads,
+                       float coordWidth,
+                       float coordHeight,
+                       const std::vector<VulkanOverlay3DView>& preHudOverlayViews,
+                       const std::vector<VulkanOverlay3DView>& postHudOverlayViews,
+                       const std::vector<VulkanHudQuad>& postOverlayHudQuads,
                        std::string& outError);
 
     // Reads back offscreen Color (RGBA float), View-Space Normals (RGBA float), and Depth (float)
@@ -339,8 +377,16 @@ private:
         bool repeat_wrap = true;
     };
 
+    // Etap 11.1: Double-buffered CPU/GPU frames-in-flight for parallel simulation and GPU rendering
+    // SRC: ChromeEngine2.c:238664-239050 (CGame::Render presentation loop; Vulkan host-GPU pipelining)
+    static constexpr uint32_t kMaxFramesInFlight = 2u;
+
     struct GpuMesh {
         GpuBuffer vertex_buffer;
+        GpuBuffer dynamic_vertex_buffers[kMaxFramesInFlight]{};
+        void* dynamic_vb_mapped[kMaxFramesInFlight] = {nullptr, nullptr};
+        uint32_t active_vb_slot = 0u;
+        uint64_t last_update_frame_id = UINT64_MAX;
         GpuBuffer index_buffer;
         uint32_t vertex_count = 0;
         uint32_t index_count = 0;
@@ -349,6 +395,12 @@ private:
         float aabb_max[3] = {0.0f, 0.0f, 0.0f};
         bool has_aabb = false;
     };
+
+    VkBuffer ActiveVertexBuffer(const GpuMesh& mesh) const {
+        return mesh.is_dynamic ? mesh.dynamic_vertex_buffers[mesh.active_vb_slot].buffer : mesh.vertex_buffer.buffer;
+    }
+    void EnsureCurrentFrameSlotIdle();
+    void WaitForSwapchainImageInFlight(uint32_t imageIndex);
 
     bool InitCore(uint32_t width,
                   uint32_t height,
@@ -445,6 +497,9 @@ private:
                              const GpuSceneUniforms& uniforms,
                              const std::vector<VulkanDrawItem>& drawItems,
                              bool transparentClear = false);
+    void RecordOverlay3DViews(VkCommandBuffer cmd,
+                              uint32_t imageIndex,
+                              const std::vector<VulkanOverlay3DView>& overlayViews);
     void RecordPostProcessPasses(VkCommandBuffer cmd);
     void BeginDebugLabel(VkCommandBuffer cmd, const char* name, float r, float g, float b) const;
     void EndDebugLabel(VkCommandBuffer cmd) const;
@@ -465,8 +520,11 @@ private:
     uint32_t height_ = 0;
 
     VkCommandPool commandPool_ = nullptr;
-    VkCommandBuffer renderCmd_ = nullptr;
-    VkFence renderFence_ = nullptr;
+    VkCommandBuffer renderCmds_[kMaxFramesInFlight] = {nullptr, nullptr};
+    VkFence renderFences_[kMaxFramesInFlight] = {nullptr, nullptr};
+    bool frameSlotInFlight_[kMaxFramesInFlight] = {false, false};
+    uint32_t currentFrame_ = 0u;
+    uint64_t frameCounter_ = 0u;
 
     // Offscreen MRT targets
     GpuImage offscreenColor_{};
@@ -528,8 +586,9 @@ private:
     VkDescriptorSetLayout sceneSetLayout_ = nullptr;
     VkDescriptorSetLayout materialSetLayout_ = nullptr;
     VkDescriptorPool descriptorPool_ = nullptr;
-    VkDescriptorSet sceneDescriptorSet_ = nullptr;
-    GpuBuffer sceneUboBuffer_{};
+    VkDescriptorSet sceneDescriptorSets_[kMaxFramesInFlight] = {nullptr, nullptr};
+    GpuBuffer sceneUboBuffers_[kMaxFramesInFlight]{};
+    void* sceneUboMapped_[kMaxFramesInFlight] = {nullptr, nullptr};
 
     // Pipelines
     static constexpr size_t kBlendModeCount = 9u; // BlendMode::Opaque (0) .. BlendMode::InvMultiply (8)
@@ -572,10 +631,12 @@ private:
     VkPipeline hudAdditivePipeline_ = nullptr;
     VkPipeline hudAdditiveOneOnePipeline_ = nullptr;
     VkPipeline hudMultiplyPipeline_ = nullptr;
-    GpuBuffer hudVertexBuffer_{};
+    GpuBuffer hudVertexBuffers_[kMaxFramesInFlight]{};
+    void* hudVertexMapped_[kMaxFramesInFlight] = {nullptr, nullptr};
     uint32_t hudVertexCapacity_ = 0;
-    VkSemaphore imageAvailableSem_ = nullptr;
-    VkSemaphore renderFinishedSem_ = nullptr;
+    VkSemaphore imageAvailableSems_[kMaxFramesInFlight] = {nullptr, nullptr};
+    std::vector<VkSemaphore> swapchainRenderFinishedSems_;
+    std::vector<VkFence> swapchainImagesInFlight_;
     uint32_t whiteMaterialBinding_ = 0;
     uint64_t framesPresented_ = 0;
     bool swapchainSupportsTransferSrc_ = false;

@@ -17,8 +17,11 @@
 namespace chrome::audio {
 
 enum class RuntimeWaveChannel : uint8_t {
-    Sfx = 0,   // Scaled by fx_volume (UI + FX)
-    Music = 1, // Scaled by cd_volume (Menu + Level background music)
+    Sfx = 0,   // Scaled by fx_volume (CSoundMixer+0x0c)
+    Music = 1, // Scaled by cd_volume (PlayMusic convenience bus)
+    // SRC: ChromeEngine2.c:230349 (FUN_101c2140 CSoundMixer::SetWaveVolume +0x08),
+    //      Original/ChromeEngine2.dll:0x101c340a, 0x101c44fa (CStreamingSoundDS3D uses waveVolume * vol)
+    Wave = 2,  // Scaled by wave_volume (GameObject::PlayWave / PlayWaveFromPos)
 };
 
 // x64 counterpart of a streaming audio slot in CSoundMixer+0x23C (RE-019)
@@ -66,6 +69,9 @@ struct RuntimeSound3DVoice {
     int32_t sound_id = 0;         // > 0, handle for AttachSound / StopSound / SetSoundFreq
     bool is_3d = true;            // false for 2D / UI
     bool looping = false;
+    // SRC: ChromeEngine2.c:230849 (FUN_101c28a0: bit 0x80000000 auto-reaps fire-and-forget PlaySound only;
+    //      attached sounds from FUN_1005fe50/ff30 survive Stop() during MuteAllSounds)
+    bool auto_reap = true;
     bool paused = false;
     bool playing = true;
 
@@ -132,12 +138,14 @@ public:
                         float maxDist = -1.0f);
 
     // Attaches a 3D sound (looping by default) returning a persistent sound_id for position/freq updates.
+    // Managed attached voices (auto_reap=false) survive StopSound3D() until explicit DetachSound3D().
     int32_t AttachSound3D(std::string_view path,
                           const float pos[3],
                           bool looping = true,
                           float volume = 1.0f,
                           float minDist = -1.0f,
-                          float maxDist = -1.0f);
+                          float maxDist = -1.0f,
+                          bool autoReap = false);
 
     void DetachSound3D(int32_t soundId);
     void DetachAllSounds3D();
@@ -183,6 +191,8 @@ public:
     float GetWaveDuration(int32_t waveId) const;
     float GetWaveDuration(std::string_view path) const;
     int64_t GetPlayingWavePos(int32_t waveId) const;
+    // SRC: Original/ChromeEngine2.dll:0x100bdeb0 (SetPlayingWavePos), 0x101c42b0 (COggStreamingSoundDS3D::SetPos)
+    void SetPlayingWavePos(int32_t waveId, uint64_t pcmFramePos);
     int64_t GetPlayingWaveLen(int32_t waveId) const;
     double GetPlayingWaveTimePos(int32_t waveId) const;
 

@@ -524,6 +524,8 @@ int32_t RuntimeFxManager::ExecuteParticleSystem(const std::string& psName,
     }
 
     ps.traceName = EvalDynString(def->traceName, dynResolver);
+    // SRC: ChromeEngine2.c:178065 (FUN_10144e30 -> FUN_101708e0 +0x198), FXBlood.java:131
+    ps.traceLinkToObject = def->traceLinkToObject;
     ps.traceEvery = def->traceEvery;
     ps.reflectionTraceEvery = def->reflectionTraceEvery;
     ps.reflectionSpeedAtten = def->reflectionSpeedAttenuation;
@@ -566,7 +568,9 @@ int32_t RuntimeFxManager::ExecuteFXTrace(const std::string& traceName,
                                          const std::string& attachElemName,
                                          const FxDynFieldResolver* dynResolver,
                                          const chrome::scene::RuntimeCollisionWorld* collision,
-                                         const chrome::scene::RuntimeTerrainSampler* terrain) {
+                                         const chrome::scene::RuntimeTerrainSampler* terrain,
+                                         int32_t projectedBoneElemIdx,
+                                         int32_t onlyCollisionInstIdx) {
     if (!registry_) return -1;
     const auto* def = registry_->FindTrace(traceName);
     if (!def) return -1;
@@ -574,6 +578,7 @@ int32_t RuntimeFxManager::ExecuteFXTrace(const std::string& traceName,
     ActiveTrace tr{};
     tr.id = AllocId();
     tr.kind = def->kind;
+    tr.projectedBoneElemIdx = projectedBoneElemIdx;
     MakeBasisFromNormal(normal, tr.localRight, tr.localUp, tr.localForward);
     std::memcpy(tr.basisRight, tr.localRight, sizeof(tr.basisRight));
     std::memcpy(tr.basisUp, tr.localUp, sizeof(tr.basisUp));
@@ -583,23 +588,35 @@ int32_t RuntimeFxManager::ExecuteFXTrace(const std::string& traceName,
     tr.normal[2] = tr.basisForward[2];
 
     // Normal offset (+0.5 cm) to prevent Z-fighting on wall/terrain decals
-    // SRC: ChromeEngine2.c:191106 (FUN_101817d0: +0.5f cm normal offset)
+    // SRC: ChromeEngine2.c:191103-191105 (FUN_101816c0: +0.5f cm normal offset)
     constexpr float kDecalNormalOffsetCm = 0.5f;
     tr.localPos[0] = pos[0] + tr.normal[0] * kDecalNormalOffsetCm;
     tr.localPos[1] = pos[1] + tr.normal[1] * kDecalNormalOffsetCm;
     tr.localPos[2] = pos[2] + tr.normal[2] * kDecalNormalOffsetCm;
     std::memcpy(tr.worldPos, tr.localPos, sizeof(tr.worldPos));
+    float worldHitPos[3] = {pos[0], pos[1], pos[2]};
     tr.attachObjHandle = attachObjHandle;
     tr.attachElemIdx = attachElemIdx;
     tr.attachElemName = attachElemName;
+    bool hasAttachTransform = false;
     if (attachObjHandle != 0 && defaultTransformResolver_) {
         FxObjectTransform xform{};
         if (defaultTransformResolver_(attachObjHandle, attachElemIdx, attachElemName, xform) && xform.valid) {
+            hasAttachTransform = true;
+            std::memcpy(tr.attachOrigin, xform.pos, sizeof(tr.attachOrigin));
+            std::memcpy(tr.attachRight, xform.right, sizeof(tr.attachRight));
+            std::memcpy(tr.attachUp, xform.up, sizeof(tr.attachUp));
+            std::memcpy(tr.attachForward, xform.forward, sizeof(tr.attachForward));
             float off[3]{};
             TransformLocalVec(tr.localPos, xform.right, xform.up, xform.forward, off);
             tr.worldPos[0] = xform.pos[0] + off[0];
             tr.worldPos[1] = xform.pos[1] + off[1];
             tr.worldPos[2] = xform.pos[2] + off[2];
+            float hitOff[3]{};
+            TransformLocalVec(pos, xform.right, xform.up, xform.forward, hitOff);
+            worldHitPos[0] = xform.pos[0] + hitOff[0];
+            worldHitPos[1] = xform.pos[1] + hitOff[1];
+            worldHitPos[2] = xform.pos[2] + hitOff[2];
             TransformLocalVec(tr.localRight, xform.right, xform.up, xform.forward, tr.basisRight);
             TransformLocalVec(tr.localUp, xform.right, xform.up, xform.forward, tr.basisUp);
             TransformLocalVec(tr.localForward, xform.right, xform.up, xform.forward, tr.basisForward);
@@ -608,70 +625,166 @@ int32_t RuntimeFxManager::ExecuteFXTrace(const std::string& traceName,
     tr.expl = EvaluateExplDef(def->explDef, dynResolver);
     tr.expl.towardsToCamera = false;
 
-    // Geometry projection & OBB clipping for CFXTraceClipped (0xA028) & CFXTraceProjected (0xA02B)
-    // SRC: ChromeEngine2.c:191100-191300 (FUN_101817d0/1840/1a80/1c90: depth = 10.0f cm, offset = +0.5f cm)
-    if ((tr.kind == FxTraceKind::Clipped || tr.kind == FxTraceKind::Projected) &&
-        ((collision && !collision->Empty()) || (terrain && terrain->IsValid()))) {
-        const auto sz = EvaluateLinearKeys<2>(tr.expl.sizeKeys, 0.0f);
-        const float halfW = std::max(1.0f, 0.5f * sz[0]);
-        const float halfH = std::max(1.0f, 0.5f * sz[1]);
-        constexpr float kHalfDepthCm = 5.0f; // depth = 10.0f cm (ChromeEngine2.c:191109, +0xF4)
+    const auto sz = EvaluateLinearKeys<2>(tr.expl.sizeKeys, 0.0f);
+    const float halfW = std::max(1.0f, 0.5f * sz[0]);
+    const float halfH = std::max(1.0f, 0.5f * sz[1]);
+    const auto rotDeg = EvaluateLinearKeys<3>(tr.expl.rotKeys, 0.0f);
+    const float rzRad = rotDeg[2] * kDegToRad;
+    const float cosRz = std::cos(rzRad);
+    const float sinRz = std::sin(rzRad);
 
-        // Build world AABB enclosing the OBB
-        const float extX = std::fabs(tr.basisRight[0]) * halfW + std::fabs(tr.basisUp[0]) * halfH + std::fabs(tr.basisForward[0]) * kHalfDepthCm;
-        const float extY = std::fabs(tr.basisRight[1]) * halfW + std::fabs(tr.basisUp[1]) * halfH + std::fabs(tr.basisForward[1]) * kHalfDepthCm;
-        const float extZ = std::fabs(tr.basisRight[2]) * halfW + std::fabs(tr.basisUp[2]) * halfH + std::fabs(tr.basisForward[2]) * kHalfDepthCm;
-        const chrome::scene::Vec3 aabbMin{pos[0] - extX, pos[1] - extY, pos[2] - extZ};
-        const chrome::scene::Vec3 aabbMax{pos[0] + extX, pos[1] + extY, pos[2] + extZ};
+    auto rotatePlaneAxes = [&](const float inR[3], const float inU[3], float outR[3], float outU[3]) {
+        outR[0] = inR[0] * cosRz + inU[0] * sinRz;
+        outR[1] = inR[1] * cosRz + inU[1] * sinRz;
+        outR[2] = inR[2] * cosRz + inU[2] * sinRz;
+        outU[0] = -inR[0] * sinRz + inU[0] * cosRz;
+        outU[1] = -inR[1] * sinRz + inU[1] * cosRz;
+        outU[2] = -inR[2] * sinRz + inU[2] * cosRz;
+    };
 
-        std::vector<chrome::scene::WorldTriangle> tris;
-        if (collision && !collision->Empty()) {
-            collision->CollectTrianglesInAabb(aabbMin, aabbMax, tris);
+    // ------------------------------------------------------------------------
+    // Mode 1: CFXTraceProjectedObject (0xA02B -> 0xA007) onto skinned character mesh
+    // SRC: ChromeEngine2.c:190832-190880 (FUN_101811b0: cap 32, FUN_10181560 dedup),
+    //      191541-192480 (FUN_10182250/FUN_10182560/FUN_10183690: depth=20cm, bone raycast + UV projection),
+    //      GameObject.java:965-975, Pawn.java:678 ("TraceBlood")
+    // ------------------------------------------------------------------------
+    if (tr.kind == FxTraceKind::Projected && projectedBoneElemIdx >= 0) {
+        tr.isProjectedMeshTrace = true;
+        if (attachObjHandle == 0 || !skinnedMeshCollector_) {
+            return -1;
         }
-        if (tris.empty() && terrain && terrain->IsValid()) {
-            // Sample local terrain patch triangles under the decal AABB
-            constexpr float kStep = 25.0f;
-            const int nx = std::clamp(static_cast<int>(std::ceil((aabbMax.x - aabbMin.x) / kStep)), 1, 8);
-            const int nz = std::clamp(static_cast<int>(std::ceil((aabbMax.z - aabbMin.z) / kStep)), 1, 8);
-            const float sx = (aabbMax.x - aabbMin.x) / static_cast<float>(nx);
-            const float szStep = (aabbMax.z - aabbMin.z) / static_cast<float>(nz);
-            for (int iz = 0; iz < nz; ++iz) {
-                for (int ix = 0; ix < nx; ++ix) {
-                    const float x0 = aabbMin.x + ix * sx;
-                    const float x1 = x0 + sx;
-                    const float z0 = aabbMin.z + iz * szStep;
-                    const float z1 = z0 + szStep;
-                    chrome::scene::Vec3 p00{x0, terrain->SampleHeight(x0, z0), z0};
-                    chrome::scene::Vec3 p10{x1, terrain->SampleHeight(x1, z0), z0};
-                    chrome::scene::Vec3 p01{x0, terrain->SampleHeight(x0, z1), z1};
-                    chrome::scene::Vec3 p11{x1, terrain->SampleHeight(x1, z1), z1};
-                    auto addTerrTri = [&](const chrome::scene::Vec3& a, const chrome::scene::Vec3& b, const chrome::scene::Vec3& c) {
-                        chrome::scene::WorldTriangle wt{};
-                        wt.v0 = a; wt.v1 = b; wt.v2 = c;
-                        const float e1[3] = {b.x - a.x, b.y - a.y, b.z - a.z};
-                        const float e2[3] = {c.x - a.x, c.y - a.y, c.z - a.z};
-                        float n[3] = {e1[1]*e2[2] - e1[2]*e2[1], e1[2]*e2[0] - e1[0]*e2[2], e1[0]*e2[1] - e1[1]*e2[0]};
-                        const float defUp[3] = {0.0f, 1.0f, 0.0f};
-                        Normalize3(n, defUp);
-                        wt.normal = {n[0], n[1], n[2]};
-                        tris.push_back(wt);
-                    };
-                    addTerrTri(p00, p01, p10);
-                    addTerrTri(p10, p01, p11);
-                }
+
+        // Dedup: reject if another active 0xA007 trace is within 20 deg and < 5 cm on X,Y,Z
+        // SRC: ChromeEngine2.c:190868, 191020-191065 (FUN_10181560: cos(0.34906584f), < 5.0f)
+        constexpr float kDedupCos20Deg = 0.93969262f; // cos(20 deg = 0.34906584 rad)
+        constexpr float kDedupPosCm = 5.0f;
+        for (const auto& existing : traces_) {
+            if (!existing.isProjectedMeshTrace || existing.attachObjHandle != attachObjHandle) continue;
+            const float nDot = Dot3(tr.basisForward, existing.basisForward);
+            if (nDot >= kDedupCos20Deg &&
+                std::fabs(tr.worldPos[0] - existing.worldPos[0]) < kDedupPosCm &&
+                std::fabs(tr.worldPos[1] - existing.worldPos[1]) < kDedupPosCm &&
+                std::fabs(tr.worldPos[2] - existing.worldPos[2]) < kDedupPosCm) {
+                return -1;
             }
         }
 
-        // Sutherland-Hodgman clipping against the 6 OBB planes in OBB local space
-        struct PolyV { float x, y, z; };
-        auto clipPlane = [](const std::vector<PolyV>& in, int axis, float sign, float limit) {
-            std::vector<PolyV> out;
+        // Cap: max 32 (0x20) active 0xA007 projected mesh traces; evict oldest
+        // SRC: ChromeEngine2.c:190832-190834, 190984-191015 (FUN_10181500/FUN_10181530)
+        size_t projMeshCount = 0;
+        for (const auto& existing : traces_) {
+            if (existing.isProjectedMeshTrace) ++projMeshCount;
+        }
+        if (projMeshCount >= 32u) {
+            auto oldest = std::find_if(traces_.begin(), traces_.end(),
+                                       [](const ActiveTrace& t) { return t.isProjectedMeshTrace; });
+            if (oldest != traces_.end()) traces_.erase(oldest);
+        }
+
+        std::vector<FxSkinnedTriangle> boneTris;
+        if (!skinnedMeshCollector_(attachObjHandle, projectedBoneElemIdx, boneTris) || boneTris.empty()) {
+            return -1;
+        }
+
+        // Raycast along +basisForward across [-depth, +depth] (depth = 20.0f cm = 0x41a00000)
+        // against bone triangles facing -basisForward (dot(-N, triN) > 0.01f).
+        // SRC: ChromeEngine2.c:191564, 191785-191960 (FUN_10182560)
+        constexpr float kProjectedMeshDepthCm = 20.0f;
+        const float negN[3] = {-tr.basisForward[0], -tr.basisForward[1], -tr.basisForward[2]};
+        const float rayVec[3] = {
+            tr.basisForward[0] * (2.0f * kProjectedMeshDepthCm),
+            tr.basisForward[1] * (2.0f * kProjectedMeshDepthCm),
+            tr.basisForward[2] * (2.0f * kProjectedMeshDepthCm)
+        };
+        const float rayOrigin[3] = {
+            tr.worldPos[0] - tr.basisForward[0] * kProjectedMeshDepthCm,
+            tr.worldPos[1] - tr.basisForward[1] * kProjectedMeshDepthCm,
+            tr.worldPos[2] - tr.basisForward[2] * kProjectedMeshDepthCm
+        };
+
+        auto computeTriNormal = [](const FxSkinnedTriangle& st, float outN[3]) -> bool {
+            const float e1[3] = {
+                st.v[1].worldPos[0] - st.v[0].worldPos[0],
+                st.v[1].worldPos[1] - st.v[0].worldPos[1],
+                st.v[1].worldPos[2] - st.v[0].worldPos[2]
+            };
+            const float e2[3] = {
+                st.v[2].worldPos[0] - st.v[0].worldPos[0],
+                st.v[2].worldPos[1] - st.v[0].worldPos[1],
+                st.v[2].worldPos[2] - st.v[0].worldPos[2]
+            };
+            Cross3(e1, e2, outN);
+            const float len = std::sqrt(Dot3(outN, outN));
+            if (len < 1e-6f) return false;
+            const float inv = 1.0f / len;
+            outN[0] *= inv; outN[1] *= inv; outN[2] *= inv;
+            return true;
+        };
+
+        // Ray-triangle intersection (Moller-Trumbore for segment t in (0, 1])
+        auto intersectRayTri = [](const float orig[3], const float dir[3],
+                                  const float v0[3], const float v1[3], const float v2[3],
+                                  float& outT) -> bool {
+            const float e1[3] = {v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2]};
+            const float e2[3] = {v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2]};
+            float pvec[3]{};
+            Cross3(dir, e2, pvec);
+            const float det = Dot3(e1, pvec);
+            if (std::fabs(det) < 1e-7f) return false;
+            const float invDet = 1.0f / det;
+            const float tvec[3] = {orig[0] - v0[0], orig[1] - v0[1], orig[2] - v0[2]};
+            const float u = Dot3(tvec, pvec) * invDet;
+            if (u < -1e-4f || u > 1.0001f) return false;
+            float qvec[3]{};
+            Cross3(tvec, e1, qvec);
+            const float v = Dot3(dir, qvec) * invDet;
+            if (v < -1e-4f || (u + v) > 1.0001f) return false;
+            const float t = Dot3(e2, qvec) * invDet;
+            if (t <= 0.0f || t > 1.0f) return false;
+            outT = t;
+            return true;
+        };
+
+        bool foundHit = false;
+        float bestT = 2.0f;
+        float hitPt[3]{};
+        float hitTriN[3] = {0.0f, 1.0f, 0.0f};
+        for (const auto& st : boneTris) {
+            float tn[3]{};
+            if (!computeTriNormal(st, tn)) continue;
+            if (Dot3(negN, tn) <= 0.01f) continue;
+            float tHit = 0.0f;
+            if (intersectRayTri(rayOrigin, rayVec, st.v[0].worldPos, st.v[1].worldPos, st.v[2].worldPos, tHit) &&
+                tHit < bestT) {
+                bestT = tHit;
+                foundHit = true;
+                hitPt[0] = rayOrigin[0] + rayVec[0] * tHit;
+                hitPt[1] = rayOrigin[1] + rayVec[1] * tHit;
+                hitPt[2] = rayOrigin[2] + rayVec[2] * tHit;
+                std::memcpy(hitTriN, tn, sizeof(hitTriN));
+            }
+        }
+        if (!foundHit) {
+            return -1;
+        }
+
+        // Build projection basis centered at hitPt with normal hitTriN and RandomRotation
+        // SRC: ChromeEngine2.c:191962-192030 (FUN_10182560), 192270-192480 (FUN_10183690)
+        float baseR[3]{}, baseU[3]{}, projN[3]{};
+        MakeBasisFromNormal(hitTriN, baseR, baseU, projN);
+        float projR[3]{}, projU[3]{};
+        rotatePlaneAxes(baseR, baseU, projR, projU);
+        constexpr float kProjHalfDepthCm = 10.0f; // depth * 0.5f = 10.0f cm (ChromeEngine2.c:192026)
+
+        struct BaryPolyV { float x, y, z; float b0, b1, b2; };
+        auto clipBaryPlane = [](const std::vector<BaryPolyV>& in, int axis, float sign, float limit) {
+            std::vector<BaryPolyV> out;
             if (in.empty()) return out;
-            auto eval = [&](const PolyV& p) -> float {
+            auto eval = [&](const BaryPolyV& p) -> float {
                 const float v = (axis == 0) ? p.x : ((axis == 1) ? p.y : p.z);
                 return limit - sign * v;
             };
-            PolyV prev = in.back();
+            BaryPolyV prev = in.back();
             float prevD = eval(prev);
             for (const auto& cur : in) {
                 const float curD = eval(cur);
@@ -680,9 +793,12 @@ int32_t RuntimeFxManager::ExecuteFXTrace(const std::string& traceName,
                 if (prevIn != curIn) {
                     const float t = prevD / (prevD - curD);
                     out.push_back({
-                        prev.x + (cur.x - prev.x) * t,
-                        prev.y + (cur.y - prev.y) * t,
-                        prev.z + (cur.z - prev.z) * t
+                        prev.x  + (cur.x  - prev.x)  * t,
+                        prev.y  + (cur.y  - prev.y)  * t,
+                        prev.z  + (cur.z  - prev.z)  * t,
+                        prev.b0 + (cur.b0 - prev.b0) * t,
+                        prev.b1 + (cur.b1 - prev.b1) * t,
+                        prev.b2 + (cur.b2 - prev.b2) * t
                     });
                 }
                 if (curIn) out.push_back(cur);
@@ -692,49 +808,233 @@ int32_t RuntimeFxManager::ExecuteFXTrace(const std::string& traceName,
             return out;
         };
 
-        for (const auto& wt : tris) {
-            // Back-face rejection against trace normal (RE-032 §3.5: dot(triN, traceN) <= 0.1f)
-            const float nDot = wt.normal.x * tr.basisForward[0] +
-                               wt.normal.y * tr.basisForward[1] +
-                               wt.normal.z * tr.basisForward[2];
-            if (nDot <= 0.1f) continue;
+        for (const auto& st : boneTris) {
+            float tn[3]{};
+            if (!computeTriNormal(st, tn)) continue;
+            if (Dot3(tn, hitTriN) <= 0.1f) continue;
 
-            auto toLocal = [&](const chrome::scene::Vec3& p) -> PolyV {
-                const float dx = p.x - pos[0];
-                const float dy = p.y - pos[1];
-                const float dz = p.z - pos[2];
+            auto toProjLocal = [&](const float p[3], float b0, float b1, float b2) -> BaryPolyV {
+                const float dx = p[0] - hitPt[0];
+                const float dy = p[1] - hitPt[1];
+                const float dz = p[2] - hitPt[2];
                 return {
-                    dx * tr.basisRight[0]   + dy * tr.basisRight[1]   + dz * tr.basisRight[2],
-                    dx * tr.basisUp[0]      + dy * tr.basisUp[1]      + dz * tr.basisUp[2],
-                    dx * tr.basisForward[0] + dy * tr.basisForward[1] + dz * tr.basisForward[2]
+                    dx * projR[0] + dy * projR[1] + dz * projR[2],
+                    dx * projU[0] + dy * projU[1] + dz * projU[2],
+                    dx * projN[0] + dy * projN[1] + dz * projN[2],
+                    b0, b1, b2
                 };
             };
 
-            std::vector<PolyV> poly = {toLocal(wt.v0), toLocal(wt.v1), toLocal(wt.v2)};
-            poly = clipPlane(poly, 0,  1.0f, halfW);
-            poly = clipPlane(poly, 0, -1.0f, halfW);
-            poly = clipPlane(poly, 1,  1.0f, halfH);
-            poly = clipPlane(poly, 1, -1.0f, halfH);
-            poly = clipPlane(poly, 2,  1.0f, kHalfDepthCm);
-            poly = clipPlane(poly, 2, -1.0f, kHalfDepthCm);
+            std::vector<BaryPolyV> poly = {
+                toProjLocal(st.v[0].worldPos, 1.0f, 0.0f, 0.0f),
+                toProjLocal(st.v[1].worldPos, 0.0f, 1.0f, 0.0f),
+                toProjLocal(st.v[2].worldPos, 0.0f, 0.0f, 1.0f)
+            };
+            poly = clipBaryPlane(poly, 0,  1.0f, halfW);
+            poly = clipBaryPlane(poly, 0, -1.0f, halfW);
+            poly = clipBaryPlane(poly, 1,  1.0f, halfH);
+            poly = clipBaryPlane(poly, 1, -1.0f, halfH);
+            poly = clipBaryPlane(poly, 2,  1.0f, kProjHalfDepthCm);
+            poly = clipBaryPlane(poly, 2, -1.0f, kProjHalfDepthCm);
             if (poly.size() < 3u) continue;
 
-            // Fan-triangulate clipped polygon back to world space + normal offset (+0.5 cm)
-            auto emitVert = [&](const PolyV& pv, float outP[3], float outUv[2]) {
-                outP[0] = pos[0] + tr.basisRight[0] * pv.x + tr.basisUp[0] * pv.y + tr.basisForward[0] * (pv.z + kDecalNormalOffsetCm);
-                outP[1] = pos[1] + tr.basisRight[1] * pv.x + tr.basisUp[1] * pv.y + tr.basisForward[1] * (pv.z + kDecalNormalOffsetCm);
-                outP[2] = pos[2] + tr.basisRight[2] * pv.x + tr.basisUp[2] * pv.y + tr.basisForward[2] * (pv.z + kDecalNormalOffsetCm);
+            auto fillCorner = [&](const BaryPolyV& pv, float outBary[3], float outUv[2]) {
+                outBary[0] = pv.b0;
+                outBary[1] = pv.b1;
+                outBary[2] = pv.b2;
                 outUv[0] = std::clamp((pv.x / (2.0f * halfW)) + 0.5f, 0.0f, 1.0f);
                 outUv[1] = std::clamp(0.5f - (pv.y / (2.0f * halfH)), 0.0f, 1.0f);
             };
             for (size_t pi = 1; pi + 1 < poly.size(); ++pi) {
-                ProjectedTraceTri pt{};
-                emitVert(poly[0],      pt.pos[0], pt.uv[0]);
-                emitVert(poly[pi],     pt.pos[1], pt.uv[1]);
-                emitVert(poly[pi + 1], pt.pos[2], pt.uv[2]);
-                tr.projectedTris.push_back(pt);
+                ProjectedSkinnedTri pst{};
+                pst.srcVerts[0] = st.v[0];
+                pst.srcVerts[1] = st.v[1];
+                pst.srcVerts[2] = st.v[2];
+                fillCorner(poly[0],      pst.bary[0], pst.uv[0]);
+                fillCorner(poly[pi],     pst.bary[1], pst.uv[1]);
+                fillCorner(poly[pi + 1], pst.bary[2], pst.uv[2]);
+                tr.projectedSkinnedTris.push_back(pst);
             }
-            if (tr.projectedTris.size() >= 64u) break;
+        }
+        if (tr.projectedSkinnedTris.empty()) {
+            return -1;
+        }
+
+        const int32_t id = tr.id;
+        traces_.push_back(std::move(tr));
+        return id;
+    }
+
+    // ------------------------------------------------------------------------
+    // Mode 2: Geometry projection & OBB clipping for CFXTraceClipped (0xA028) &
+    //         CFXTerrainTraceProjected / world Projected (0xA02B, projectedBoneElemIdx == -1)
+    // SRC: ChromeEngine2.c:189150-190320 (CFXTraceClipObject), 191103-191278 (FUN_101816c0/1840/1a80:
+    //      depth = 10.0f cm, offset = +0.5f cm, world AABB from worldPos + RandomRotation),
+    //      194183-194510 (FUN_10185590 CFXTerrainTraceProjectedObject)
+    // ------------------------------------------------------------------------
+    if (tr.kind == FxTraceKind::Clipped || tr.kind == FxTraceKind::Projected) {
+        if ((collision && !collision->Empty()) || (terrain && terrain->IsValid())) {
+            float clipRight[3]{}, clipUp[3]{};
+            rotatePlaneAxes(tr.basisRight, tr.basisUp, clipRight, clipUp);
+            constexpr float kHalfDepthCm = 5.0f; // depth = 10.0f cm (ChromeEngine2.c:191106, +0xF4 = 0x41200000)
+
+            // Build world AABB enclosing the OBB centered at worldHitPos (NOT local pos!)
+            // SRC: ChromeEngine2.c:191219-191278 (FUN_10181a80)
+            const float extX = std::fabs(clipRight[0]) * halfW + std::fabs(clipUp[0]) * halfH + std::fabs(tr.basisForward[0]) * kHalfDepthCm;
+            const float extY = std::fabs(clipRight[1]) * halfW + std::fabs(clipUp[1]) * halfH + std::fabs(tr.basisForward[1]) * kHalfDepthCm;
+            const float extZ = std::fabs(clipRight[2]) * halfW + std::fabs(clipUp[2]) * halfH + std::fabs(tr.basisForward[2]) * kHalfDepthCm;
+            const chrome::scene::Vec3 aabbMin{worldHitPos[0] - extX, worldHitPos[1] - extY, worldHitPos[2] - extZ};
+            const chrome::scene::Vec3 aabbMax{worldHitPos[0] + extX, worldHitPos[1] + extY, worldHitPos[2] + extZ};
+
+            const bool storeAttachLocal = (tr.kind == FxTraceKind::Clipped && hasAttachTransform);
+            tr.clippedInAttachLocalSpace = storeAttachLocal;
+
+            std::vector<chrome::scene::WorldTriangle> tris;
+            if (collision && !collision->Empty()) {
+                // SRC: ChromeEngine2.c:189186-189205 (FUN_1017eb30: attached CFXTraceClipObject clips solely against attachObj)
+                if (onlyCollisionInstIdx >= 0) {
+                    collision->CollectTrianglesInAabb(aabbMin, aabbMax, tris, 0u, true, true, nullptr, 0u, onlyCollisionInstIdx);
+                } else if (storeAttachLocal && attachObjHandle != 0u) {
+                    collision->CollectTrianglesInAabb(aabbMin, aabbMax, tris, 0u, true, false, nullptr, attachObjHandle);
+                } else {
+                    collision->CollectTrianglesInAabb(aabbMin, aabbMax, tris);
+                }
+            }
+            // Also sample local terrain patch triangles under the decal AABB (FUN_1017eb30 collects both meshes & terrain)
+            // Never bake world terrain triangles into an attached moving object's local-space decal buffer, nor when
+            // clipping solely against a single hit collision instance (FUN_1017eb30:189201).
+            // SRC: ChromeEngine2.c:189235-189380 (FUN_1017eb30), 194225 (FUN_10185590)
+            if (!storeAttachLocal && onlyCollisionInstIdx < 0 && terrain && terrain->IsValid()) {
+                constexpr float kStep = 25.0f;
+                const int nx = std::clamp(static_cast<int>(std::ceil((aabbMax.x - aabbMin.x) / kStep)), 1, 8);
+                const int nz = std::clamp(static_cast<int>(std::ceil((aabbMax.z - aabbMin.z) / kStep)), 1, 8);
+                const float sx = (aabbMax.x - aabbMin.x) / static_cast<float>(nx);
+                const float szStep = (aabbMax.z - aabbMin.z) / static_cast<float>(nz);
+                for (int iz = 0; iz < nz; ++iz) {
+                    for (int ix = 0; ix < nx; ++ix) {
+                        const float x0 = aabbMin.x + ix * sx;
+                        const float x1 = x0 + sx;
+                        const float z0 = aabbMin.z + iz * szStep;
+                        const float z1 = z0 + szStep;
+                        chrome::scene::Vec3 p00{x0, terrain->SampleHeight(x0, z0), z0};
+                        chrome::scene::Vec3 p10{x1, terrain->SampleHeight(x1, z0), z0};
+                        chrome::scene::Vec3 p01{x0, terrain->SampleHeight(x0, z1), z1};
+                        chrome::scene::Vec3 p11{x1, terrain->SampleHeight(x1, z1), z1};
+                        auto addTerrTri = [&](const chrome::scene::Vec3& a, const chrome::scene::Vec3& b, const chrome::scene::Vec3& c) {
+                            chrome::scene::WorldTriangle wt{};
+                            wt.v0 = a; wt.v1 = b; wt.v2 = c;
+                            const float e1[3] = {b.x - a.x, b.y - a.y, b.z - a.z};
+                            const float e2[3] = {c.x - a.x, c.y - a.y, c.z - a.z};
+                            float n[3] = {e1[1]*e2[2] - e1[2]*e2[1], e1[2]*e2[0] - e1[0]*e2[2], e1[0]*e2[1] - e1[1]*e2[0]};
+                            const float defUp[3] = {0.0f, 1.0f, 0.0f};
+                            Normalize3(n, defUp);
+                            wt.normal = {n[0], n[1], n[2]};
+                            tris.push_back(wt);
+                        };
+                        addTerrTri(p00, p01, p10);
+                        addTerrTri(p10, p01, p11);
+                    }
+                }
+            }
+
+            // Sutherland-Hodgman clipping against the 6 OBB planes in OBB local space
+            struct PolyV { float x, y, z; };
+            auto clipPlane = [](const std::vector<PolyV>& in, int axis, float sign, float limit) {
+                std::vector<PolyV> out;
+                if (in.empty()) return out;
+                auto eval = [&](const PolyV& p) -> float {
+                    const float v = (axis == 0) ? p.x : ((axis == 1) ? p.y : p.z);
+                    return limit - sign * v;
+                };
+                PolyV prev = in.back();
+                float prevD = eval(prev);
+                for (const auto& cur : in) {
+                    const float curD = eval(cur);
+                    const bool prevIn = prevD >= 0.0f;
+                    const bool curIn = curD >= 0.0f;
+                    if (prevIn != curIn) {
+                        const float t = prevD / (prevD - curD);
+                        out.push_back({
+                            prev.x + (cur.x - prev.x) * t,
+                            prev.y + (cur.y - prev.y) * t,
+                            prev.z + (cur.z - prev.z) * t
+                        });
+                    }
+                    if (curIn) out.push_back(cur);
+                    prev = cur;
+                    prevD = curD;
+                }
+                return out;
+            };
+
+            for (const auto& wt : tris) {
+                // Skip non-rendered / hidden ControlObjects so decals never project onto invisible collision volumes
+                // SRC: ChromeEngine2.c:189458 (FUN_1017f220 checks param_1[0xa1] renderingEnabled != 0)
+                if (wt.object_id != 0u && elemVisibilityResolver_ && !elemVisibilityResolver_(wt.object_id, -1)) {
+                    continue;
+                }
+                // Back-face rejection against trace normal (ChromeEngine2.c:189850, RE-032 §3.5: dot(triN, traceN) <= 0.1f)
+                const float nDot = wt.normal.x * tr.basisForward[0] +
+                                   wt.normal.y * tr.basisForward[1] +
+                                   wt.normal.z * tr.basisForward[2];
+                if (nDot <= 0.1f) continue;
+
+                auto toLocal = [&](const chrome::scene::Vec3& p) -> PolyV {
+                    const float dx = p.x - worldHitPos[0];
+                    const float dy = p.y - worldHitPos[1];
+                    const float dz = p.z - worldHitPos[2];
+                    return {
+                        dx * clipRight[0]       + dy * clipRight[1]       + dz * clipRight[2],
+                        dx * clipUp[0]          + dy * clipUp[1]          + dz * clipUp[2],
+                        dx * tr.basisForward[0] + dy * tr.basisForward[1] + dz * tr.basisForward[2]
+                    };
+                };
+
+                std::vector<PolyV> poly = {toLocal(wt.v0), toLocal(wt.v1), toLocal(wt.v2)};
+                poly = clipPlane(poly, 0,  1.0f, halfW);
+                poly = clipPlane(poly, 0, -1.0f, halfW);
+                poly = clipPlane(poly, 1,  1.0f, halfH);
+                poly = clipPlane(poly, 1, -1.0f, halfH);
+                poly = clipPlane(poly, 2,  1.0f, kHalfDepthCm);
+                poly = clipPlane(poly, 2, -1.0f, kHalfDepthCm);
+                if (poly.size() < 3u) continue;
+
+                // Fan-triangulate clipped polygon back to world (or attached-object local) space + normal offset (+0.5 cm)
+                auto emitVert = [&](const PolyV& pv, float outP[3], float outUv[2]) {
+                    const float wx = worldHitPos[0] + clipRight[0] * pv.x + clipUp[0] * pv.y + tr.basisForward[0] * (pv.z + kDecalNormalOffsetCm);
+                    const float wy = worldHitPos[1] + clipRight[1] * pv.x + clipUp[1] * pv.y + tr.basisForward[1] * (pv.z + kDecalNormalOffsetCm);
+                    const float wz = worldHitPos[2] + clipRight[2] * pv.x + clipUp[2] * pv.y + tr.basisForward[2] * (pv.z + kDecalNormalOffsetCm);
+                    if (storeAttachLocal) {
+                        const float lx = wx - tr.attachOrigin[0];
+                        const float ly = wy - tr.attachOrigin[1];
+                        const float lz = wz - tr.attachOrigin[2];
+                        outP[0] = lx * tr.attachRight[0]   + ly * tr.attachRight[1]   + lz * tr.attachRight[2];
+                        outP[1] = lx * tr.attachUp[0]      + ly * tr.attachUp[1]      + lz * tr.attachUp[2];
+                        outP[2] = lx * tr.attachForward[0] + ly * tr.attachForward[1] + lz * tr.attachForward[2];
+                    } else {
+                        outP[0] = wx;
+                        outP[1] = wy;
+                        outP[2] = wz;
+                    }
+                    outUv[0] = std::clamp((pv.x / (2.0f * halfW)) + 0.5f, 0.0f, 1.0f);
+                    outUv[1] = std::clamp(0.5f - (pv.y / (2.0f * halfH)), 0.0f, 1.0f);
+                };
+                for (size_t pi = 1; pi + 1 < poly.size(); ++pi) {
+                    ProjectedTraceTri pt{};
+                    emitVert(poly[0],      pt.pos[0], pt.uv[0]);
+                    emitVert(poly[pi],     pt.pos[1], pt.uv[1]);
+                    emitVert(poly[pi + 1], pt.pos[2], pt.uv[2]);
+                    tr.projectedTris.push_back(pt);
+                    if (tr.projectedTris.size() >= 64u) break;
+                }
+                if (tr.projectedTris.size() >= 64u) break;
+            }
+        }
+
+        // Clipped & Projected traces with zero clipped geometry never emit unclipped quads
+        // SRC: ChromeEngine2.c:190007-190320 (CFXTraceClipObject::Render), 192510 (CFXTraceProjectedObject::Render)
+        if (tr.projectedTris.empty()) {
+            return -1;
         }
     }
 
@@ -1168,7 +1468,9 @@ void RuntimeFxManager::Update(float dtSec,
         [](const ActiveSequence& s) { return s.elapsedMs >= s.totalDurationMs; }), sequences_.end());
 
     for (const auto& [isTrace, name, p, n] : deferredSpawns) {
-        if (isTrace) ExecuteFXTrace(name, p.data(), n.data());
+        // Pass collision/terrain so nested TraceClipped/TraceProjected decals clip to world geometry
+        // SRC: ChromeEngine2.c:173095-173168 (CFXManager::ExecuteTrace)
+        if (isTrace) ExecuteFXTrace(name, p.data(), n.data(), 0, -1, {}, nullptr, collision, terrain);
         else ExecuteFX(name, p.data(), n.data());
     }
 
@@ -1194,7 +1496,15 @@ void RuntimeFxManager::Update(float dtSec,
         const float ay = ps.force[1] * invMass;
         const float az = ps.force[2] * invMass;
 
-        for (auto& p : ps.particles) {
+        const bool wantsReflect = (ps.reflectionTraceEvery > 0);
+        const bool wantsTrace = (!ps.traceName.empty() && ps.traceEvery > 0);
+        // Common collision stride matches FUN_1016e180: min(traceEvery, reflectionTraceEvery) when both active
+        // SRC: ChromeEngine2.c:177901-177907, 177997, 178153-178161 (CFXParticleObject::Update)
+        const int32_t checkEvery = (wantsReflect && wantsTrace)
+            ? std::min(ps.reflectionTraceEvery, ps.traceEvery)
+            : (wantsReflect ? ps.reflectionTraceEvery : (wantsTrace ? ps.traceEvery : 0));
+        for (size_t pIdx = 0; pIdx < ps.particles.size(); ++pIdx) {
+            auto& p = ps.particles[pIdx];
             if (!p.alive) continue;
             p.ageMs += dtMs;
             if (p.ageMs >= p.lifeMs) {
@@ -1210,17 +1520,25 @@ void RuntimeFxManager::Update(float dtSec,
             p.pos[1] += p.vel[1] * clampedDt;
             p.pos[2] += p.vel[2] * clampedDt;
 
-            // Optional collision / reflection with world geometry or terrain
+            // Optional collision / reflection / ParticleTrace with world geometry or terrain
+            // SRC: ChromeEngine2.c:177901-177907, 177992 (local_128[1] = 0x2000 _FXPARTICLE_COLLISION),
+            //      178013/178154/178159 (FUN_10010ab0 -> FUN_100105d0 mask 0x2009), 178064-178095 (ParticleTraceLinkToObject)
+            const bool doCollisionThis = (checkEvery > 0) && ((pIdx % static_cast<size_t>(checkEvery)) == 0u);
             bool hit = false;
+            uint32_t hitObjId = 0u;
+            int32_t hitInstIdx = -1;
             float hitPos[3] = {p.pos[0], p.pos[1], p.pos[2]};
             float hitNorm[3] = {0.0f, 1.0f, 0.0f};
-            if (ps.reflectionTraceEvery > 0 || ps.traceEvery > 0) {
+            if (doCollisionThis) {
                 if (collision && !collision->Empty()) {
                     float hitT = 0.0f;
                     const chrome::scene::Vec3 vStart{prevPos[0], prevPos[1], prevPos[2]};
                     const chrome::scene::Vec3 vEnd{p.pos[0], p.pos[1], p.pos[2]};
                     chrome::scene::Vec3 vHp{}, vHn{};
-                    if (collision->Raycast(vStart, vEnd, vHp, vHn, hitT)) {
+                    if (collision->Raycast(vStart, vEnd, vHp, vHn, hitT, &hitObjId,
+                                           false, 0u, chrome::scene::kSurfaceFlagNoBlockRay,
+                                           false, chrome::scene::RaycastTargetFilter::All,
+                                           nullptr, nullptr, nullptr, true, &hitInstIdx)) {
                         hit = true;
                         hitPos[0] = vHp.x; hitPos[1] = vHp.y; hitPos[2] = vHp.z;
                         hitNorm[0] = vHn.x; hitNorm[1] = vHn.y; hitNorm[2] = vHn.z;
@@ -1230,6 +1548,8 @@ void RuntimeFxManager::Update(float dtSec,
                     const float th = terrain->SampleHeight(p.pos[0], p.pos[2]);
                     if (p.pos[1] <= th) {
                         hit = true;
+                        hitObjId = 0u;
+                        hitInstIdx = -1;
                         hitPos[0] = p.pos[0];
                         hitPos[1] = th;
                         hitPos[2] = p.pos[2];
@@ -1245,14 +1565,48 @@ void RuntimeFxManager::Update(float dtSec,
                 p.pos[0] = hitPos[0];
                 p.pos[1] = hitPos[1];
                 p.pos[2] = hitPos[2];
-                // v' = (v - 2*(v·n)*n) * reflectionSpeedAttenuation (ChromeEngine2.c:179405-179725)
-                const float vn = Dot3(p.vel, hitNorm);
-                p.vel[0] = (p.vel[0] - 2.0f * vn * hitNorm[0]) * ps.reflectionSpeedAtten;
-                p.vel[1] = (p.vel[1] - 2.0f * vn * hitNorm[1]) * ps.reflectionSpeedAtten;
-                p.vel[2] = (p.vel[2] - 2.0f * vn * hitNorm[2]) * ps.reflectionSpeedAtten;
+                if (wantsReflect) {
+                    // v' = (v - 2*(v·n)*n) * reflectionSpeedAttenuation (ChromeEngine2.c:178005-178038)
+                    const float vn = Dot3(p.vel, hitNorm);
+                    p.vel[0] = (p.vel[0] - 2.0f * vn * hitNorm[0]) * ps.reflectionSpeedAtten;
+                    p.vel[1] = (p.vel[1] - 2.0f * vn * hitNorm[1]) * ps.reflectionSpeedAtten;
+                    p.vel[2] = (p.vel[2] - 2.0f * vn * hitNorm[2]) * ps.reflectionSpeedAtten;
+                }
 
-                if (!ps.traceName.empty() && ps.traceEvery > 0 && (p.bounceCount % ps.traceEvery) == 0) {
-                    ExecuteFXTrace(ps.traceName, hitPos, hitNorm);
+                if (wantsTrace) {
+                    // SRC: ChromeEngine2.c:178064-178122 (FUN_101630c0 + ParticleTraceLinkToObject local-space attach),
+                    //      178140 (FUN_1016d580 kills non-reflecting particle on hit),
+                    //      189186-189205 (FUN_1017eb30: attached CFXTraceClipObject clips solely against the hit mesh)
+                    uint32_t traceAttachH = 0u;
+                    int32_t traceOnlyInstIdx = -1;
+                    float tracePos[3] = {hitPos[0], hitPos[1], hitPos[2]};
+                    float traceNorm[3] = {hitNorm[0], hitNorm[1], hitNorm[2]};
+                    if ((ps.traceLinkToObject & 1) != 0) {
+                        if (hitObjId != 0u && defaultTransformResolver_) {
+                            FxObjectTransform xform{};
+                            if (defaultTransformResolver_(hitObjId, -1, {}, xform) && xform.valid) {
+                                traceAttachH = hitObjId;
+                                const float dx = hitPos[0] - xform.pos[0];
+                                const float dy = hitPos[1] - xform.pos[1];
+                                const float dz = hitPos[2] - xform.pos[2];
+                                tracePos[0] = dx * xform.right[0]   + dy * xform.right[1]   + dz * xform.right[2];
+                                tracePos[1] = dx * xform.up[0]      + dy * xform.up[1]      + dz * xform.up[2];
+                                tracePos[2] = dx * xform.forward[0] + dy * xform.forward[1] + dz * xform.forward[2];
+                                traceNorm[0] = hitNorm[0] * xform.right[0]   + hitNorm[1] * xform.right[1]   + hitNorm[2] * xform.right[2];
+                                traceNorm[1] = hitNorm[0] * xform.up[0]      + hitNorm[1] * xform.up[1]      + hitNorm[2] * xform.up[2];
+                                traceNorm[2] = hitNorm[0] * xform.forward[0] + hitNorm[1] * xform.forward[1] + hitNorm[2] * xform.forward[2];
+                            }
+                        } else if (hitObjId == 0u && hitInstIdx >= 0) {
+                            // Static .map mesh hit (in x86 this is a CMeshObject* so FUN_1017eb30 clips solely to it,
+                            // never grabbing adjacent non-linked objects like standing NPCs).
+                            traceOnlyInstIdx = hitInstIdx;
+                        }
+                    }
+                    ExecuteFXTrace(ps.traceName, tracePos, traceNorm, traceAttachH, -1, {}, nullptr, collision, terrain, -1, traceOnlyInstIdx);
+                    if (!wantsReflect) {
+                        p.alive = false;
+                        continue;
+                    }
                 }
             }
 
@@ -1274,9 +1628,23 @@ void RuntimeFxManager::Update(float dtSec,
 
     // 3. Update Traces
     for (auto& tr : traces_) {
-        updateAttachmentLocal(tr.attachObjHandle, tr.attachElemIdx, tr.attachElemName,
-                              tr.localPos, tr.localRight, tr.localUp, tr.localForward,
-                              tr.worldPos, tr.basisRight, tr.basisUp, tr.basisForward, nullptr);
+        if (tr.attachObjHandle != 0 && defaultTransformResolver_) {
+            FxObjectTransform xform{};
+            if (defaultTransformResolver_(tr.attachObjHandle, tr.attachElemIdx, tr.attachElemName, xform) && xform.valid) {
+                std::memcpy(tr.attachOrigin, xform.pos, sizeof(tr.attachOrigin));
+                std::memcpy(tr.attachRight, xform.right, sizeof(tr.attachRight));
+                std::memcpy(tr.attachUp, xform.up, sizeof(tr.attachUp));
+                std::memcpy(tr.attachForward, xform.forward, sizeof(tr.attachForward));
+                float off[3]{};
+                TransformLocalVec(tr.localPos, xform.right, xform.up, xform.forward, off);
+                tr.worldPos[0] = xform.pos[0] + off[0];
+                tr.worldPos[1] = xform.pos[1] + off[1];
+                tr.worldPos[2] = xform.pos[2] + off[2];
+                TransformLocalVec(tr.localRight, xform.right, xform.up, xform.forward, tr.basisRight);
+                TransformLocalVec(tr.localUp, xform.right, xform.up, xform.forward, tr.basisUp);
+                TransformLocalVec(tr.localForward, xform.right, xform.up, xform.forward, tr.basisForward);
+            }
+        }
         tr.elapsedMs += dtMs;
     }
     traces_.erase(std::remove_if(traces_.begin(), traces_.end(),
@@ -1726,33 +2094,150 @@ void RuntimeFxManager::CollectQuads(const float cameraPos[3],
         }
     }
 
-    // 3. Traces (world-aligned surface decals & CFXTraceProjected / CFXTraceClipped)
-    // SRC: ChromeEngine2.c:191100-191300 (flag & 0x40 visibility check + clipped triangles)
+    // 3. Traces (world-aligned surface decals, CFXTraceClipObject & CFXTraceProjectedObject)
+    // SRC: ChromeEngine2.c:190007-190320 (FUN_101800e0 CFXTraceClipObject::Render),
+    //      191130 (FUN_101817d0 flag & 0x40 visibility),
+    //      192482-192600 (FUN_101839e0 CFXTraceProjectedObject::Render: re-skins vertices, never emits unclipped quad)
+    struct BoneMatCacheKey {
+        uint32_t objHandle = 0;
+        int32_t boneIdx = -1;
+        bool operator==(const BoneMatCacheKey& o) const {
+            return objHandle == o.objHandle && boneIdx == o.boneIdx;
+        }
+    };
+    struct BoneMatCacheHash {
+        size_t operator()(const BoneMatCacheKey& k) const {
+            return (static_cast<size_t>(k.objHandle) * 2654435761u) ^ static_cast<size_t>(k.boneIdx + 1);
+        }
+    };
+    struct CachedBoneMat {
+        bool valid = false;
+        float m[16] = {};
+    };
+    std::unordered_map<BoneMatCacheKey, CachedBoneMat, BoneMatCacheHash> frameBoneMatCache;
+
+    auto evalSkinnedVertWorld = [&](uint32_t objH, const FxSkinnedVertex& sv, float outPos[3]) -> bool {
+        if (!boneSkinMatrixResolver_) {
+            std::memcpy(outPos, sv.worldPos, sizeof(float) * 3u);
+            return true;
+        }
+        auto getBoneMat = [&](uint8_t bIdx) -> const CachedBoneMat* {
+            if (bIdx == 0xFFu) return nullptr;
+            const BoneMatCacheKey key{objH, static_cast<int32_t>(bIdx)};
+            auto it = frameBoneMatCache.find(key);
+            if (it == frameBoneMatCache.end()) {
+                CachedBoneMat cbm{};
+                cbm.valid = boneSkinMatrixResolver_(objH, static_cast<int32_t>(bIdx), cbm.m);
+                it = frameBoneMatCache.emplace(key, cbm).first;
+            }
+            return it->second.valid ? &it->second : nullptr;
+        };
+        const CachedBoneMat* m0 = getBoneMat(sv.boneIdx[0]);
+        const CachedBoneMat* m1 = (sv.weight[1] > 1e-6f) ? getBoneMat(sv.boneIdx[1]) : nullptr;
+        if (!m0 && !m1) return false;
+
+        float acc[3] = {0.0f, 0.0f, 0.0f};
+        float wSum = 0.0f;
+        auto accumBone = [&](const CachedBoneMat* bm, float w) {
+            if (!bm || w <= 1e-6f) return;
+            const float* m = bm->m;
+            const float px = sv.restPos[0], py = sv.restPos[1], pz = sv.restPos[2];
+            acc[0] += (m[0] * px + m[4] * py + m[8]  * pz + m[12]) * w;
+            acc[1] += (m[1] * px + m[5] * py + m[9]  * pz + m[13]) * w;
+            acc[2] += (m[2] * px + m[6] * py + m[10] * pz + m[14]) * w;
+            wSum += w;
+        };
+        accumBone(m0, sv.weight[0]);
+        accumBone(m1, sv.weight[1]);
+        if (wSum <= 1e-6f) return false;
+        const float invW = 1.0f / wSum;
+        outPos[0] = acc[0] * invW;
+        outPos[1] = acc[1] * invW;
+        outPos[2] = acc[2] * invW;
+        return true;
+    };
+
     for (const auto& tr : traces_) {
-        if (tr.attachObjHandle != 0 && tr.attachElemIdx >= 0 && elemVisibilityResolver_) {
-            if (!elemVisibilityResolver_(tr.attachObjHandle, tr.attachElemIdx)) {
+        if (tr.attachObjHandle != 0 && elemVisibilityResolver_) {
+            const int32_t visElemIdx = tr.isProjectedMeshTrace ? -1 : tr.attachElemIdx;
+            if (!elemVisibilityResolver_(tr.attachObjHandle, visElemIdx)) {
                 continue;
             }
         }
-        if (!tr.projectedTris.empty()) {
-            const float dur = std::max(1.0f, tr.expl.durationMs);
-            if (tr.elapsedMs > dur) continue;
-            const float t = std::clamp(tr.elapsedMs / dur, 0.0f, 1.0f);
-            const float alpha = std::clamp(EvaluateLinearKeys<1>(tr.expl.alphaKeys, t)[0], 0.0f, 1.0f);
-            if (alpha <= 1e-4f) continue;
 
-            std::string texPath;
-            float u1 = 0.0f, v1 = 0.0f, u2 = 1.0f, v2 = 1.0f;
-            ResolveTextureUv(tr.expl.textureName, t, tr.expl.textureRepeat, texPath, u1, v1, u2, v2);
-            // SRC: ChromeEngine2.c:165567-165572 (CFXExplObject::Render)
-            if (texPath.empty()) continue;
+        if (tr.kind == FxTraceKind::Plain) {
+            EmitExplQuad(tr.expl, tr.elapsedMs,
+                         tr.worldPos, tr.basisRight, tr.basisUp, tr.basisForward,
+                         cameraPos, camRight, camUp, camForward, 1.0f, false, outQuads);
+            continue;
+        }
+
+        const float dur = std::max(1.0f, tr.expl.durationMs);
+        if (tr.elapsedMs > dur) continue;
+        const float t = std::clamp(tr.elapsedMs / dur, 0.0f, 1.0f);
+        const float alpha = std::clamp(EvaluateLinearKeys<1>(tr.expl.alphaKeys, t)[0], 0.0f, 1.0f);
+        if (alpha <= 1e-4f) continue;
+
+        std::string texPath;
+        float u1 = 0.0f, v1 = 0.0f, u2 = 1.0f, v2 = 1.0f;
+        ResolveTextureUv(tr.expl.textureName, t, tr.expl.textureRepeat, texPath, u1, v1, u2, v2);
+        // SRC: ChromeEngine2.c:165567-165572 (CFXExplObject::Render), 192504 (CFXTraceProjectedObject::Render)
+        if (texPath.empty()) continue;
+
+        if (tr.isProjectedMeshTrace) {
+            // Re-skin captured bone triangles each frame (FUN_101839e0 -> FUN_101849e0 -> FUN_10184800)
+            // SRC: ChromeEngine2.c:192482-192600, 193297-193480, 191103-191105 (+0.5f cm normal offset)
+            constexpr float kSkinnedDecalOffsetCm = 0.5f;
+            for (const auto& pst : tr.projectedSkinnedTris) {
+                float s0[3]{}, s1[3]{}, s2[3]{};
+                if (!evalSkinnedVertWorld(tr.attachObjHandle, pst.srcVerts[0], s0) ||
+                    !evalSkinnedVertWorld(tr.attachObjHandle, pst.srcVerts[1], s1) ||
+                    !evalSkinnedVertWorld(tr.attachObjHandle, pst.srcVerts[2], s2)) {
+                    continue;
+                }
+                const float e1[3] = {s1[0] - s0[0], s1[1] - s0[1], s1[2] - s0[2]};
+                const float e2[3] = {s2[0] - s0[0], s2[1] - s0[1], s2[2] - s0[2]};
+                float tn[3]{};
+                Cross3(e1, e2, tn);
+                const float defN[3] = {0.0f, 1.0f, 0.0f};
+                Normalize3(tn, defN);
+
+                RuntimeFxQuad q{};
+                for (int vi = 0; vi < 4; ++vi) {
+                    const int s = (vi < 3) ? vi : 2;
+                    const float b0 = pst.bary[s][0];
+                    const float b1 = pst.bary[s][1];
+                    const float b2 = pst.bary[s][2];
+                    q.pos[vi][0] = b0 * s0[0] + b1 * s1[0] + b2 * s2[0] + tn[0] * kSkinnedDecalOffsetCm;
+                    q.pos[vi][1] = b0 * s0[1] + b1 * s1[1] + b2 * s2[1] + tn[1] * kSkinnedDecalOffsetCm;
+                    q.pos[vi][2] = b0 * s0[2] + b1 * s1[2] + b2 * s2[2] + tn[2] * kSkinnedDecalOffsetCm;
+                    q.uv[vi][0] = u1 + (u2 - u1) * pst.uv[s][0];
+                    q.uv[vi][1] = v1 + (v2 - v1) * pst.uv[s][1];
+                }
+                q.colorRgba = PackRgba8(1.0f, 1.0f, 1.0f, alpha);
+                q.textureFilePath = texPath;
+                q.drawPriority = tr.expl.drawPriority;
+                q.blendMode = tr.expl.blendMode;
+                if (tr.expl.depthTestDisable) q.flags |= kFxQuadFlagDepthTestDisable;
+                if (tr.expl.noFog) q.flags |= kFxQuadFlagNoFog;
+                outQuads.push_back(std::move(q));
+            }
+        } else if (!tr.projectedTris.empty()) {
             for (const auto& pt : tr.projectedTris) {
                 RuntimeFxQuad q{};
                 for (int vi = 0; vi < 4; ++vi) {
                     const int s = (vi < 3) ? vi : 2;
-                    q.pos[vi][0] = pt.pos[s][0];
-                    q.pos[vi][1] = pt.pos[s][1];
-                    q.pos[vi][2] = pt.pos[s][2];
+                    if (tr.clippedInAttachLocalSpace) {
+                        float off[3]{};
+                        TransformLocalVec(pt.pos[s], tr.attachRight, tr.attachUp, tr.attachForward, off);
+                        q.pos[vi][0] = tr.attachOrigin[0] + off[0];
+                        q.pos[vi][1] = tr.attachOrigin[1] + off[1];
+                        q.pos[vi][2] = tr.attachOrigin[2] + off[2];
+                    } else {
+                        q.pos[vi][0] = pt.pos[s][0];
+                        q.pos[vi][1] = pt.pos[s][1];
+                        q.pos[vi][2] = pt.pos[s][2];
+                    }
                     q.uv[vi][0] = u1 + (u2 - u1) * pt.uv[s][0];
                     q.uv[vi][1] = v1 + (v2 - v1) * pt.uv[s][1];
                 }
@@ -1764,11 +2249,8 @@ void RuntimeFxManager::CollectQuads(const float cameraPos[3],
                 if (tr.expl.noFog) q.flags |= kFxQuadFlagNoFog;
                 outQuads.push_back(std::move(q));
             }
-        } else {
-            EmitExplQuad(tr.expl, tr.elapsedMs,
-                         tr.worldPos, tr.basisRight, tr.basisUp, tr.basisForward,
-                         cameraPos, camRight, camUp, camForward, 1.0f, false, outQuads);
         }
+        // NOTE: Clipped & Projected traces with empty geometry emit nothing (no unclipped quad fallback).
     }
 
     // 4. Terrain Traces (ribbons with _DRAW_TRACES = 1)

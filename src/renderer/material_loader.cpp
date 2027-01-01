@@ -122,8 +122,19 @@ struct ExtraPassParseState {
     int tmu_count = 0;
     int diffuse_tmu_index = 0;
     int detail_tmu_index = 0;
+    std::string tmu_image[8];
+    bool tmu_repeat_wrap[8] = {true, true, true, true, true, true, true, true};
+    bool tmu_additive_color_op[8] = {};
+    bool tmu_is_lightmap[8] = {};
+    bool tmu_is_reflection[8] = {};
     bool tmu_planar_texgen[8] = {};
     RuntimeTexModDesc tmu_tex_mod[8] = {};
+    // Stream() TexCoord(stage, type, "SS_TEXCOORDn") mapping per D3D stage 0..7 (-1 = unspecified)
+    // SRC: ChromeEngine2.c:293655-293669 (FUN_10226b30 s_TexCoord), 295632-295652 (FUN_102285a0)
+    int tmu_uv_channel[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
+    // Per-TMU AnimFPS (param_2[0x25]) for multi-Image() animated textures
+    // SRC: ChromeEngine2.c:296247-296265 (FUN_10229440 s_AnimFPS)
+    float tmu_anim_fps[8] = {};
     bool tmu0_unlit_color_op = false;
     DetailColorOp tmu1_detail_op = DetailColorOp::Multiply;
     bool later_tmu_uses_diffuse = false;
@@ -143,14 +154,27 @@ struct MaterialParseContext {
     std::vector<BlockKind> block_stack;
     int shader_count = 0;
     bool in_first_shader = false;
+    bool first_shader_has_pass_or_light = false; // local_91 in FUN_10225c20 (ChromeEngine2.c:293429)
+    bool no_lightmaps = false; // NoLightmaps() before first Pass/Light in first Shader() (ChromeEngine2.c:293427-293544)
     int pass_count_in_first_shader = 0;
     bool in_first_pass = false;
     int tmu_count_in_first_pass = 0;
     bool in_first_pass_tmu = false;
     int diffuse_tmu_index = 0;
     int detail_tmu_index = 0;
+    std::string tmu_image[8];
+    bool tmu_repeat_wrap[8] = {true, true, true, true, true, true, true, true};
+    bool tmu_additive_color_op[8] = {};
+    bool tmu_is_lightmap[8] = {};
+    bool tmu_is_reflection[8] = {};
     bool tmu_planar_texgen[8] = {};
     RuntimeTexModDesc tmu_tex_mod[8] = {};
+    // Stream() TexCoord(stage, type, "SS_TEXCOORDn") mapping per D3D stage 0..7 (-1 = unspecified)
+    // SRC: ChromeEngine2.c:293655-293669 (FUN_10226b30 s_TexCoord), 295632-295652 (FUN_102285a0)
+    int tmu_uv_channel[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
+    // Per-TMU AnimFPS (param_2[0x25]) for multi-Image() animated textures
+    // SRC: ChromeEngine2.c:296247-296265 (FUN_10229440 s_AnimFPS)
+    float tmu_anim_fps[8] = {};
     bool tmu0_unlit_color_op = false;
     DetailColorOp tmu1_detail_op = DetailColorOp::Multiply;
     bool later_tmu_uses_diffuse = false;
@@ -170,10 +194,11 @@ struct MaterialParseContext {
 };
 
 TexModWaveFunc ParseTexModWaveFunc(const std::string& s) {
-    // SRC: ChromeEngine2.c:295429 (TexMod), Data/materials/common/Ciecz A 2S.mat:19, Dym II MT SI.mat:15
+    // SRC: ChromeEngine2.c:295429 (TexMod), 322634/322668 (step), Data/materials/common/Ciecz A 2S.mat:19, Dym II MT SI.mat:15
     if (s == "const") return TexModWaveFunc::Const;
     if (s == "lin" || s == "linear") return TexModWaveFunc::Linear;
     if (s == "sin" || s == "sine") return TexModWaveFunc::Sin;
+    if (s == "step") return TexModWaveFunc::Step;
     return TexModWaveFunc::None;
 }
 
@@ -357,6 +382,9 @@ bool ParseMaterialRecursive(const std::filesystem::path& filePath,
                 }
             } else if (lowerHead == "light" || lowerHead == "lightpass") {
                 // SRC: ChromeEngine2.c:293306-293409 (Light("directional"|"omni"|"omni2"|"spot_*") sets bit 16+type in mat+0x154)
+                if (ctx.in_first_shader && ctx.light_depth == 0) {
+                    ctx.first_shader_has_pass_or_light = true;
+                }
                 if (lowerHead == "light" && ctx.in_first_shader && ctx.light_depth == 0 && !args.empty()) {
                     const std::string lt = ToLowerAscii(ResolveConstOrLiteral(args[0], ctx.consts));
                     if (lt == "directional") ctx.shader_light_type_mask |= (1u << 0u);
@@ -370,6 +398,7 @@ bool ParseMaterialRecursive(const std::filesystem::path& filePath,
                 ctx.block_stack.push_back(BlockKind::Light);
             } else if (lowerHead == "pass") {
                 if (ctx.in_first_shader && ctx.light_depth == 0) {
+                    ctx.first_shader_has_pass_or_light = true;
                     ++ctx.pass_count_in_first_shader;
                     if (ctx.pass_count_in_first_shader == 1) {
                         ctx.in_first_pass = true;
@@ -425,11 +454,9 @@ bool ParseMaterialRecursive(const std::filesystem::path& filePath,
             }
         } else if (lowerHead == "!include") {
             if (!args.empty()) {
+                // SRC: ChromeEngine2.c:296212-296231 (FUN_10229440: Lightmap() is set strictly by Texture(){Lightmap()},
+                //      never by !include filename substring, so *_NoLightmap*.mtt includes never force uses_lightmap=true)
                 const std::string incName = StripQuotes(args[0]);
-                const std::string lowerInc = ToLowerAscii(incName);
-                if (lowerInc.find("lightmap") != std::string::npos) {
-                    outMat.uses_lightmap = true;
-                }
                 std::filesystem::path incPath = filePath.parent_path() / incName;
                 if (!std::filesystem::exists(incPath) && !materialsDir.empty()) {
                     incPath = materialsDir / incName;
@@ -441,11 +468,45 @@ bool ParseMaterialRecursive(const std::filesystem::path& filePath,
                     ParseMaterialRecursive(incPath, materialsDir, ctx, outMat, depth + 1, outError);
                 }
             }
-        } else if (lowerHead == "lightmap") {
+        } else if (lowerHead == "nolightmaps" && allowShaderState) {
+            // SRC: ChromeEngine2.c:293427-293544 (FUN_10225c20 s_NoLightmaps: clears mat+0x158..0x15b = -1 only when local_91 == 0)
+            if (!ctx.first_shader_has_pass_or_light) {
+                ctx.no_lightmaps = true;
+            }
+        } else if (lowerHead == "lightmap" && (inAnyPassTmu || ctx.shader_count == 0)) {
+            // SRC: ChromeEngine2.c:296212-296231 (FUN_10229440 s_Lightmap inside Texture() sets mat+0x154 |= 8)
             if (curExtra) {
                 curExtra->pass.uses_lightmap = true;
+                if (activeTmuIndex >= 1 && activeTmuIndex <= 8) curExtra->tmu_is_lightmap[activeTmuIndex - 1] = true;
             } else {
                 outMat.uses_lightmap = true;
+                if (activeTmuIndex >= 1 && activeTmuIndex <= 8) ctx.tmu_is_lightmap[activeTmuIndex - 1] = true;
+            }
+        } else if (lowerHead == "texcoord" && allowPassState && args.size() >= 3) {
+            // SRC: ChromeEngine2.c:293655-293669 (FUN_10226b30 s_TexCoord), 295632-295652 (FUN_102285a0)
+            const std::string stageStr = ResolveConstOrLiteral(args[0], ctx.consts);
+            const std::string semLower = ToLowerAscii(ResolveConstOrLiteral(args[2], ctx.consts));
+            int stage = -1;
+            try {
+                stage = std::stoi(stageStr);
+            } catch (...) {
+                stage = -1;
+            }
+            if (stage >= 0 && stage < 8) {
+                int uvCh = -1;
+                if (semLower == "ss_texcoord0") uvCh = 0;
+                else if (semLower == "ss_texcoord1") uvCh = 1;
+                else if (semLower == "ss_texcoord2") uvCh = 2;
+                else if (semLower == "ss_texcoord3") uvCh = 3;
+                if (curExtra) curExtra->tmu_uv_channel[stage] = uvCh;
+                else ctx.tmu_uv_channel[stage] = uvCh;
+            }
+        } else if (lowerHead == "animfps" && inAnyPassTmu && activeTmuIndex >= 1 && activeTmuIndex <= 8 && !args.empty()) {
+            // SRC: ChromeEngine2.c:296247-296265 (FUN_10229440 s_AnimFPS: float in [0, 90) -> param_2[0x25])
+            const float fps = ParseFloatSafe(ResolveConstOrLiteral(args[0], ctx.consts), 0.0f);
+            if (fps >= 0.0f && fps < 90.0f) {
+                if (curExtra) curExtra->tmu_anim_fps[activeTmuIndex - 1] = fps;
+                else ctx.tmu_anim_fps[activeTmuIndex - 1] = fps;
             }
         } else if (lowerHead == "cull" && allowShaderState) {
             if (!args.empty()) {
@@ -499,6 +560,10 @@ bool ParseMaterialRecursive(const std::filesystem::path& filePath,
                     if (curExtra) curExtra->has_reflection_tmu = true;
                     else ctx.has_reflection_tmu = true;
                 }
+                if (activeTmuIndex >= 1 && activeTmuIndex <= 8) {
+                    if (curExtra) curExtra->tmu_is_reflection[activeTmuIndex - 1] = true;
+                    else ctx.tmu_is_reflection[activeTmuIndex - 1] = true;
+                }
             } else if (mode == "planar" && activeTmuIndex >= 1 && activeTmuIndex <= 8) {
                 if (curExtra) curExtra->tmu_planar_texgen[activeTmuIndex - 1] = true;
                 else ctx.tmu_planar_texgen[activeTmuIndex - 1] = true;
@@ -521,6 +586,10 @@ bool ParseMaterialRecursive(const std::filesystem::path& filePath,
             } else {
                 if (curExtra) curExtra->has_reflection_tmu = true;
                 else ctx.has_reflection_tmu = true;
+                if (activeTmuIndex >= 1 && activeTmuIndex <= 8) {
+                    if (curExtra) curExtra->tmu_is_reflection[activeTmuIndex - 1] = true;
+                    else ctx.tmu_is_reflection[activeTmuIndex - 1] = true;
+                }
                 if (!cmTex.empty()) {
                     std::string& dstCm = curExtra ? curExtra->tmu1_cubemap_tex : ctx.tmu1_cubemap_tex;
                     if (dstCm.empty()) dstCm = cmTex;
@@ -552,13 +621,25 @@ bool ParseMaterialRecursive(const std::filesystem::path& filePath,
                     // SRC: ChromeEngine2.c:295499-295545 (ColorOp), 322330-322460 (FUN_10244ff0/FUN_102452f0),
                     //      Data/Materials/Templates/_Pulsowanie.mtt:43-46
                     detailOp = DetailColorOp::PostLightmapMulAdd;
-                } else if (activeTmuIndex == 2) {
+                } else if (activeTmuIndex >= 2 && activeTmuIndex <= 8) {
                     if (op == "add") {
-                        // SRC: ChromeEngine2.c:295499-295545 (ColorOp), Data/materials/Templates/_Tex3_Rotate_NoLightmaps.mtt:37
-                        detailOp = DetailColorOp::Add;
-                    } else if (op == "mul2" || op == "mul2x") {
+                        // SRC: ChromeEngine2.c:295499-295545 (ColorOp), Data/materials/Templates/_Tex3_Rotate_NoLightmaps.mtt:37,51
+                        if (activeTmuIndex == 2) {
+                            detailOp = DetailColorOp::Add;
+                        }
+                        if ((arg1 == "texture" && arg2 == "current") || (arg1 == "current" && arg2 == "texture")) {
+                            if (curExtra) curExtra->tmu_additive_color_op[activeTmuIndex - 1] = true;
+                            else ctx.tmu_additive_color_op[activeTmuIndex - 1] = true;
+                        }
+                    } else if (activeTmuIndex == 2 && (op == "mul2" || op == "mul2x")) {
                         // SRC: ChromeEngine2.c:295499-295545 (ColorOp D3DTOP_MODULATE2X), Data/materials/common/Dym IV MT SI.mat:31
                         detailOp = DetailColorOp::Multiply2x;
+                    } else if (activeTmuIndex == 2 && op == "sub") {
+                        // SRC: ChromeEngine2.c:295499-295545 (ColorOp), 322301-322305 (FUN_10244b60 D3DTSS_COLOROP=D3DTOP_SUBTRACT),
+                        //      Data/Materials/sky/Kosmos1024.mat:29 (ColorOp("sub", "texture", "current", "current"))
+                        detailOp = (arg1 == "texture" && arg2 == "current")
+                                       ? DetailColorOp::SubtractTexCurrent
+                                       : DetailColorOp::SubtractCurrentTex;
                     }
                 }
                 if ((arg1 == "diffuse" || arg2 == "diffuse") && op != "blend_diffuse_alpha") {
@@ -599,15 +680,21 @@ bool ParseMaterialRecursive(const std::filesystem::path& filePath,
             const std::string u = ToLowerAscii(ResolveConstOrLiteral(args[0], ctx.consts));
             const std::string v = (args.size() >= 2) ? ToLowerAscii(ResolveConstOrLiteral(args[1], ctx.consts)) : u;
             const bool repeat = (u != "clamp" && v != "clamp");
+            if (activeTmuIndex >= 1 && activeTmuIndex <= 8) {
+                if (curExtra) curExtra->tmu_repeat_wrap[activeTmuIndex - 1] = repeat;
+                else ctx.tmu_repeat_wrap[activeTmuIndex - 1] = repeat;
+            }
             if (activeTmuIndex == 1) {
                 if (curExtra) curExtra->pass.diffuse_repeat_wrap = repeat;
                 else outMat.diffuse_repeat_wrap = repeat;
-            } else if (activeTmuIndex >= 2) {
+            } else if (activeTmuIndex == 2) {
                 if (curExtra) curExtra->pass.detail_repeat_wrap = repeat;
                 else outMat.detail_repeat_wrap = repeat;
             }
         } else if (lowerHead == "texmod" && inAnyPassTmu && activeTmuIndex >= 1 && activeTmuIndex <= 8 && !args.empty()) {
-            // SRC: ChromeEngine2.c:295429 (TexMod), 322460-322732 (FUN_102454d0 / FUN_102457c0 SetTexMod per TMU 0..7),
+            // SRC: ChromeEngine2.c:295429-295496 (TexMod: up to 4 ordered slots at tmu+0xb0),
+            //      322460-322745 (FUN_102454d0 / FUN_102457c0 CalcTexMods per TMU 0..7),
+            //      Data/Materials/Templates/_Tex3_Rotate_NoLightmaps.mtt:26-29,40-43,
             //      Data/materials/common/Ciecz A 2S.mat:19, Dym II MT SI.mat:15-16,
             //      Data/Materials/Templates/_Pulsowanie.mtt:32-33, _PowierzchniaPozioma.mtt:19,29
             RuntimeTexModDesc& targetTexMod = curExtra
@@ -624,23 +711,32 @@ bool ParseMaterialRecursive(const std::filesystem::path& filePath,
                 if (baseIdx + 3 < args.size()) ax.p2 = ParseFloatSafe(ResolveConstOrLiteral(args[baseIdx + 3], ctx.consts));
                 return ax;
             };
+            const RuntimeTexModAxis axU = parseAxis(1);
+            const RuntimeTexModAxis axV = parseAxis(5);
             if (op == "translate" || op == "scroll") {
+                if (targetTexMod.slot_count < kMaxTexModSlots) {
+                    targetTexMod.slots[targetTexMod.slot_count++] = {TexModOp::Translate, axU, axV};
+                }
                 targetTexMod.has_translate = true;
-                targetTexMod.trans_u = parseAxis(1);
-                targetTexMod.trans_v = parseAxis(5);
+                targetTexMod.trans_u = axU;
+                targetTexMod.trans_v = axV;
             } else if (op == "scale") {
+                if (targetTexMod.slot_count < kMaxTexModSlots) {
+                    targetTexMod.slots[targetTexMod.slot_count++] = {TexModOp::Scale, axU, axV};
+                }
                 if (targetTexMod.has_translate && !targetTexMod.has_scale) {
                     // SRC: ChromeEngine2.c:322592-322732 (FUN_102457c0 multiplies slots in reverse order)
                     targetTexMod.translate_before_scale = true;
                 }
                 targetTexMod.has_scale = true;
-                targetTexMod.scale_u = parseAxis(1);
-                targetTexMod.scale_v = parseAxis(5);
+                targetTexMod.scale_u = axU;
+                targetTexMod.scale_v = axV;
             } else if (op == "rotate") {
+                if (targetTexMod.slot_count < kMaxTexModSlots) {
+                    targetTexMod.slots[targetTexMod.slot_count++] = {TexModOp::Rotate, axU, axV};
+                }
                 targetTexMod.has_rotate = true;
-                const RuntimeTexModAxis r0 = parseAxis(1);
-                const RuntimeTexModAxis r1 = parseAxis(5);
-                targetTexMod.rotate = (r0.func != TexModWaveFunc::None) ? r0 : r1;
+                targetTexMod.rotate = (axU.func != TexModWaveFunc::None) ? axU : axV;
             }
         } else if (lowerHead == "lighting" && allowPassState) {
             // SRC: ChromeEngine2.c:294306-294309 (Lighting() sets pass+0xb40 |= 1 and mat+0x154 |= 0x70000),
@@ -894,6 +990,8 @@ bool ParseMaterialRecursive(const std::filesystem::path& filePath,
             } catch (...) {
             }
         } else if (lowerHead == "image" && !args.empty() && (inAnyPassTmu || ctx.shader_count == 0)) {
+            // SRC: ChromeEngine2.c:296018-296065 (FUN_10229440 s_Image: up to 8 animation frames per single TMU;
+            //      detail_tex must come from a distinct TMU so multi-Image() AnimFPS frames do not hijack TMU1)
             const std::string rawArgLower = ToLowerAscii(Trim(args[0]));
             const std::string tex = ResolveConstOrLiteral(args[0], ctx.consts);
             const bool isNonDetailAux =
@@ -903,19 +1001,38 @@ bool ParseMaterialRecursive(const std::filesystem::path& filePath,
                 rawArgLower == "glowmap";
             if (!tex.empty()) {
                 if (curExtra) {
+                    if (activeTmuIndex >= 1 && activeTmuIndex <= 8 && curExtra->tmu_image[activeTmuIndex - 1].empty()) {
+                        curExtra->tmu_image[activeTmuIndex - 1] = tex;
+                    }
                     if (curExtra->pass.diffuse_tex.empty()) {
                         curExtra->pass.diffuse_tex = tex;
                         curExtra->diffuse_tmu_index = activeTmuIndex;
+                        curExtra->pass.diffuse_anim_frames.push_back(tex);
+                    } else if (ctx.shader_count > 0 && activeTmuIndex == curExtra->diffuse_tmu_index) {
+                        if (curExtra->pass.diffuse_anim_frames.size() < kMaxMaterialAnimFrames) {
+                            curExtra->pass.diffuse_anim_frames.push_back(tex);
+                        }
                     } else if (curExtra->pass.detail_tex.empty() &&
-                               ToLowerAscii(tex) != ToLowerAscii(curExtra->pass.diffuse_tex)) {
+                               ((ctx.shader_count > 0 && activeTmuIndex != curExtra->diffuse_tmu_index) ||
+                                (ctx.shader_count == 0 && ToLowerAscii(tex) != ToLowerAscii(curExtra->pass.diffuse_tex)))) {
                         curExtra->pass.detail_tex = tex;
                         curExtra->detail_tmu_index = activeTmuIndex;
                     }
                 } else if (!isNonDetailAux) {
+                    if (activeTmuIndex >= 1 && activeTmuIndex <= 8 && ctx.tmu_image[activeTmuIndex - 1].empty()) {
+                        ctx.tmu_image[activeTmuIndex - 1] = tex;
+                    }
                     if (outMat.diffuse_tex.empty()) {
                         outMat.diffuse_tex = tex;
                         ctx.diffuse_tmu_index = activeTmuIndex;
-                    } else if (outMat.detail_tex.empty() && ToLowerAscii(tex) != ToLowerAscii(outMat.diffuse_tex)) {
+                        outMat.diffuse_anim_frames.push_back(tex);
+                    } else if (ctx.shader_count > 0 && activeTmuIndex == ctx.diffuse_tmu_index) {
+                        if (outMat.diffuse_anim_frames.size() < kMaxMaterialAnimFrames) {
+                            outMat.diffuse_anim_frames.push_back(tex);
+                        }
+                    } else if (outMat.detail_tex.empty() &&
+                               ((ctx.shader_count > 0 && activeTmuIndex != ctx.diffuse_tmu_index) ||
+                                (ctx.shader_count == 0 && ToLowerAscii(tex) != ToLowerAscii(outMat.diffuse_tex)))) {
                         outMat.detail_tex = tex;
                         ctx.detail_tmu_index = activeTmuIndex;
                     }
@@ -977,7 +1094,10 @@ bool LoadMaterialFile(const std::filesystem::path& matPath,
             outMat.diffuse_tex = cmap;
         }
     }
-    if (outMat.detail_tex.empty()) {
+    // Only fall back to $DETAILTEXTURE/$TEXTURE2 when no explicit Pass() TMUs were parsed
+    // (otherwise single-TMU animated materials like _Tex_Anim_NoLightmap.mtt would bind frame 2 $TEXTURE2 as detail_tex).
+    // SRC: ChromeEngine2.c:295915-296065 (FUN_10229440 per-TMU Texture() frames), Data/materials/Templates/_Tex_Anim_NoLightmap.mtt:16-26
+    if (outMat.detail_tex.empty() && (ctx.shader_count == 0 || ctx.tmu_count_in_first_pass == 0)) {
         if (!det.empty()) {
             outMat.detail_tex = det;
         } else if (!tex2.empty()) {
@@ -1014,6 +1134,12 @@ bool LoadMaterialFile(const std::filesystem::path& matPath,
     else outMat.cull_mode = MaterialCullMode::CW;
     outMat.depth_write = outMat.state.depth_write;
     outMat.is_sky = (outMat.state.bucket == SortBucket::Background);
+    // SRC: ChromeEngine2.c:293427-293544 (FUN_10225c20 s_NoLightmaps clears mat+0x158..0x15b = -1),
+    //      291864-292045 (CMaterialMgr::LoadMaterial auto-appends lightmap pass when mat+0x158 != -1)
+    outMat.no_lightmaps = ctx.no_lightmaps;
+    if (ctx.no_lightmaps) {
+        outMat.uses_lightmap = false;
+    }
     // SRC: ChromeEngine2.c:294306-294309 (Lighting() |= 0x70000), 293306-293409 (Light(...) |= 1<<(t+16)),
     //      322255-322265 (D3DRS_LIGHTING == 0 -> unlit when no lightmap/vertex diffuse),
     //      295499-295545, Data/materials/Templates/@Glass1_CUBE.mtt:25, @Glass1.mtt:23
@@ -1029,34 +1155,74 @@ bool LoadMaterialFile(const std::filesystem::path& matPath,
     outMat.detail_additive = (ctx.tmu1_detail_op == DetailColorOp::Add);
     outMat.detail_mul_with_si = ctx.psh_mul_t0_t1;
 
-    // Resolve per-TMU TexGen("planar") and TexMod for diffuse & detail TMUs (FUN_10243340 case 1, FUN_102454d0)
-    // SRC: ChromeEngine2.c:295053-295092 (TexGen), 321318-321341 (FUN_10243340 case 1), 322469-322590 (FUN_102454d0),
-    //      Data/materials/Templates/_PowierzchniaPozioma.mtt:18-29, _ColorMap.mtt:24, _Pulsowanie.mtt:32-33
+    // Finalize animated diffuse TMU frames (keep only when >1 frame, AnimFPS > 0, and at least two frames differ)
+    // SRC: ChromeEngine2.c:296018-296065 (s_Image), 296247-296265 (s_AnimFPS), 321139-321155 (FUN_10242f80)
+    auto finalizeDiffuseAnim = [](int diffTmu, const float animFpsArr[8],
+                                  std::vector<std::string>& animFrames, float& outAnimFps) {
+        outAnimFps = 0.0f;
+        if (animFrames.size() <= 1u || diffTmu < 1 || diffTmu > 8) {
+            animFrames.clear();
+            return;
+        }
+        const float fps = animFpsArr[diffTmu - 1];
+        bool hasDistinct = false;
+        const std::string firstLower = ToLowerAscii(animFrames[0]);
+        for (size_t i = 1; i < animFrames.size(); ++i) {
+            if (ToLowerAscii(animFrames[i]) != firstLower) {
+                hasDistinct = true;
+                break;
+            }
+        }
+        if (fps > 0.0f && hasDistinct) {
+            outAnimFps = fps;
+        } else {
+            animFrames.clear();
+        }
+    };
+    finalizeDiffuseAnim(ctx.diffuse_tmu_index, ctx.tmu_anim_fps, outMat.diffuse_anim_frames, outMat.diffuse_anim_fps);
+
+    // Resolve per-TMU TexGen("planar"), Stream() UV channel, and TexMod for diffuse & detail TMUs (FUN_10243340, FUN_102454d0)
+    // SRC: ChromeEngine2.c:293655-293669 (FUN_10226b30 s_TexCoord), 295632-295652 (FUN_102285a0), 295053-295092 (TexGen),
+    //      321318-321341 (FUN_10243340 case 1), 322469-322590 (FUN_102454d0),
+    //      Data/materials/Templates/_PowierzchniaPozioma.mtt:18-29, _Pulsowanie.mtt:13,32-33,
+    //      Data/materials/Templates/_Tex2_Scroll_NoLightmaps.mtt:11-36
     auto resolvePerTmuTexGenAndMod = [](int diffTmu, int detTmu, bool hasDetailTex,
                                         const bool planarArr[8], const RuntimeTexModDesc modArr[8],
+                                        const int uvChanArr[8], const bool repeatArr[8],
                                         bool& outTmu0Planar, bool& outDetailPlanar,
+                                        bool& outTmu0UsesUv1, bool& outDetailUsesUv0,
+                                        bool& outDiffuseRepeat, bool& outDetailRepeat,
                                         RuntimeTexModDesc& outTexMod, bool& outTexModOnDetail,
                                         RuntimeTexModDesc& outDetailTexMod) {
         const int d0 = (diffTmu >= 1 && diffTmu <= 8) ? diffTmu : 1;
         outTmu0Planar = planarArr[d0 - 1];
+        outTmu0UsesUv1 = (uvChanArr[d0 - 1] == 1);
+        if (diffTmu >= 1 && diffTmu <= 8) {
+            outDiffuseRepeat = repeatArr[d0 - 1];
+        }
         const RuntimeTexModDesc tm0 = modArr[d0 - 1];
 
         outDetailPlanar = false;
+        outDetailUsesUv0 = false;
         RuntimeTexModDesc tmDet{};
         if (hasDetailTex && detTmu >= 1 && detTmu <= 8) {
             outDetailPlanar = planarArr[detTmu - 1];
+            outDetailUsesUv0 = (uvChanArr[detTmu - 1] == 0);
+            outDetailRepeat = repeatArr[detTmu - 1];
             tmDet = modArr[detTmu - 1];
         }
 
-        if (tm0.AnyActive() && tmDet.AnyActive()) {
+        const bool tm0Eff = tm0.IsNonIdentity();
+        const bool tmDetEff = tmDet.IsNonIdentity();
+        if (tm0Eff && tmDetEff) {
             outTexMod = tm0;
             outTexModOnDetail = false;
             outDetailTexMod = tmDet;
-        } else if (tm0.AnyActive()) {
+        } else if (tm0Eff) {
             outTexMod = tm0;
             outTexModOnDetail = false;
             outDetailTexMod = RuntimeTexModDesc{};
-        } else if (tmDet.AnyActive()) {
+        } else if (tmDetEff) {
             outTexMod = tmDet;
             outTexModOnDetail = true;
             outDetailTexMod = tmDet;
@@ -1068,8 +1234,10 @@ bool LoadMaterialFile(const std::filesystem::path& matPath,
     };
 
     resolvePerTmuTexGenAndMod(ctx.diffuse_tmu_index, ctx.detail_tmu_index, !outMat.detail_tex.empty(),
-                              ctx.tmu_planar_texgen, ctx.tmu_tex_mod,
+                              ctx.tmu_planar_texgen, ctx.tmu_tex_mod, ctx.tmu_uv_channel, ctx.tmu_repeat_wrap,
                               outMat.tmu0_planar_texgen, outMat.detail_planar_texgen,
+                              outMat.tmu0_uses_uv1, outMat.detail_uses_uv0,
+                              outMat.diffuse_repeat_wrap, outMat.detail_repeat_wrap,
                               outMat.tex_mod, outMat.tex_mod_on_detail, outMat.detail_tex_mod);
 
     // Reflection environment map + strength (TMU0 TexGen or TMU1 TexGen("reflection") + CubeMap + DiffuseColor.a = REF_STRENGTH)
@@ -1118,6 +1286,9 @@ bool LoadMaterialFile(const std::filesystem::path& matPath,
             p.state.depth_write = false;
         }
         p.cull_mode = outMat.cull_mode;
+        if (ctx.no_lightmaps) {
+            p.uses_lightmap = false;
+        }
         p.has_lighting = ep.has_lighting;
         p.has_pixel_shader = ep.has_pixel_shader;
         p.light_type_mask = ep.has_lighting ? static_cast<uint8_t>(outMat.light_type_mask | 0x07u) : 0u;
@@ -1128,9 +1299,12 @@ bool LoadMaterialFile(const std::filesystem::path& matPath,
         p.detail_additive = (ep.tmu1_detail_op == DetailColorOp::Add);
         p.detail_mul_with_si = ep.psh_mul_t0_t1;
         p.tmu0_env_texgen = ep.tmu0_env_texgen;
+        finalizeDiffuseAnim(ep.diffuse_tmu_index, ep.tmu_anim_fps, p.diffuse_anim_frames, p.diffuse_anim_fps);
         resolvePerTmuTexGenAndMod(ep.diffuse_tmu_index, ep.detail_tmu_index, !p.detail_tex.empty(),
-                                  ep.tmu_planar_texgen, ep.tmu_tex_mod,
+                                  ep.tmu_planar_texgen, ep.tmu_tex_mod, ep.tmu_uv_channel, ep.tmu_repeat_wrap,
                                   p.tmu0_planar_texgen, p.detail_planar_texgen,
+                                  p.tmu0_uses_uv1, p.detail_uses_uv0,
+                                  p.diffuse_repeat_wrap, p.detail_repeat_wrap,
                                   p.tex_mod, p.tex_mod_on_detail, p.detail_tex_mod);
         if (p.diffuse_tex.empty() && !ep.tmu0_cubemap_tex.empty()) {
             p.diffuse_tex = ep.tmu0_cubemap_tex;
@@ -1161,11 +1335,56 @@ bool LoadMaterialFile(const std::filesystem::path& matPath,
         outMat.extra_passes.push_back(std::move(p));
     }
 
+    // Decompose additional fixed-function additive TMU stages (TMU >= 3, e.g. _Tex3_Rotate_NoLightmaps.mtt TMU2)
+    // into equivalent additive extra passes (BlendFunc("one","one") + BlackFog(), matching GF2 Pass 2 in
+    // _Tex3_Rotate_NoLightmaps.mtt:185-221 and FUN_102486a0 DrawMultiPass).
+    // SRC: ChromeEngine2.c:295499-295545 (ColorOp add), 323909-324007 (FUN_102486a0),
+    //      Data/Materials/Templates/_Tex3_Rotate_NoLightmaps.mtt:40-52,185-221
+    if (!ctx.has_pixel_shader && ctx.shader_count > 0 && ctx.tmu_count_in_first_pass >= 3) {
+        for (int tmuIdx = 1; tmuIdx <= ctx.tmu_count_in_first_pass && tmuIdx <= 8; ++tmuIdx) {
+            if (outMat.extra_passes.size() + 1u >= kMaxMaterialPasses) break;
+            if (tmuIdx == ctx.diffuse_tmu_index || tmuIdx == ctx.detail_tmu_index) continue;
+            const int s = tmuIdx - 1;
+            if (ctx.tmu_image[s].empty() || ctx.tmu_is_lightmap[s] || ctx.tmu_is_reflection[s]) continue;
+            if (!ctx.tmu_additive_color_op[s]) continue;
+
+            RuntimeMaterialPass p{};
+            p.diffuse_tex = ctx.tmu_image[s];
+            p.diffuse_repeat_wrap = ctx.tmu_repeat_wrap[s];
+            p.tmu0_uses_uv1 = (ctx.tmu_uv_channel[s] == 1);
+            p.tmu0_planar_texgen = ctx.tmu_planar_texgen[s];
+            if (ctx.tmu_tex_mod[s].IsNonIdentity()) {
+                p.tex_mod = ctx.tmu_tex_mod[s];
+            }
+            p.tex_mod_on_detail = false;
+            p.uses_lightmap = false;
+            p.unlit = true;
+            p.disable_hdr_additive_boost = true;
+            p.cull_mode = outMat.cull_mode;
+            p.state.cull = outMat.state.cull;
+            p.state.blend = BlendMode::AdditiveOneOne;
+            p.state.has_blend_func_fade = true;
+            p.state.blend_func_fade = BlendMode::AdditiveOneOne;
+            p.state.fog = (outMat.state.fog == FogMode::NoFog) ? FogMode::NoFog : FogMode::BlackFog;
+            p.state.depth_test = outMat.state.depth_test;
+            p.state.depth_write = false;
+            p.state.depth_bias = outMat.state.depth_bias;
+            p.state.bucket = (outMat.state.bucket == SortBucket::Opaque) ? SortBucket::Translucent : outMat.state.bucket;
+            p.has_tmu = true;
+            p.has_visible_output = true;
+            outMat.extra_passes.push_back(std::move(p));
+        }
+    }
+
     return true;
 }
 
-void EvaluateMaterialUvTransform(const RuntimeTexModDesc& tm, float timeSec, float outUvTransform[4]) {
-    // SRC: ChromeEngine2.c:295429 (TexMod), 296601-296725 (FUN_1022a590), 322610-322745 (FUN_102457c0)
+void EvaluateMaterialUvAffine(const RuntimeTexModDesc& tm,
+                              float timeSec,
+                              float outUvTransform[4],
+                              float outCrossTerms[2]) {
+    // SRC: ChromeEngine2.c:295429-295496 (TexMod), 296601-296725 (FUN_1022a590),
+    //      322592-322745 (FUN_102457c0 CalcTexMods), 57107 (PTR_FUN_103006c8 angle in degrees)
     auto evalAxis = [&](const RuntimeTexModAxis& ax, float identityVal, bool wrapUnit) -> float {
         float val = identityVal;
         switch (ax.func) {
@@ -1182,6 +1401,10 @@ void EvaluateMaterialUvTransform(const RuntimeTexModDesc& tm, float timeSec, flo
                 // SRC: ChromeEngine2.c:322662-322664 (FUN_102457c0: fsin(p1 * timeSec) * p2 + p0)
                 val = ax.p0 + ax.p2 * std::sin(timeSec * ax.p1);
                 break;
+            case TexModWaveFunc::Step:
+                // SRC: ChromeEngine2.c:322668-322672 (FUN_102457c0: floor(p1 * timeSec) * p2 + p0)
+                val = ax.p0 + ax.p2 * std::floor(timeSec * ax.p1);
+                break;
             case TexModWaveFunc::None:
             default:
                 val = identityVal;
@@ -1190,15 +1413,89 @@ void EvaluateMaterialUvTransform(const RuntimeTexModDesc& tm, float timeSec, flo
         return std::isfinite(val) ? val : identityVal;
     };
 
-    outUvTransform[0] = tm.has_translate ? evalAxis(tm.trans_u, 0.0f, true) : 0.0f;
-    outUvTransform[1] = tm.has_translate ? evalAxis(tm.trans_v, 0.0f, true) : 0.0f;
-    outUvTransform[2] = tm.has_scale ? evalAxis(tm.scale_u, 1.0f, false) : 1.0f;
-    outUvTransform[3] = tm.has_scale ? evalAxis(tm.scale_v, 1.0f, false) : 1.0f;
-    if (tm.translate_before_scale && tm.has_translate && tm.has_scale) {
-        // SRC: ChromeEngine2.c:322592-322732 (FUN_102457c0): (uv + trans) * scale = uv * scale + trans * scale
-        outUvTransform[0] *= outUvTransform[2];
-        outUvTransform[1] *= outUvTransform[3];
+    // Row-vector 2D affine matrix M: [u', v', 1] = [u, v, 1] * [[m00, m01, 0], [m10, m11, 0], [tx, ty, 1]]
+    // Right-multiplying slots 0..slot_count-1 matches FUN_102457c0's reverse-order PTR_FUN_10300660 loop.
+    float m00 = 1.0f, m01 = 0.0f;
+    float m10 = 0.0f, m11 = 1.0f;
+    float tx = 0.0f, ty = 0.0f;
+
+    auto applyTranslate = [&](float du, float dv) {
+        tx += du;
+        ty += dv;
+    };
+    auto applyScale = [&](float su, float sv) {
+        m00 *= su;
+        m10 *= su;
+        tx *= su;
+        m01 *= sv;
+        m11 *= sv;
+        ty *= sv;
+    };
+    auto applyRotateDeg = [&](float angleDeg) {
+        if (std::fabs(angleDeg) < 1e-7f) return;
+        const float wrappedDeg = std::fmod(angleDeg, 360.0f);
+        constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
+        const float rad = wrappedDeg * kDegToRad;
+        const float c = std::cos(rad);
+        const float s = std::sin(rad);
+        const float n00 = m00 * c - m01 * s;
+        const float n01 = m00 * s + m01 * c;
+        const float n10 = m10 * c - m11 * s;
+        const float n11 = m10 * s + m11 * c;
+        const float ntx = tx * c - ty * s;
+        const float nty = tx * s + ty * c;
+        m00 = n00;
+        m01 = n01;
+        m10 = n10;
+        m11 = n11;
+        tx = ntx;
+        ty = nty;
+    };
+
+    if (tm.slot_count > 0u) {
+        const bool wrapPureTranslate = (tm.slot_count == 1u && tm.slots[0].op == TexModOp::Translate);
+        for (uint8_t i = 0; i < tm.slot_count && i < kMaxTexModSlots; ++i) {
+            const auto& slot = tm.slots[i];
+            if (slot.op == TexModOp::Translate) {
+                applyTranslate(evalAxis(slot.u, 0.0f, wrapPureTranslate),
+                               evalAxis(slot.v, 0.0f, wrapPureTranslate));
+            } else if (slot.op == TexModOp::Scale) {
+                applyScale(evalAxis(slot.u, 1.0f, false),
+                           evalAxis(slot.v, 1.0f, false));
+            } else if (slot.op == TexModOp::Rotate) {
+                // SRC: ChromeEngine2.c:322687 (FUN_102457c0: angle = val_u + val_v passed to PTR_FUN_103006c8 in degrees)
+                const float angDeg = evalAxis(slot.u, 0.0f, false) + evalAxis(slot.v, 0.0f, false);
+                applyRotateDeg(angDeg);
+            }
+        }
+    } else {
+        // Legacy fallback for unit tests that populate flat fields directly without slots[]
+        const bool wrapTrans = !tm.has_scale && !tm.has_rotate;
+        const float du = tm.has_translate ? evalAxis(tm.trans_u, 0.0f, wrapTrans) : 0.0f;
+        const float dv = tm.has_translate ? evalAxis(tm.trans_v, 0.0f, wrapTrans) : 0.0f;
+        const float su = tm.has_scale ? evalAxis(tm.scale_u, 1.0f, false) : 1.0f;
+        const float sv = tm.has_scale ? evalAxis(tm.scale_v, 1.0f, false) : 1.0f;
+        if (tm.translate_before_scale && tm.has_translate && tm.has_scale) {
+            applyTranslate(du, dv);
+            applyScale(su, sv);
+        } else {
+            if (tm.has_scale) applyScale(su, sv);
+            if (tm.has_rotate) applyRotateDeg(evalAxis(tm.rotate, 0.0f, false));
+            if (tm.has_translate) applyTranslate(du, dv);
+        }
     }
+
+    outUvTransform[0] = tx;
+    outUvTransform[1] = ty;
+    outUvTransform[2] = m00;
+    outUvTransform[3] = m11;
+    outCrossTerms[0] = m10;
+    outCrossTerms[1] = m01;
+}
+
+void EvaluateMaterialUvTransform(const RuntimeTexModDesc& tm, float timeSec, float outUvTransform[4]) {
+    float cross[2] = {0.0f, 0.0f};
+    EvaluateMaterialUvAffine(tm, timeSec, outUvTransform, cross);
 }
 
 float EvaluateColorGenScalar(const RuntimeTexModAxis& cg, float timeSec) {

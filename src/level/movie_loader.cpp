@@ -321,55 +321,83 @@ void ParseObjectTrackChunk(const uint8_t* data,
             }
             break;
         }
-        case 0x0050: case 0x0057:
-        case 0x0051: case 0x0058:
-        case 0x0052: case 0x0059:
-        case 0x0053: case 0x005A:
-        case 0x0054: case 0x005B:
-        case 0x0055: case 0x005C: {
-            // SRC: ChromeEngine2.c:218574-218675, 219507-219695 (FUN_101ad830, FUN_101af610..affd0)
-            // 6 FX track types in v0/v1 pairs: 0x50/57=Particles(2), 0x51/58=Beams(3), 0x52/59=LensFlare(4),
-            // 0x54/5B=Lights(5), 0x55/5C=Decals(6), 0x53/5A=MeshFX(7)
+        case 0x0050: case 0x0051: case 0x0052: case 0x0053: case 0x0054: case 0x0055: {
+            // Pass 0 for 6 FX track types: 0x50=FXSequence(2), 0x51=ParticleSystem(3), 0x52=FXTrace(4),
+            // 0x54=FXRain(5), 0x55=FXBlind(6), 0x53=FXFlare(7).
+            // Only 0x50..0x53 (kinds 2,3,4,7) inherit CKeyFXPos (FUN_101a8310: element_name + 0x28 tail);
+            // 0x54/0x55 (kinds 5,6) inherit CKeyFX directly (FUN_101a7450: base + key_name + fx_name only).
+            // SRC: ChromeEngine2.c:214265-214280 (FUN_101a7450), 214521-215005 (6 FX key ctors),
+            //      214871-214884 (FUN_101a8310 CKeyFXPos::Load), 215256-215346 (FX key type names),
+            //      218574-218675 (FUN_101ad830), 219507-219695 (FUN_101af610..affd0), 180775-180785 (StopRain)
             uint8_t fxKind = 2;
-            uint8_t fxVer = 0;
             switch (hdr.id) {
-            case 0x0050: fxKind = 2; fxVer = 0; break;
-            case 0x0057: fxKind = 2; fxVer = 1; break;
-            case 0x0051: fxKind = 3; fxVer = 0; break;
-            case 0x0058: fxKind = 3; fxVer = 1; break;
-            case 0x0052: fxKind = 4; fxVer = 0; break;
-            case 0x0059: fxKind = 4; fxVer = 1; break;
-            case 0x0054: fxKind = 5; fxVer = 0; break;
-            case 0x005B: fxKind = 5; fxVer = 1; break;
-            case 0x0055: fxKind = 6; fxVer = 0; break;
-            case 0x005C: fxKind = 6; fxVer = 1; break;
-            case 0x0053: fxKind = 7; fxVer = 0; break;
-            case 0x005A: fxKind = 7; fxVer = 1; break;
+            case 0x0050: fxKind = 2; break;
+            case 0x0051: fxKind = 3; break;
+            case 0x0052: fxKind = 4; break;
+            case 0x0054: fxKind = 5; break;
+            case 0x0055: fxKind = 6; break;
+            case 0x0053: fxKind = 7; break;
             default: break;
             }
+            const bool isPosFxKey = (fxKind == 2 || fxKind == 3 || fxKind == 4 || fxKind == 7);
             MovieSliceReader sub(data, pStart, pEnd);
             int32_t count = 0;
             if (!sub.Read(count) || count < 0 || count > 100000) break;
-            // TODO(RE): verify exact binary tail layout of each of the 6 FX key sub-types (v0/v1) if encountered in campaign .map
+            outTrack.fx_keys.reserve(outTrack.fx_keys.size() + static_cast<size_t>(count));
             for (int32_t i = 0; i < count; ++i) {
                 DiskMovieKeyBase base{};
                 std::string keyName;
                 std::string fxName;
-                if (!sub.Read(base) || !sub.ReadString16(keyName)) {
+                if (!sub.Read(base) ||
+                    !sub.ReadString16(keyName) ||
+                    !sub.ReadString16(fxName)) {
                     break;
                 }
-                sub.ReadString16(fxName);
                 RuntimeMovieFxKey fk{};
                 fk.fx_track_kind = fxKind;
-                fk.version = fxVer;
+                fk.version = 0;
                 fk.start_time = std::max(0.0f, base.start_time);
                 fk.end_time = std::max(fk.start_time, base.end_time);
                 fk.flags = base.flags;
                 fk.key_name = std::move(keyName);
                 fk.fx_name = std::move(fxName);
+                // SRC: ChromeEngine2.c:214631 (FUN_101a7920 kind=5), 214562 (FUN_101a7870 kind=7): default +0x38 = 1
+                fk.stop_on_end = (fxKind == 5 || fxKind == 7);
+                if (isPosFxKey) {
+                    std::string elemName;
+                    DiskMovieFxKeyTail tail{};
+                    if (!sub.ReadString16(elemName) || !sub.Read(tail)) {
+                        break;
+                    }
+                    fk.element_name = std::move(elemName);
+                    fk.linked_obj_id = tail.linked_obj_id;
+                    std::memcpy(fk.pos_offset, tail.pos_offset, sizeof(fk.pos_offset));
+                    std::memcpy(fk.up_vec, tail.up_vec, sizeof(fk.up_vec));
+                    std::memcpy(fk.fwd_vec, tail.fwd_vec, sizeof(fk.fwd_vec));
+                }
                 outTrack.fx_keys.push_back(std::move(fk));
-                // Stop if remaining bytes cannot hold another key (variable tail per sub-type)
-                if (count > 1) break;
+            }
+            break;
+        }
+        case 0x0057: case 0x0058: case 0x0059: case 0x005A: case 0x005B: case 0x005C: {
+            // Pass 1 for 6 FX track types: 1 byte stop_on_end (+0x38) per key of matching fxKind (no count header)
+            // SRC: ChromeEngine2.c:214275-214278 (FUN_101a7450 pass 1), 218530-218565 & 218636-218675 (FUN_101ad830)
+            uint8_t fxKind = 2;
+            switch (hdr.id) {
+            case 0x0057: fxKind = 2; break;
+            case 0x0058: fxKind = 3; break;
+            case 0x0059: fxKind = 4; break;
+            case 0x005B: fxKind = 5; break;
+            case 0x005C: fxKind = 6; break;
+            case 0x005A: fxKind = 7; break;
+            default: break;
+            }
+            MovieSliceReader sub(data, pStart, pEnd);
+            for (auto& fk : outTrack.fx_keys) {
+                if (fk.fx_track_kind != fxKind) continue;
+                uint8_t flagByte = 0;
+                if (!sub.Read(flagByte)) break;
+                fk.stop_on_end = (flagByte != 0u);
             }
             break;
         }
@@ -931,7 +959,8 @@ bool ParseMovieManagerChunk(const uint8_t* data,
                             size_t start,
                             size_t end,
                             std::vector<RuntimeMovie>& outMovies,
-                            size_t& skippedChunks) {
+                            size_t& skippedChunks,
+                            const MovieVirtualObjectChunkCallback& onVirtualObjectChunk) {
     MovieSliceReader reader(data, start, end);
     while (!reader.AtEnd()) {
         DiskMapChunkHeader hdr{};
@@ -945,6 +974,16 @@ bool ParseMovieManagerChunk(const uint8_t* data,
             RuntimeMovie movie{};
             ParseMovieChunk(data, pStart, pEnd, movie, skippedChunks);
             outMovies.push_back(std::move(movie));
+            break;
+        }
+        case 0x167A: {
+            // Movie-owned virtual objects (CMovieManager+0x370, e.g. FX emitter helpers)
+            // SRC: ChromeEngine2.c:227189-227193 (FUN_101bd940), 225546-225595 (FUN_101ba390 FindObject)
+            if (onVirtualObjectChunk) {
+                onVirtualObjectChunk(pStart, pEnd);
+            } else {
+                ++skippedChunks;
+            }
             break;
         }
         case 0x003D:

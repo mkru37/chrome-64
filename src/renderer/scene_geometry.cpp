@@ -240,6 +240,80 @@ bool BuildTerrainGeometry(const chrome::level::RuntimeHeightMap& heightMap,
     return true;
 }
 
+bool BuildTerrainHorizonGeometry(const chrome::level::RuntimeTerrainDescriptor& desc,
+                                 std::vector<GpuVertex3D>& outVerts,
+                                 std::vector<uint32_t>& outIndices,
+                                 float outerExtent) {
+    // SRC: ChromeEngine2.c:33728-33736 (TexMtx0 = 1/sizeX, 1/sizeZ; TexMtx1 = detail_tile/sizeX, detail_tile/sizeZ),
+    //      33850-34460 (FUN_1002f1a0: 4 outer horizon strips at Y=0 out to 0x49742400 = 1e6 + base quad at Y=-1.0)
+    outVerts.clear();
+    outIndices.clear();
+    const float sizeX = (desc.size[0] > 0.0f) ? desc.size[0] : 70000.0f;
+    const float sizeZ = (desc.size[2] > 0.0f) ? desc.size[2] : 70000.0f;
+    const float detailTile = (desc.detail_tile > 0.0f) ? desc.detail_tile : 65.0f;
+    const float invSizeX = 1.0f / sizeX;
+    const float invSizeZ = 1.0f / sizeZ;
+    const float L = (outerExtent > 0.0f) ? outerExtent : 1000000.0f;
+
+    auto makeVert = [&](float x, float y, float z) -> GpuVertex3D {
+        GpuVertex3D v{};
+        v.pos[0] = x;
+        v.pos[1] = y;
+        v.pos[2] = z;
+        v.normal[0] = 0.0f;
+        v.normal[1] = 1.0f;
+        v.normal[2] = 0.0f;
+        v.uv0[0] = x * invSizeX;
+        v.uv0[1] = z * invSizeZ;
+        v.uv1[0] = x * detailTile * invSizeX;
+        v.uv1[1] = z * detailTile * invSizeZ;
+        v.uv_lmap[0] = 0.5f;
+        v.uv_lmap[1] = 0.5f;
+        return v;
+    };
+
+    auto pushQuad = [&](const GpuVertex3D& v0, const GpuVertex3D& v1,
+                        const GpuVertex3D& v2, const GpuVertex3D& v3) {
+        const uint32_t base = static_cast<uint32_t>(outVerts.size());
+        outVerts.push_back(v0);
+        outVerts.push_back(v1);
+        outVerts.push_back(v2);
+        outVerts.push_back(v3);
+        outIndices.push_back(base + 0u);
+        outIndices.push_back(base + 1u);
+        outIndices.push_back(base + 2u);
+        outIndices.push_back(base + 0u);
+        outIndices.push_back(base + 2u);
+        outIndices.push_back(base + 3u);
+    };
+
+    outVerts.reserve(20);
+    outIndices.reserve(30);
+
+    // 4 outer trapezoids at Y = 0.0f surrounding [0, sizeX] x [0, sizeZ] out to [-L, sizeX+L] x [-L, sizeZ+L]
+    const GpuVertex3D i0 = makeVert(0.0f, 0.0f, 0.0f);
+    const GpuVertex3D i1 = makeVert(sizeX, 0.0f, 0.0f);
+    const GpuVertex3D i2 = makeVert(sizeX, 0.0f, sizeZ);
+    const GpuVertex3D i3 = makeVert(0.0f, 0.0f, sizeZ);
+    const GpuVertex3D o0 = makeVert(-L, 0.0f, -L);
+    const GpuVertex3D o1 = makeVert(sizeX + L, 0.0f, -L);
+    const GpuVertex3D o2 = makeVert(sizeX + L, 0.0f, sizeZ + L);
+    const GpuVertex3D o3 = makeVert(-L, 0.0f, sizeZ + L);
+
+    pushQuad(o0, o3, i3, i0); // -X West horizon strip (FUN_1002f1a0:33850-33978)
+    pushQuad(i3, o3, o2, i2); // +Z North horizon strip (FUN_1002f1a0:33980-34106)
+    pushQuad(i1, i2, o2, o1); // +X East horizon strip (FUN_1002f1a0:34108-34234)
+    pushQuad(o0, i0, i1, o1); // -Z South horizon strip (FUN_1002f1a0:34236-34362)
+
+    // Base quad underneath [0, sizeX] x [0, sizeZ] at Y = -1.0f (0xbf800000, FUN_1002f1a0:34365-34460)
+    pushQuad(makeVert(0.0f, -1.0f, 0.0f),
+             makeVert(0.0f, -1.0f, sizeZ),
+             makeVert(sizeX, -1.0f, sizeZ),
+             makeVert(sizeX, -1.0f, 0.0f));
+
+    return true;
+}
+
 bool Build3daSubmeshes(const chrome::level::Runtime3daMesh& mesh,
                        const chrome::level::RuntimeLightmapFile* optionalLmap,
                        RuntimeLightmapAtlas* optionalAtlas,

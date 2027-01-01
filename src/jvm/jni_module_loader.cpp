@@ -1126,6 +1126,13 @@ uint32_t RuntimeJniBridge::LoadModuleFromMap(const std::string& mapRelativePath,
     mod->fogType = mod->levelMap->fog.enabled ? mod->levelMap->fog.fog_type : 0;
     mod->fogDensity = mod->levelMap->fog.density;
 
+    // Sync CTrees visibility range from 0x0008 -> 0x000F / 0x004F before Java OnCreate
+    // SRC: ChromeEngine2.c:45177-45180 (FUN_10044490), 49419-49425 (0x000F), 49456-49464 (0x004F)
+    if (mod->levelMap->has_trees_visibility) {
+        mod->treesVisibilityBlendRange = mod->levelMap->trees_vis_near;
+        mod->treesVisibilityRange = mod->levelMap->trees_vis_far;
+    }
+
     // Bind CMovieManager player to loaded 0x0020 movies (SRC: RE-017/RE-022/RE-027)
     mod->moviePlayer.SetMovies(&mod->levelMap->movies);
 
@@ -1325,6 +1332,74 @@ uint32_t RuntimeJniBridge::LoadModuleFromMap(const std::string& mapRelativePath,
             instantiateMapObj(mapObj);
         }
 
+        // 1a. Instantiate movie-owned virtual objects (chunk 0x167A inside 0x0020, CMovieManager+0x370).
+        // Kept outside childObjectIds/controlObjectIds so SaveGame & GetObjectsFromClass stay 1:1 with original.
+        // SRC: ChromeEngine2.c:227189-227193 (FUN_101bd940), 225546-225595 (FUN_101ba390 CMovieTrackObject::FindObject)
+        for (const auto& mapObj : mod->levelMap->movie_objects) {
+            auto mo = std::make_unique<RuntimeMeshObject>();
+            const uint32_t vh = handles_.Allocate(mo.get(), RuntimeHandleType::MeshObject);
+            if (vh == 0) continue;
+            mo->handleId = vh;
+            mo->className = mapObj.class_name.empty() ? "MeshObject" : mapObj.class_name;
+            mo->name = mapObj.instance_name;
+            mo->uniqueId = static_cast<int32_t>(mapObj.object_id);
+            mo->ownerModuleHandle = modHandle;
+            mo->createdDuringLoading = true;
+            mo->activeOnModule = false;
+            mo->renderingEnabled = false;
+            if (mapObj.has_control_flags) {
+                mo->flags = mapObj.control_flags;
+                mo->physicsType = mapObj.control_physics_type;
+                mo->mass = mapObj.control_mass;
+                mo->collFlags = mapObj.control_coll_flags;
+            }
+            if (mapObj.has_world_matrix) {
+                const float* m = mapObj.world_matrix;
+                mo->worldPos[0] = m[12];
+                mo->worldPos[1] = m[13];
+                mo->worldPos[2] = m[14];
+                auto extractAxis = [](float x, float y, float z, float outAxis[3], float& outScale) {
+                    const float len = std::sqrt(x * x + y * y + z * z);
+                    if (len > 1e-6f) {
+                        outAxis[0] = x / len;
+                        outAxis[1] = y / len;
+                        outAxis[2] = z / len;
+                        outScale = len;
+                    } else {
+                        outScale = 1.0f;
+                    }
+                };
+                extractAxis(m[0], m[1], m[2], mo->basisRight, mo->scale[0]);
+                extractAxis(m[4], m[5], m[6], mo->basisUp, mo->scale[1]);
+                extractAxis(m[8], m[9], m[10], mo->basisForward, mo->scale[2]);
+                std::memcpy(mo->localPos, mo->worldPos, sizeof(mo->localPos));
+                std::memcpy(mo->localBasisRight, mo->basisRight, sizeof(mo->localBasisRight));
+                std::memcpy(mo->localBasisUp, mo->basisUp, sizeof(mo->localBasisUp));
+                std::memcpy(mo->localBasisForward, mo->basisForward, sizeof(mo->localBasisForward));
+                std::memcpy(mo->localScale, mo->scale, sizeof(mo->localScale));
+            }
+            if (!mapObj.mesh_name.empty()) {
+                mo->meshPath = mapObj.mesh_name;
+                std::string meshErr;
+                const uint32_t assetId = LoadOrGetCached3da(mapObj.mesh_name, meshErr);
+                if (assetId != 0) {
+                    mo->meshAssetId = assetId;
+                    if (const auto* mesh = GetCached3da(assetId)) {
+                        mo->hiddenElements.assign(mesh->elements.size(), false);
+                        mo->elementCollisionEnabled.assign(mesh->elements.size(), true);
+                        mo->elementSkins.assign(mesh->elements.size(), std::string());
+                        mo->materialCulling.assign(mesh->materials.size(), 0);
+                    }
+                }
+            }
+            ownedObjects_[vh] = std::move(mo);
+            mod->movieVirtualObjectIds.push_back(vh);
+            if (mapObj.object_id != 0u &&
+                mod->mapObjectIdToHandle.find(static_cast<int32_t>(mapObj.object_id)) == mod->mapObjectIdToHandle.end()) {
+                mod->mapObjectIdToHandle[static_cast<int32_t>(mapObj.object_id)] = vh;
+            }
+        }
+
         // 1b. Resolve 0x0015 parent -> child hierarchy links so GetChildren() works in OnCreate/OnPostCreate (e.g. Container)
         // SRC: ChromeEngine2.c:56162-56210 (CControlObject::LoadChunk 0x0015), 18375-18402 (FUN_1000ea50 attaches +0x2d4 children)
         auto linkMapChildren = [&](const chrome::level::RuntimeMapObject& mapObj) {
@@ -1427,6 +1502,8 @@ uint32_t RuntimeJniBridge::LoadModuleFromMap(const std::string& mapRelativePath,
         const bool hasCollision = ((objFlags & 0x0001u) != 0u);
         const bool blocksTrace = ((objFlags & 0x0008u) != 0u);
         const bool blocksMove = ((objFlags & 0x0020u) != 0u);
+        // SRC: ChromeEngine2.c:177992, 19300, JavaChromeEngine/Enums/EFlags.java:63 (_FXPARTICLE_COLLISION = 0x2000)
+        const bool blocksFxParticle = ((objFlags & 0x2000u) != 0u);
         if (collObjId == 0u && (!hasCollision || (!blocksMove && !blocksTrace))) {
             continue;
         }
@@ -1453,7 +1530,7 @@ uint32_t RuntimeJniBridge::LoadModuleFromMap(const std::string& mapRelativePath,
         } else {
             collMeshIdx = it->second;
         }
-        if (mod->collisionWorld.AddInstance(collObjId, false, collMeshIdx, mapObj.world_matrix, blocksMove, blocksTrace)) {
+        if (mod->collisionWorld.AddInstance(collObjId, false, collMeshIdx, mapObj.world_matrix, blocksMove, blocksTrace, blocksFxParticle)) {
             if (collObjId != 0u) {
                 if (auto* mo = FindMeshObject(collObjId)) {
                     mo->collisionInstanceId = static_cast<uint32_t>(mod->collisionWorld.instances.size());
@@ -1493,10 +1570,21 @@ uint32_t RuntimeJniBridge::LoadModuleFromMap(const std::string& mapRelativePath,
         mod->collisionWorld.BuildSpatialGrid(1000.0f);
     }
 
-    // RE-032: Populate CGrass instances from chunk 0x0008 (kind == 2) & bind environment callbacks
-    // SRC: ChromeEngine2.c:45240-45283 (FUN_10044700), 60430-60500 (CFXBrokenGlassManager)
+    // RE-032: Populate CGrass instances from chunk 0x0008/0x0011, CWater from chunk 0x0019, bind environment callbacks,
+    // and auto-register breakable glass elements on all .map MeshObjects (surfaceType == 4 SRF_GLASS)
+    // SRC: ChromeEngine2.c:18725-18729 (chunk 0x19 CWater), 37690-37758 (FUN_10037390),
+    //      45240-45283 (FUN_10044700), 60428-60501 (FUN_1007b2a0 called from CMeshObject::LoadMesh FUN_1007b390)
     mod->grassSystem.LoadFromLevelMap(*mod->levelMap, ResolveGamePath("Data"));
+    if (mod->levelMap->water.present) {
+        mod->waterLevel = mod->levelMap->water.pos[1];
+        mod->waterSystem.LoadFromLevelMap(mod->levelMap->water, ResolveGamePath("Data"));
+    }
     SetupModuleEnvCallbacks(*mod);
+    for (uint32_t h : mod->controlObjectIds) {
+        if (auto* mo = FindMeshObject(h); mo && mo->meshAssetId != 0) {
+            RegisterMeshBrokenGlass(*mo);
+        }
+    }
 
     // RE-033: Build visibility portal hierarchy (0x003A/0x1644/0x1645) and load PathMap (.pfm / PathMap.ini)
     // SRC: ChromeEngine2.c:18425-18500 (CLevel::LinkPortalHierarchy), 122517-122588 (CPathFinder::ReadFromFile)

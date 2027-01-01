@@ -25,6 +25,12 @@ using GlassElementStateCallback = std::function<void(uint32_t meshObjHandle,
                                                      int32_t meshElementIdx,
                                                      bool hidden)>;
 
+// Callback querying current world matrix of a MeshObject element (x86: FUN_1002a080)
+// SRC: ChromeEngine2.c:156042 (FUN_1013d940), 156471 (FUN_1013e2f0), 157079 (FUN_1013f2b0)
+using GlassElementMatrixCallback = std::function<bool(uint32_t meshObjHandle,
+                                                      int32_t meshElementIdx,
+                                                      float outWorldMat[16])>;
+
 // Per-module breakable glass manager (x86 counterpart: CFXBrokenGlassManager)
 // SRC: ChromeEngine2.c:60430-60500 (FUN_1007b2a0), 154850-155520 (FUN_1013c1a0/c440/ca30),
 //      155750-156150 (FUN_1013d7c0..d940), JavaChromeEngine/MeshObject.java:1595-1695
@@ -35,6 +41,7 @@ public:
     void Clear();
 
     void SetElementStateCallback(GlassElementStateCallback cb) { elemStateCb_ = std::move(cb); }
+    void SetElementMatrixCallback(GlassElementMatrixCallback cb) { elemMatrixCb_ = std::move(cb); }
     void SetBreakCallback(GlassBreakCallback cb) { breakCb_ = std::move(cb); }
 
     void SetDefaultGravity(const float g[3]);
@@ -129,6 +136,8 @@ private:
     void BuildShardsFromMesh(RuntimeGlassInstance& inst,
                              const chrome::level::Runtime3daMesh* mesh,
                              const float worldMatrix[16]);
+    void ApplyWorldMatrixToShards(RuntimeGlassInstance& inst, const float worldMatrix[16]);
+    void RefreshShardsWorldTransform(RuntimeGlassInstance& inst);
     void TriggerBreak(RuntimeGlassInstance& inst,
                       const float impactPos[3],
                       const float impactDir[3],
@@ -144,6 +153,7 @@ private:
     std::mt19937 rng_{0x61A55C40u};
     std::vector<RuntimeGlassInstance> instances_;
     GlassElementStateCallback elemStateCb_;
+    GlassElementMatrixCallback elemMatrixCb_;
     GlassBreakCallback breakCb_;
 };
 

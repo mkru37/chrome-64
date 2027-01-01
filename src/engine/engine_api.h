@@ -91,6 +91,7 @@ private:
     uint64_t framesRendered_ = 0;
     uint32_t screenshotCounter_ = 0;
     bool screenshotPending_ = false;
+    bool screenshotScaleThumbnail_ = false; // SRC: ChromeEngine2.c:241657 (LAB_101cee30), 238987-238995 (CGame+0x793 -> FUN_101d03e0:239511 512x256)
     std::string pendingScreenshotPath_;
     bool hiddenWindow_ = false;
     bool exitRequested_ = false;

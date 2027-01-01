@@ -432,6 +432,7 @@ struct RuntimeMeshAnimChannel {
     bool playing = false;
     bool looping = true;
     bool hasManualFrame = false; // SetFrame(frame, elem) override without active sequence (MeshObject.java:411)
+    bool movieBlocked = false;   // elem+0x106 == 0 (FUN_1007dd10/FUN_1007de20/FUN_1007ebd0; reset to false in FUN_101b9b40)
     int32_t loopsRemaining = 0; // <0 = infinite, >0 = remaining loops (FUN_1007df00 +0x120)
 };
 
@@ -531,6 +532,12 @@ struct RuntimeMeshObject : RuntimeGroupObject {
     std::vector<std::array<float, 6>> elementLocalBoxes;
     std::vector<chrome::level::RuntimeSkinDefinition> loadedSkins;
     RuntimeMeshAnimState anim;
+    // Direct pose matrices evaluated by CMovieTrackObject::SetFrame (FUN_101b9cf0:225442 -> FUN_1002a6b0)
+    // while EFlags._NO_ANIMATION_REFRESH (0x0002) is held by CMovieTrackObject::Activate (FUN_101b99e0:225133)
+    // SRC: ChromeEngine2.c:225133, 225442, Original/ChromeEngine2.dll:0x1007E4CC
+    bool hasMovieElementWorldMats = false;
+    uint32_t moviePoseRevision = 0;
+    std::vector<std::array<float, 16>> movieElementWorldMats;
     std::vector<uint32_t> attachedSoundHandles;
 
     // RE-033: Per-element world matrix override from ODE_MeshElementSynchronizeWithBody (FUN_100d98a0)
@@ -582,15 +589,19 @@ struct RuntimeLightObject : RuntimeControlObject {
 struct RuntimeSoundInstance {
     uint32_t handleId = 0;
     uint32_t ownerObjectHandle = 0;
+    // SRC: Original/ChromeEngine2.dll:0x100bddbb-0x100bddd8 (CStreamingSound+0x1c = ownerModule)
+    uint32_t ownerModuleHandle = 0;
     int32_t ownerElementId = -1;
     int32_t audioEngineVoiceId = 0;
     bool isWaveStream = false;
     std::string soundName;
-    float minDist = 100.0f;
-    float maxDist = 2000.0f;
+    float minDist = 2000.0f;
+    float maxDist = 10000.0f;
     float volume = 1.0f;
     float freqScale = 1.0f;
     bool paused = false;
+    // SRC: ChromeEngine2.c:57666 (FUN_10060150 +0x11), 233604 (FUN_101c7b60 +0x20)
+    bool mutedByModule = false;
     bool loop = false;
 };
 
@@ -622,6 +633,25 @@ struct RuntimeMovieState {
     std::vector<int32_t> activeWaveIds;
     std::unordered_map<std::string, std::vector<RuntimeMoviePhonemeEntry>> phonemeCache;
     std::unordered_map<uint32_t, char> activeLipDiafonByObject;
+    // Per-track saved CControlObject flags (+0x460, mask 0x401946) and physicsActive (+0x464)
+    // SRC: ChromeEngine2.c:225115-225210 (FUN_101b99e0 CMovieTrackObject::Activate / FUN_101b9b40 Deactivate)
+    struct RuntimeMovieActivatedTrack {
+        uint32_t trackIndex = 0;         // index into RuntimeMovie::object_tracks
+        uint32_t objectHandle = 0;
+        uint32_t savedFlags = 0;         // +0x460: obj->flags & 0x401946u
+        bool savedPhysicsActive = false; // +0x464: obj->physicsActive
+        bool hadAnimOrSound = false;     // (0 < anim_keys.size()) || (0 < sound_keys.size())
+    };
+    std::vector<RuntimeMovieActivatedTrack> activatedTracks;
+    // Per-object-track pre-movie flags (+0x460/+0x484) and physicsActive (+0x464/+0x488)
+    // persisted across SaveMovieState/LoadMovieState/UpdateMovieState
+    // SRC: ChromeEngine2.c:225915-225932 (FUN_101bb170 CMovieTrackObject::SaveState / FUN_101bb1d0 UpdateState)
+    struct RuntimeMovieSavedObjectTrack {
+        uint32_t trackIndex = 0;
+        uint32_t savedFlags = 0;
+        bool savedPhysicsActive = false;
+    };
+    std::vector<RuntimeMovieSavedObjectTrack> savedObjectTracks;
     // Per-track trigger state persisted across SaveMovieState/LoadMovieState (+0x464 bool, +0x460 int32)
     // SRC: ChromeEngine2.c:225915-225925 (FUN_101bb170), 227788-227980 (FUN_101be830/FUN_101bea40)
     struct RuntimeMovieTrackTriggerState {
@@ -817,7 +847,8 @@ struct RuntimeModule : RuntimeGameObject {
     bool treesDirty = false;
     float blobsVisibilityRangeFactor = 1.0f;
     float terrainZoomFactor = 1.0f;
-    bool terrainHorizonEnabled = false;
+    // SRC: ChromeEngine2.c:35025 (FUN_10031490 CTerrain ctor: *(this + 0x4180) = 1)
+    bool terrainHorizonEnabled = true;
     int32_t nextObjectId = 1;
     int32_t nextViewId = 1;
     uint32_t activeCameraHandle = 0;
@@ -826,6 +857,10 @@ struct RuntimeModule : RuntimeGameObject {
     std::vector<uint32_t> spriteIds;
     std::vector<uint32_t> childObjectIds;
     std::vector<uint32_t> controlObjectIds;
+    // Virtual movie-owned objects from chunk 0x167A inside 0x0020 (CMovieManager+0x370, e.g. Emiterek01..10).
+    // Kept separate from childObjectIds/controlObjectIds so SaveGame/GetObjectsFromClass match original 1:1.
+    // SRC: ChromeEngine2.c:227189-227193 (FUN_101bd940), 225546-225595 (FUN_101ba390 CMovieTrackObject::FindObject)
+    std::vector<uint32_t> movieVirtualObjectIds;
     // Deferred OnCreate/OnPostCreate queue during LoadModule (x86: Module+0xb34, CGame+0x790)
     // SRC: ChromeEngine2.c:18567-18640 (FUN_1000f420), 77965 (FUN_1009fa30)
     std::vector<uint32_t> pendingCreateIds;
@@ -1065,6 +1100,9 @@ public:
     // Synchronizes ControlObject activeOnModule & EFlags (_COLLISION=1, _BLOCK_TRACE=8, _BLOCK_MOVE=32) to RuntimeCollisionWorld
     // SRC: ChromeEngine2.c:14655, 19301, 56386-56400 (FUN_1005a1e0), 57411-57424 (FUN_1005fa10/FUN_1005fa50)
     void SyncControlObjectCollision(RuntimeControlObject& co);
+    // Checks whether a ControlObject is reached by CLevel::Render via CControlObjectGrid or an active ancestor's RenderTree
+    // SRC: ChromeEngine2.c:20452-20469 (FUN_1001abe0), 55321-55333 (FUN_10058c70), 81415-81436 (FUN_100a4db0)
+    bool IsControlObjectActiveForRender(const RuntimeControlObject& co) const;
     bool ComputeMeshElementWorldMatrix(const RuntimeMeshObject& mo, int32_t elemId, float outWorldMat[16]);
     void RefreshControlObjectWorldTransform(RuntimeControlObject& co);
     bool ActivateMeshOdeBiped(RuntimeMeshObject& mo);
@@ -1122,8 +1160,13 @@ public:
                                  const std::string& nextSeqName,
                                  float morphAlpha,
                                  float nextStartFrame);
+    void RefreshMeshMovieElementMatrices(RuntimeMeshObject& mo);
+    void ClearMeshMovieAnimState(RuntimeMeshObject& mo, bool clearPrimaryManualFrame);
+    void SetControlObjectPhysicsActiveInternal(RuntimeControlObject& co, bool active);
     // SRC: ChromeEngine2.c:60371-60395 (FUN_1007b170: CMeshObject::OnInit loads MeshName before OnCreate)
     bool SyncAndLoadMeshFromJavaField(RuntimeMeshObject& mo);
+    // SRC: ChromeEngine2.c:60428-60501 (FUN_1007b2a0 called from CMeshObject::LoadMesh FUN_1007b390)
+    void RegisterMeshBrokenGlass(RuntimeMeshObject& mo);
     void InvokeMeshAnimEndCallback(uint32_t objHandle, int32_t seqId);
     void* CreateJavaCollision(const float normal[3],
                               float distance,
@@ -1154,6 +1197,12 @@ public:
     uint32_t RegisterSoundInstance(std::unique_ptr<RuntimeSoundInstance> inst);
     bool DestroySoundInstance(uint32_t soundHandle);
     void DetachAllSoundsForObject(uint32_t ownerHandle);
+    // SRC: ChromeEngine2.c:17237-17264, 17339-17341 (FUN_1000d3f0/d520), 17034 (FUN_101c7be0),
+    //      57656-57699 (FUN_10060150/1a0), 233596-233660 (FUN_101c7b60/ba0/be0)
+    void MuteAllSoundsForModule(uint32_t moduleHandle);
+    void UnMuteAllSoundsForModule(uint32_t moduleHandle);
+    void StopAllWavesForModule(uint32_t moduleHandle);
+    void DeleteAllSounds();
 
     // RE-029: Binary FileChunk registry (RuntimeHandleType::FileChunk, FileChunk.nCPPID)
     // SRC: ChromeEngine2.c:75550-75856, docs/re/RE-029-save-load-and-quicksave.md §3.3, §4.1-4.2
@@ -1175,17 +1224,23 @@ public:
     bool RegisterControlObjectOdeNatives(void* controlObjectClass, std::string& outError);
 
     // Global audio & collision flags (RE-027)
-    int32_t audioApi_ = 0;
-    int32_t audioMixFreq_ = 44100;
-    int32_t audioChannels_ = 32;
+    // SRC: ChromeEngine2.c:235300-235318 (FUN_101ca140: channels=8, mixFreq=0x5622=22050, API=3 DS3D, ExtraSounds01=0),
+    //      229967-229968 (FUN_101c1950: +0x20=2000.0f, +0x24=10000.0f)
+    int32_t audioApi_ = 3;
+    int32_t audioMixFreq_ = 22050;
+    int32_t audioChannels_ = 8;
     bool audioUseEax_ = false;
-    bool audioExtraSounds01_ = true;
+    bool audioExtraSounds01_ = false;
+    int32_t appliedAudioApi_ = 3;
+    int32_t appliedAudioMixFreq_ = 22050;
+    int32_t appliedAudioChannels_ = 8;
+    bool appliedAudioUseEax_ = false;
     // SRC: ChromeEngine2.c:235586-235613 (FUN_101ca670/6a0/6d0: slider scale 0..10)
     int32_t audioFxVolume_ = 10;
     int32_t audioWaveVolume_ = 10;
     int32_t audioCdVolume_ = 7;
-    float defaultSoundMinDist_ = 100.0f;
-    float defaultSoundMaxDist_ = 2000.0f;
+    float defaultSoundMinDist_ = 2000.0f;
+    float defaultSoundMaxDist_ = 10000.0f;
     bool terrainBlocksMove_ = true;
     bool objectsBlockMove_ = true;
     bool treesBlockMove_ = true;

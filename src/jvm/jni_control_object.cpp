@@ -963,7 +963,8 @@ void JNICALL JniCoSetPhysicsType(JNIEnv*, jobject thiz, jint v) {
         co->physicsActive = (v != 0);
         if (v == 4) {
             co->maxFallSpeed[1] = -1000.0f;
-        } else if (v == 5) {
+        } else if (v == 5 || v == 9) {
+            // SRC: ChromeEngine2.c:112687 (FUN_100f5d00), 113469 (FUN_100f7550: +0x58=0xf149f2ca=-1e30f)
             co->maxFallSpeed[1] = -1e30f;
         }
         b->SetupControlObjectOdePhysics(*co, v);
@@ -978,18 +979,7 @@ void JNICALL JniCoSetPhysicsActiveB(JNIEnv*, jobject thiz, jboolean v) {
     // SRC: ChromeEngine2.c:56549-56569 (FUN_1005a9f0: updates +0x1ec & CODEGravityWalk DisableUntilInputImpulse/EnableAfterInputImpulse)
     RuntimeJniBridge* b = nullptr;
     if (auto* co = ResolveThisCO(thiz, b)) {
-        if (co->physicsType != 0) {
-            co->physicsActive = (v == JNI_TRUE);
-            if (co->physicsType == 9) {
-                if (auto* mod = b->ResolveOwnerModule(co); mod && mod->odeWorld) {
-                    if (auto* gw = mod->odeWorld->FindGravityWalkForObject(co->handleId)) {
-                        gw->SetControlObjectPhysicsActive(co->physicsActive);
-                    }
-                }
-            }
-        } else if (v != JNI_TRUE) {
-            co->physicsActive = false;
-        }
+        b->SetControlObjectPhysicsActiveInternal(*co, v == JNI_TRUE);
     }
 }
 void JNICALL JniCoSetPhysicsActiveF(JNIEnv*, jobject thiz, jfloat v) {
@@ -1147,9 +1137,18 @@ jobject JNICALL JniCoGetFallSpeed(JNIEnv*, jobject thiz) {
     return b ? static_cast<jobject>(b->CreateJavaVector(0.0f, 0.0f, 0.0f)) : nullptr;
 }
 void JNICALL JniCoSetMaxFallSpeed(JNIEnv*, jobject thiz, jobject vObj) {
-    // SRC: ChromeEngine2.c:113153 (FUN_100f6a60: +0x24..+0x2c)
+    // SRC: ChromeEngine2.c:113153 (FUN_100f6a60: +0x24..+0x2c), 113858-113863 (FUN_100f8da0: CODEGravityWalk +0x54..+0x5c)
     RuntimeJniBridge* b = nullptr;
-    if (auto* co = ResolveThisCO(thiz, b); co && vObj) b->ReadJavaVector(vObj, co->maxFallSpeed);
+    if (auto* co = ResolveThisCO(thiz, b); co && vObj) {
+        b->ReadJavaVector(vObj, co->maxFallSpeed);
+        if (co->physicsType == 9) {
+            if (auto* mod = b->ResolveOwnerModule(co); mod && mod->odeWorld) {
+                if (auto* gw = mod->odeWorld->FindGravityWalkForObject(co->handleId)) {
+                    gw->SetMaxFallSpeedChrome(co->maxFallSpeed);
+                }
+            }
+        }
+    }
 }
 void JNICALL JniCoJump(JNIEnv*, jobject thiz, jobject vObj) {
     // SRC: ChromeEngine2.c:113880-113890 (FUN_100f8de0: pure jump vector + EnableAfterInputImpulse + forceAirFlag=1)
@@ -2002,6 +2001,22 @@ jobjectArray JNICALL JniCoStubCoArray(JNIEnv* env, jobject) {
 
 } // namespace
 
+void RuntimeJniBridge::SetControlObjectPhysicsActiveInternal(RuntimeControlObject& co, bool active) {
+    // SRC: ChromeEngine2.c:56549-56569 (FUN_1005a9f0: updates +0x1ec & CODEGravityWalk DisableUntilInputImpulse/EnableAfterInputImpulse)
+    if (co.physicsType != 0) {
+        co.physicsActive = active;
+        if (co.physicsType == 9) {
+            if (auto* mod = ResolveOwnerModule(&co); mod && mod->odeWorld) {
+                if (auto* gw = mod->odeWorld->FindGravityWalkForObject(co.handleId)) {
+                    gw->SetControlObjectPhysicsActive(co.physicsActive);
+                }
+            }
+        }
+    } else if (!active) {
+        co.physicsActive = false;
+    }
+}
+
 bool RuntimeJniBridge::RegisterControlObjectNatives(std::string& outError) {
     // SRC: JavaChromeEngine/ControlObject.java:1-2070 (RE-024 section 4.3)
     JNIEnv* env = static_cast<JNIEnv*>(env_);
@@ -2211,6 +2226,8 @@ void RuntimeJniBridge::SyncControlObjectCollision(RuntimeControlObject& co) {
     inst.enabled = co.activeOnModule && !co.deletedInEngine && ((co.flags & 0x0001u) != 0u);
     inst.blocks_trace = ((co.flags & 0x0008u) != 0u);
     inst.blocks_move = ((co.flags & 0x0020u) != 0u);
+    // SRC: ChromeEngine2.c:177992, 19300, JavaChromeEngine/Enums/EFlags.java:63 (_FXPARTICLE_COLLISION = 0x2000)
+    inst.blocks_fx_particle = ((co.flags & 0x2000u) != 0u);
 
     // Sync world transform into RuntimeCollisionWorld so moved dynamic objects (dropped items, doors, etc.)
     // collide and trace at their live world position (SRC: ChromeEngine2.c:56386-56400 FUN_1005a1e0).

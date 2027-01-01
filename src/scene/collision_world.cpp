@@ -268,7 +268,8 @@ bool RuntimeCollisionWorld::AddInstance(uint32_t objectId,
                                         uint32_t meshIndex,
                                         const float worldMatrix[16],
                                         bool blocksMove,
-                                        bool blocksTrace) {
+                                        bool blocksTrace,
+                                        bool blocksFxParticle) {
     if (meshIndex >= meshes.size() || !worldMatrix) {
         return false;
     }
@@ -285,6 +286,7 @@ bool RuntimeCollisionWorld::AddInstance(uint32_t objectId,
     inst.is_tree = isTree;
     inst.blocks_move = blocksMove;
     inst.blocks_trace = blocksTrace;
+    inst.blocks_fx_particle = isTree ? true : blocksFxParticle;
     inst.collision_mesh_index = meshIndex;
     std::memcpy(inst.world_matrix, worldMatrix, sizeof(inst.world_matrix));
 
@@ -459,7 +461,9 @@ void RuntimeCollisionWorld::CollectTrianglesInAabb(const Vec3& minPt,
                                                    uint32_t excludeObjectId,
                                                    bool includeObjects,
                                                    bool includeTrees,
-                                                   const ElementMatrixProvider& elemMatProvider) const {
+                                                   const ElementMatrixProvider& elemMatProvider,
+                                                   uint32_t onlyObjectId,
+                                                   int32_t onlyInstanceIndex) const {
     if (instances.empty()) {
         return;
     }
@@ -475,8 +479,19 @@ void RuntimeCollisionWorld::CollectTrianglesInAabb(const Vec3& minPt,
 
     for (uint32_t instIdx : candidates) {
         const auto& inst = instances[instIdx];
-        if (!inst.enabled || !inst.blocks_move) {
-            continue;
+        // SRC: ChromeEngine2.c:189186-189205 (FUN_1017eb30: attached CFXTraceClipObject clips solely against attachObj)
+        if (onlyInstanceIndex >= 0) {
+            if (!inst.enabled || static_cast<int32_t>(instIdx) != onlyInstanceIndex) {
+                continue;
+            }
+        } else if (onlyObjectId != 0u) {
+            if (!inst.enabled || inst.is_tree || inst.object_id != onlyObjectId) {
+                continue;
+            }
+        } else {
+            if (!inst.enabled || !inst.blocks_move) {
+                continue;
+            }
         }
         // SRC: ChromeEngine2.c:211386-211465 (OBJCOL_FLAG_NOOBJECTS 0x2000, OBJCOL_FLAG_NOTREES 0x4000)
         if (inst.is_tree && !includeTrees) {
@@ -679,7 +694,9 @@ bool RuntimeCollisionWorld::Raycast(const Vec3& start,
                                     RaycastTargetFilter targetFilter,
                                     int16_t* outSurfaceId,
                                     uint16_t* outSurfaceFlags,
-                                    const std::function<bool(uint32_t objectId)>& objectFilter) const {
+                                    const std::function<bool(uint32_t objectId)>& objectFilter,
+                                    bool requireFxParticleCollision,
+                                    int32_t* outInstanceIndex) const {
     if (instances.empty()) {
         return false;
     }
@@ -696,6 +713,7 @@ bool RuntimeCollisionWorld::Raycast(const Vec3& start,
     Vec3 bestHit{};
     Vec3 bestNormal{0.0f, 1.0f, 0.0f};
     uint32_t bestObjId = 0;
+    int32_t bestInstIdx = -1;
     int16_t bestSurfaceId = 0;
     uint16_t bestSurfaceFlags = 0;
 
@@ -705,6 +723,11 @@ bool RuntimeCollisionWorld::Raycast(const Vec3& start,
     for (uint32_t instIdx : candidates) {
         const auto& inst = instances[instIdx];
         if (!inst.enabled || (checkBlocksMove ? !inst.blocks_move : !inst.blocks_trace)) {
+            continue;
+        }
+        // SRC: ChromeEngine2.c:177992 (FUN_1016e180 sets local_128[1] = 0x2000), 19184/19300 (FUN_100105d0 mask 0x2009),
+        //      19409 (FUN_10010ab0 always tests CTrees via FUN_10010980 without 0x2000), JavaChromeEngine/Enums/EFlags.java:63
+        if (requireFxParticleCollision && !inst.is_tree && !inst.blocks_fx_particle) {
             continue;
         }
         // SRC: ChromeEngine2.c:19300-19335 (FUN_100105d0 TraceObjects skips CTrees; FUN_10010980 TraceTrees tests CTrees only)
@@ -802,6 +825,7 @@ bool RuntimeCollisionWorld::Raycast(const Vec3& start,
                         bestHit = Vec3Add(start, Vec3Scale(rayDir, t));
                         bestNormal = wNormal;
                         bestObjId = inst.is_tree ? 0u : inst.object_id;
+                        bestInstIdx = static_cast<int32_t>(instIdx);
                         bestSurfaceId = tri.surface_id;
                         bestSurfaceFlags = tri.material_flags;
                         hitAny = true;
@@ -823,6 +847,9 @@ bool RuntimeCollisionWorld::Raycast(const Vec3& start,
         outT = bestT;
         if (outObjectId) {
             *outObjectId = bestObjId;
+        }
+        if (outInstanceIndex) {
+            *outInstanceIndex = bestInstIdx;
         }
         if (outSurfaceId) {
             *outSurfaceId = bestSurfaceId;

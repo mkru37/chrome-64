@@ -44,6 +44,16 @@ struct DiskMovieFlagsKeyTail {
 };
 static_assert(sizeof(DiskMovieFlagsKeyTail) == 0x04);
 
+// Chunks 0x0050..0x0053 (CKeyFXPos subclasses): tail after DiskMovieKeyBase + key_name + fx_name + element_name
+// SRC: ChromeEngine2.c:214521-215005 (6 FX key ctors), 214713 (FUN_101a79e0), 214871-214884 (FUN_101a8310 CKeyFXPos::Load pass 0)
+struct DiskMovieFxKeyTail {
+    int32_t linked_obj_id; // +0x48: target ControlObject/MeshObject map ID (-1 = none, FUN_101a7d30)
+    float   pos_offset[3]; // +0x5C: local position offset in target/element space
+    float   up_vec[3];     // +0x68: local up/normal vector
+    float   fwd_vec[3];    // +0x74: local forward vector
+};
+static_assert(sizeof(DiskMovieFxKeyTail) == 0x28);
+
 // Chunk 0x0035: object reference bound to track 0x0034 (FUN_101ba900) when by_name == 0
 struct DiskMovieObjectRefById {
     uint8_t  by_name;    // +0x00: == 0
@@ -215,8 +225,11 @@ struct RuntimeMovieVisKey {
     uint32_t    flags_xor = 0; // bit 0 = "Object invisible", bit 2 = shadow flag 0x1000
 };
 
-// SRC: ChromeEngine2.c:218574-218675, 219507-219695 (FUN_101ad830, FUN_101af610..affd0)
-// fx_track_kind: 2=Particles(0x50/57), 3=Beams(0x51/58), 4=LensFlare(0x52/59), 5=Lights(0x54/5B), 6=Decals(0x55/5C), 7=MeshFX(0x53/5A)
+// SRC: ChromeEngine2.c:214265-214280 (FUN_101a7450 CKeyFX::Load), 214521-215005 (6 FX key ctors),
+//      214871-214884 (FUN_101a8310 CKeyFXPos::Load), 215256-215346 (FX key type names),
+//      218574-218675 (FUN_101ad830), 219507-219695 (FUN_101af610..affd0), 180775-180785 (CFXRainManager::StopRain)
+// fx_track_kind: 2=FXSequence(0x50/57,+0x1c), 3=ParticleSystem(0x51/58,+0x34), 4=FXTrace(0x52/59,+0x28),
+//                5=FXRain(0x54/5B,+0x30), 6=FXBlind(0x55/5C,+0x2c), 7=FXFlare(0x53/5A,+0x38)
 struct RuntimeMovieFxKey {
     uint8_t     fx_track_kind = 2;
     uint8_t     version = 0;
@@ -225,6 +238,12 @@ struct RuntimeMovieFxKey {
     uint32_t    flags = 0;
     std::string key_name;
     std::string fx_name;
+    std::string element_name;
+    int32_t     linked_obj_id = -1;
+    float       pos_offset[3] = {0.0f, 0.0f, 0.0f};
+    float       up_vec[3]     = {0.0f, 1.0f, 0.0f};
+    float       fwd_vec[3]    = {0.0f, 0.0f, 1.0f};
+    bool        stop_on_end   = false;
 };
 
 // SRC: ChromeEngine2.c:222549-222635 (FUN_101b5950/FUN_101b5ae0), 221492-221565 (FUN_101b3c30/3e10)
@@ -281,12 +300,17 @@ struct RuntimeMovieCameraSample {
     bool  valid     = false;
 };
 
+// Callback invoked for each 0x167A movie-owned virtual object chunk inside 0x0020 (CMovieManager+0x370)
+// SRC: ChromeEngine2.c:227189-227193 (FUN_101bd940), 225546-225595 (FUN_101ba390 CMovieTrackObject::FindObject)
+using MovieVirtualObjectChunkCallback = std::function<void(size_t payloadStart, size_t payloadEnd)>;
+
 // Parses root chunk 0x0020 (CMovieManager) from a .map buffer.
 bool ParseMovieManagerChunk(const uint8_t* data,
                             size_t start,
                             size_t end,
                             std::vector<RuntimeMovie>& outMovies,
-                            size_t& skippedChunks);
+                            size_t& skippedChunks,
+                            const MovieVirtualObjectChunkCallback& onVirtualObjectChunk = {});
 
 // Precomputes Hermite tangents on all splines of a camera track.
 void ComputeCameraTrackTangents(RuntimeMovieCameraTrack& track);

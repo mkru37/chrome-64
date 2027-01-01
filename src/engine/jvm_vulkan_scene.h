@@ -30,6 +30,9 @@ struct RuntimeModuleGpuScene {
     // SRC: ChromeEngine2.c:291560-291850 (CMaterialMgr::LoadMaterial caches & shares materials)
     std::unordered_map<uint64_t, uint32_t> materialBindingCache;
     std::vector<chrome::renderer::VulkanDrawItem> staticDrawItems;
+    // Terrain horizon draw item (CTerrain::RenderHorizon FUN_1002f160/FUN_1002f1a0; gated by mod.terrainHorizonEnabled)
+    chrome::renderer::VulkanDrawItem horizonDrawItem{};
+    bool hasHorizonDrawItem = false;
 
     // Współdzielona geometria GPU dla nie-skinowanych submeshy per meshAssetId (.3da)
     // SRC: ChromeEngine2.c:289222-289310 (FUN_1021c730: CFile3DAMgr::LoadFile shares CFile3DA across CMesh instances)
@@ -83,10 +86,12 @@ struct RuntimeModuleGpuScene {
         int32_t lastSkinnedSeqId = -2;
         float lastSkinnedMorphAlpha = -1.0f;
         uint32_t lastSkinnedAnimRevision = 0xFFFFFFFFu;
+        uint32_t lastSkinnedMoviePoseRevision = 0xFFFFFFFFu;
         float lastRigidFrame = -1.0f;
         int32_t lastRigidSeqId = -2;
         float lastRigidMorphAlpha = -1.0f;
         uint32_t lastRigidAnimRevision = 0xFFFFFFFFu;
+        uint32_t lastRigidMoviePoseRevision = 0xFFFFFFFFu;
         std::vector<std::array<float, 16>> rigidElementMats;
     };
     std::unordered_map<uint32_t, DynamicMeshGpuEntry> dynamicMeshes;
@@ -227,6 +232,18 @@ private:
                                        const std::filesystem::path& dataDir,
                                        const std::string& levelName,
                                        chrome::renderer::RuntimeVulkanRenderer& vkRenderer);
+    void PopulateAnimatedMaterialBindings(RuntimeModuleGpuScene& scene,
+                                          const std::vector<std::string>& diffuseAnimFrames,
+                                          float diffuseAnimFps,
+                                          bool diffuseRepeatWrap,
+                                          const std::string& detailTex,
+                                          bool detailRepeatWrap,
+                                          const std::string& envTex,
+                                          uint32_t effectiveLmapHandle,
+                                          const std::filesystem::path& dataDir,
+                                          const std::string& levelName,
+                                          chrome::renderer::RuntimeVulkanRenderer& vkRenderer,
+                                          chrome::renderer::VulkanDrawItem& outItem);
     uint32_t UploadImageFileToVulkan(RuntimeModuleGpuScene& scene,
                                      const std::filesystem::path& path,
                                      bool repeat,
@@ -237,6 +254,7 @@ private:
     std::vector<chrome::renderer::VulkanDrawItem> frameDrawItems_;
     std::vector<chrome::renderer::VulkanHudQuad> frameHudQuads_;
     std::vector<chrome::renderer::VulkanHudQuad> framePostOverlayHudQuads_;
+    std::vector<chrome::renderer::VulkanOverlay3DView> framePreHudOverlayViews_;
     std::vector<chrome::renderer::VulkanOverlay3DView> frameOverlayViews_;
     std::vector<chrome::fx::RuntimeFxQuad> frameFxQuads_;
     std::function<void()> pumpEventsCallback_;

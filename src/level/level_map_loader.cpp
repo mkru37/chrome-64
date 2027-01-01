@@ -127,6 +127,60 @@ void ParseTerrainChunk(const uint8_t* data,
     }
 }
 
+void ParseWaterChunk(const uint8_t* data,
+                     size_t start,
+                     size_t end,
+                     RuntimeLevelWater& outWater,
+                     size_t& skippedChunks) {
+    // SRC: ChromeEngine2.c:18725-18729 (ChunkSaveStart(param_1, 0x19) -> CWater), 37690-37758 (FUN_10037390)
+    outWater.present = true;
+    SliceReader reader(data, start, end);
+    while (!reader.AtEnd()) {
+        DiskMapChunkHeader hdr{};
+        size_t payloadStart = 0;
+        size_t payloadEnd = 0;
+        if (!reader.ReadChunkHeader(hdr, payloadStart, payloadEnd)) {
+            break;
+        }
+        SliceReader sub(data, payloadStart, payloadEnd);
+        switch (hdr.id) {
+        case 0x003D:
+        case 0x03ED:
+            break;
+        case 0x0046: {
+            DiskWaterChunk0046Header wh{};
+            if (sub.Read(wh)) {
+                outWater.enabled = (wh.enabled != 0u);
+                std::memcpy(outWater.pos, wh.pos, sizeof(outWater.pos));
+                std::memcpy(outWater.size, wh.size, sizeof(outWater.size));
+                std::memcpy(outWater.wave_params, wh.wave_params, sizeof(outWater.wave_params));
+                sub.ReadStl2(outWater.material_path);
+            }
+            break;
+        }
+        case 0x0068: {
+            DiskWaterChunk0068 uw{};
+            if (sub.Read(uw)) {
+                outWater.has_underwater_params = true;
+                outWater.fov_wave_speed_lr = uw.fov_wave_speed_lr;
+                outWater.fov_wave_speed_tb = uw.fov_wave_speed_tb;
+                outWater.fov_wave_amplitude = uw.fov_wave_amplitude;
+                outWater.underwater_fog_enabled = (uw.underwater_fog_enabled != 0u);
+                std::memcpy(outWater.underwater_fog_color, uw.underwater_fog_color, sizeof(outWater.underwater_fog_color));
+                outWater.underwater_fog_near = uw.underwater_fog_near;
+                outWater.underwater_fog_far = uw.underwater_fog_far;
+                outWater.underwater_sky_visible = (uw.underwater_sky_visible != 0u);
+                std::memcpy(outWater.underwater_color, uw.underwater_color, sizeof(outWater.underwater_color));
+            }
+            break;
+        }
+        default:
+            ++skippedChunks;
+            break;
+        }
+    }
+}
+
 void ParseJavaAttributesV1(const uint8_t* data, size_t start, size_t end, RuntimeMapObject& obj) {
     SliceReader sub(data, start, end);
     while (!sub.AtEnd()) {
@@ -884,9 +938,7 @@ void ParseRootAttributesV2(const uint8_t* data, size_t start, size_t end, Runtim
 void ParseVegetationChunk(const uint8_t* data,
                           size_t start,
                           size_t end,
-                          std::vector<RuntimeTreeType>& outTypes,
-                          std::vector<RuntimeTreeInstance>& outTrees,
-                          size_t& skippedChunks) {
+                          RuntimeLevelMap& outMap) {
     SliceReader reader(data, start, end);
     while (!reader.AtEnd()) {
         DiskMapChunkHeader hdr{};
@@ -896,8 +948,34 @@ void ParseVegetationChunk(const uint8_t* data,
             break;
         }
 
+        // SRC: ChromeEngine2.c:49419-49425 (CTrees::LoadChunk sub-chunk 0x000F: vis_far, param_20dc, lod_scale; vis_near = vis_far)
+        if (hdr.id == 0x000F) {
+            SliceReader sub(data, payloadStart, payloadEnd);
+            DiskTreesVisibilityV1 vis{};
+            if (sub.Read(vis)) {
+                outMap.has_trees_visibility = true;
+                outMap.trees_vis_far = vis.vis_far;
+                outMap.trees_vis_near = vis.vis_far;
+                outMap.trees_lod_scale = vis.lod_scale;
+            }
+            continue;
+        }
+
+        // SRC: ChromeEngine2.c:49456-49464 (CTrees::LoadChunk sub-chunk 0x004F: vis_far, param_20dc, lod_scale, vis_near)
+        if (hdr.id == 0x004F) {
+            SliceReader sub(data, payloadStart, payloadEnd);
+            DiskTreesVisibilityV2 vis{};
+            if (sub.Read(vis)) {
+                outMap.has_trees_visibility = true;
+                outMap.trees_vis_far = vis.vis_far;
+                outMap.trees_vis_near = vis.vis_near;
+                outMap.trees_lod_scale = vis.lod_scale;
+            }
+            continue;
+        }
+
         if (hdr.id != 0x000C) {
-            ++skippedChunks;
+            ++outMap.skipped_chunks_count;
             continue;
         }
 
@@ -931,7 +1009,7 @@ void ParseVegetationChunk(const uint8_t* data,
                 rinst.param_60 = dinst.param_60;
                 rinst.param_64 = dinst.param_64;
                 rinst.flags = dinst.flags;
-                outTrees.push_back(rinst);
+                outMap.trees.push_back(rinst);
             }
             if (!ok) break;
         }
@@ -943,7 +1021,7 @@ void ParseVegetationChunk(const uint8_t* data,
         if (!sub.Read(typeCount) || typeCount < 0 || typeCount > 4096) {
             break;
         }
-        outTypes.reserve(outTypes.size() + static_cast<size_t>(typeCount));
+        outMap.tree_types.reserve(outMap.tree_types.size() + static_cast<size_t>(typeCount));
         for (int32_t t = 0; t < typeCount; ++t) {
             DiskTreeType dtype{};
             if (!sub.Read(dtype)) {
@@ -957,7 +1035,7 @@ void ParseVegetationChunk(const uint8_t* data,
             rtype.path.assign(dtype.path, len);
             rtype.kind = dtype.kind;
             rtype.param_84 = dtype.param_84;
-            outTypes.push_back(std::move(rtype));
+            outMap.tree_types.push_back(std::move(rtype));
         }
     }
 }
@@ -1382,8 +1460,7 @@ bool LoadLevelMapMemory(const uint8_t* data, size_t size, RuntimeLevelMap& outMa
             break;
         case 0x0008:
             outMap.has_vegetation_chunk = true;
-            ParseVegetationChunk(data, payloadStart, payloadEnd,
-                                 outMap.tree_types, outMap.trees, outMap.skipped_chunks_count);
+            ParseVegetationChunk(data, payloadStart, payloadEnd, outMap);
             break;
         case 0x0009:
             ParseSkyChunk(data, payloadStart, payloadEnd, outMap.sky, outMap.skipped_chunks_count);
@@ -1393,8 +1470,24 @@ bool LoadLevelMapMemory(const uint8_t* data, size_t size, RuntimeLevelMap& outMa
             outMap.has_terrain_cache_chunk = true;
             ParseGrassChunk(data, payloadStart, payloadEnd, outMap.grass, outMap.skipped_chunks_count);
             break;
+        case 0x0019:
+            // SRC: ChromeEngine2.c:18725-18729 (ChunkSaveStart(param_1, 0x19) -> CWater::SaveChunk)
+            ParseWaterChunk(data, payloadStart, payloadEnd, outMap.water, outMap.skipped_chunks_count);
+            break;
         case 0x0020:
-            ParseMovieManagerChunk(data, payloadStart, payloadEnd, outMap.movies, outMap.skipped_chunks_count);
+            // SRC: ChromeEngine2.c:227189-227193 (CMovieManager+0x370), 225546-225595 (FUN_101ba390 FindObject)
+            ParseMovieManagerChunk(
+                data,
+                payloadStart,
+                payloadEnd,
+                outMap.movies,
+                outMap.skipped_chunks_count,
+                [&](size_t objStart, size_t objEnd) {
+                    RuntimeMapObject vobj{};
+                    if (ParseObjectChunk(data, objStart, objEnd, vobj, outMap.skipped_chunks_count)) {
+                        outMap.movie_objects.push_back(std::move(vobj));
+                    }
+                });
             break;
         case 0x03E9:
             // SRC: ChromeEngine2.c:79570-80333 (FUN_100a15b0)

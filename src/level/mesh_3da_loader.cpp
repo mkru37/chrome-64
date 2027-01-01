@@ -1278,8 +1278,11 @@ bool BuildFallbackCollisionOctree(const Runtime3daMesh& mesh, Runtime3daCollisio
     };
 
     for (const auto& el : mesh.elements) {
-        // Skip helpers (3) and bones (4) and secondary LODs (_1.._9)
-        if (el.type == 3u || el.type == 4u || IsSecondaryLodElementName(el.name)) {
+        // Skip skinned meshes (2), helpers (3), bones (4), and secondary LODs (_1.._9).
+        // Skinned character meshes (e.g. LSoldier.3da) never have static rest-pose collision octrees in the original engine
+        // (hits use _ELEMENT_BOX / ragdoll; CFXTraceClipObject FUN_10027290 explicitly skips type 2, 3, 4).
+        // SRC: ChromeEngine2.c:28840, 28884-28885 (FUN_10027290: skips element types 2, 3, 4)
+        if (el.type == 2u || el.type == 3u || el.type == 4u || IsSecondaryLodElementName(el.name)) {
             continue;
         }
         for (const auto& surf : el.surfaces) {

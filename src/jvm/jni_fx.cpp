@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstring>
 #include <string>
+#include <unordered_set>
 
 namespace chrome::jvm {
 
@@ -685,8 +686,9 @@ jint JNICALL JniGoExecPS_CSSVVVV(JNIEnv* env, jobject self, jobject co, jstring 
 }
 
 // ExecuteFXTrace* / DeleteFXTrace (9 methods)
+// SRC: ChromeEngine2.c:173095-173168 (FUN_101630c0), 174364-174505, GameObject.java:960-982
 jint ExecuteTraceCommon(JNIEnv* env, jobject self, jobject coObj, jint elemIdx, jstring elemNameStr,
-                        jstring trNameStr, jobject posObj, jobject normObj) {
+                        jstring trNameStr, jobject posObj, jobject normObj, jint projectedBoneElemIdx = -1) {
     auto* b = RuntimeJniBridge::ActiveInstance();
     if (!b) return -1;
     auto* mgr = b->ResolveFxManagerForCaller(coObj ? coObj : self);
@@ -700,8 +702,8 @@ jint ExecuteTraceCommon(JNIEnv* env, jobject self, jobject coObj, jint elemIdx, 
     const std::string elemName = elemNameStr ? JStringToStdString(env, elemNameStr) : std::string();
     const auto dyn = MakeDynResolver(env, coObj ? coObj : self);
 
-    // Resolve owner module's collision world and terrain sampler for CFXTraceProjected / CFXTraceClipped
-    // SRC: ChromeEngine2.c:191100-191300 (FUN_101817d0)
+    // Resolve owner module's collision world and terrain sampler for CFXTraceClipped / CFXTerrainTraceProjected
+    // SRC: ChromeEngine2.c:189150-189400 (FUN_1017eb30), 194183 (FUN_10185590)
     const chrome::scene::RuntimeCollisionWorld* coll = nullptr;
     const chrome::scene::RuntimeTerrainSampler* terr = nullptr;
     if (auto* obj = b->FindObject(b->ReadThisIdFromJava(coObj ? coObj : self))) {
@@ -715,7 +717,7 @@ jint ExecuteTraceCommon(JNIEnv* env, jobject self, jobject coObj, jint elemIdx, 
     }
 
     return mgr->ExecuteFXTrace(JStringToStdString(env, trNameStr), pos, norm,
-                               attachH, elemIdx, elemName, &dyn, coll, terr);
+                               attachH, elemIdx, elemName, &dyn, coll, terr, projectedBoneElemIdx);
 }
 
 jint JNICALL JniGoExecTrace_SVV(JNIEnv* env, jobject self, jstring n, jobject p, jobject d) {
@@ -730,14 +732,15 @@ jint JNICALL JniGoExecTrace_CISVV(JNIEnv* env, jobject self, jobject co, jint ei
 jint JNICALL JniGoExecTrace_CSSVV(JNIEnv* env, jobject self, jobject co, jstring en, jstring n, jobject p, jobject d) {
     return ExecuteTraceCommon(env, self, co, -1, en, n, p, d);
 }
-jint JNICALL JniGoExecTraceProj_CISVV(JNIEnv* env, jobject self, jobject co, jint /*flags*/, jstring n, jobject p, jobject d) {
-    return ExecuteTraceCommon(env, self, co, -1, nullptr, n, p, d);
+// SRC: GameObject.java:973-975, Pawn.java:678, ChromeEngine2.c:173153-173165 (FUN_101630c0), 191797 (FUN_10182560)
+jint JNICALL JniGoExecTraceProj_CISVV(JNIEnv* env, jobject self, jobject co, jint boneElemId, jstring n, jobject p, jobject d) {
+    return ExecuteTraceCommon(env, self, co, boneElemId, nullptr, n, p, d, boneElemId);
 }
-jint JNICALL JniGoExecTraceProj_CIISVV(JNIEnv* env, jobject self, jobject co, jint ei, jint /*flags*/, jstring n, jobject p, jobject d) {
-    return ExecuteTraceCommon(env, self, co, ei, nullptr, n, p, d);
+jint JNICALL JniGoExecTraceProj_CIISVV(JNIEnv* env, jobject self, jobject co, jint ei, jint boneElemId, jstring n, jobject p, jobject d) {
+    return ExecuteTraceCommon(env, self, co, ei, nullptr, n, p, d, boneElemId);
 }
-jint JNICALL JniGoExecTraceProj_CSISVV(JNIEnv* env, jobject self, jobject co, jstring en, jint /*flags*/, jstring n, jobject p, jobject d) {
-    return ExecuteTraceCommon(env, self, co, -1, en, n, p, d);
+jint JNICALL JniGoExecTraceProj_CSISVV(JNIEnv* env, jobject self, jobject co, jstring en, jint boneElemId, jstring n, jobject p, jobject d) {
+    return ExecuteTraceCommon(env, self, co, -1, en, n, p, d, boneElemId);
 }
 jboolean JNICALL JniGoDeleteFXTrace(JNIEnv*, jobject self, jint id) {
     auto* b = RuntimeJniBridge::ActiveInstance();
@@ -1114,15 +1117,179 @@ chrome::fx::RuntimeFxManager* RuntimeJniBridge::EnsureModuleFxManager(RuntimeMod
                                                    chrome::fx::FxObjectTransform& outTr) {
             return ResolveFxAttachmentTransform(objH, elemIdx, elemName, outTr);
         });
-        // Check MeshObject hiddenElements flag (0x40) for CFXTraceProjected visibility
-        // SRC: ChromeEngine2.c:191130 (CFXTraceProjected hides decal when attached element has flag 0x40)
+        // Check ControlObject/MeshObject render visibility and hiddenElements flag (0x40) for CFXTrace* visibility
+        // SRC: ChromeEngine2.c:191128-191139 (FUN_101817d0: non-MeshObject returns 1; MeshObject checks element flag & 0x40),
+        //      ChromeEngine2.c:190101 (CFXTraceClipObject::Render checks FUN_10058c50),
+        //      ChromeEngine2.c:192500 (CFXTraceProjectedObject::Render checks +0x284 renderingEnabled & FUN_10058c50 lastRenderedFrame)
         mod.fxManager->SetElementVisibilityResolver([this](uint32_t objH, int32_t elemIdx) -> bool {
-            const auto* mo = FindMeshObject(objH);
-            if (!mo || mo->deletedInEngine || !mo->renderingEnabled) return false;
-            if (elemIdx >= 0 && static_cast<size_t>(elemIdx) < mo->hiddenElements.size()) {
-                return !mo->hiddenElements[static_cast<size_t>(elemIdx)];
+            if (const auto* mo = FindMeshObject(objH)) {
+                if (mo->deletedInEngine || !mo->renderingEnabled || !IsControlObjectActiveForRender(*mo)) return false;
+                if (elemIdx >= 0 && static_cast<size_t>(elemIdx) < mo->hiddenElements.size()) {
+                    return !mo->hiddenElements[static_cast<size_t>(elemIdx)];
+                }
+                return true;
+            }
+            const auto* co = FindControlObject(objH);
+            return co && !co->deletedInEngine && IsControlObjectActiveForRender(*co);
+        });
+
+        // Resolve live world-space bone skinning matrix M_elemWorld * M_inv_bind for CFXTraceProjectedObject (0xA007)
+        // SRC: ChromeEngine2.c:193430-193480 (FUN_101849e0: FUN_1002a080 * invBind), 30918-30946 (FUN_1002a080)
+        auto computeBoneSkinWorldMat = [this](uint32_t objH, int32_t boneElemIdx, float outSkinWorldMat[16]) -> bool {
+            auto* mo = FindMeshObject(objH);
+            if (!mo || mo->deletedInEngine || mo->meshAssetId == 0 || boneElemIdx < 0) return false;
+            const auto* mesh = GetCached3da(mo->meshAssetId);
+            if (!mesh || static_cast<size_t>(boneElemIdx) >= mesh->elements.size()) return false;
+            float elemWorld[16]{};
+            if (!ComputeMeshElementWorldMatrix(*mo, boneElemIdx, elemWorld)) return false;
+            const auto& el = mesh->elements[static_cast<size_t>(boneElemIdx)];
+            if (el.type == 4u) {
+                const float* a = elemWorld;
+                const float* b = el.local_matrix;
+                for (int col = 0; col < 4; ++col) {
+                    for (int row = 0; row < 4; ++row) {
+                        outSkinWorldMat[col * 4 + row] =
+                            a[0 * 4 + row] * b[col * 4 + 0] +
+                            a[1 * 4 + row] * b[col * 4 + 1] +
+                            a[2 * 4 + row] * b[col * 4 + 2] +
+                            a[3 * 4 + row] * b[col * 4 + 3];
+                    }
+                }
+            } else {
+                std::memcpy(outSkinWorldMat, elemWorld, sizeof(elemWorld));
             }
             return true;
+        };
+        mod.fxManager->SetBoneSkinMatrixResolver(computeBoneSkinWorldMat);
+
+        // Collect LOD0 skinned mesh triangles belonging to boneElemIdx in current world pose for CFXTraceProjectedObject
+        // SRC: ChromeEngine2.c:191797 (FUN_10028e40 bone face bucket), 191840-192135 & 192510 (per-LOD buffer, active LOD only),
+        //      193297-193480 (FUN_10184800/49e0, sentinel 0xFF at 193319/193445), 26755 & 288676 (skip CollisionHull), 287993-288010 (Q15 LBS)
+        mod.fxManager->SetSkinnedMeshCollector([this, computeBoneSkinWorldMat](
+                uint32_t objH, int32_t boneElemIdx,
+                std::vector<chrome::fx::FxSkinnedTriangle>& outTriangles) -> bool {
+            const auto* mo = FindMeshObject(objH);
+            if (!mo || mo->deletedInEngine || mo->meshAssetId == 0 || boneElemIdx < 0 || boneElemIdx > 254) return false;
+            const auto* mesh = GetCached3da(mo->meshAssetId);
+            if (!mesh || static_cast<size_t>(boneElemIdx) >= mesh->elements.size()) return false;
+
+            // Collect LOD0 base names (<base>_0) so lower LOD duplicates (<base>_1..9) are skipped,
+            // matching our Vulkan LOD0 mesh renderer (src/renderer/scene_geometry.cpp:251-280).
+            std::unordered_set<std::string> lod0Bases;
+            for (const auto& elem : mesh->elements) {
+                if (elem.type != 2u || elem.surfaces.empty()) continue;
+                if (elem.name.size() > 2u &&
+                    elem.name[elem.name.size() - 2u] == '_' &&
+                    elem.name.back() == '0') {
+                    lod0Bases.insert(chrome::fx::RuntimeFxRegistry::NormalizeKey(elem.name.substr(0, elem.name.size() - 2u)));
+                }
+            }
+
+            constexpr float kInvQ15 = 1.0f / 32768.0f;
+            std::unordered_map<uint8_t, std::array<float, 16>> boneMats;
+            auto getBoneMat = [&](uint8_t bIdx) -> const float* {
+                if (bIdx == 0xFFu || static_cast<size_t>(bIdx) >= mesh->elements.size()) return nullptr;
+                auto it = boneMats.find(bIdx);
+                if (it == boneMats.end()) {
+                    std::array<float, 16> m{};
+                    if (!computeBoneSkinWorldMat(objH, static_cast<int32_t>(bIdx), m.data())) return nullptr;
+                    it = boneMats.emplace(bIdx, m).first;
+                }
+                return it->second.data();
+            };
+
+            auto buildSkinnedVert = [&](const chrome::level::Runtime3daSurface& surf,
+                                        uint16_t vi,
+                                        chrome::fx::FxSkinnedVertex& outV) -> bool {
+                if (vi >= surf.vertex_count || vi >= surf.skin_vertices.size() ||
+                    static_cast<size_t>(vi) * 3u + 2u >= surf.positions.size()) {
+                    return false;
+                }
+                const float px = surf.positions[static_cast<size_t>(vi) * 3u + 0u];
+                const float py = surf.positions[static_cast<size_t>(vi) * 3u + 1u];
+                const float pz = surf.positions[static_cast<size_t>(vi) * 3u + 2u];
+                outV.restPos[0] = px; outV.restPos[1] = py; outV.restPos[2] = pz;
+
+                const auto& sv = surf.skin_vertices[vi];
+                const uint8_t b0 = sv.bone_indices[0];
+                const uint8_t b1 = sv.bone_indices[1];
+                float w0 = static_cast<float>(sv.weights[0]) * kInvQ15;
+                float w1 = static_cast<float>(sv.weights[1]) * kInvQ15;
+                const float* m0 = getBoneMat(b0);
+                const float* m1 = (w1 > 1e-6f) ? getBoneMat(b1) : nullptr;
+                if (!m0 && !m1) return false;
+
+                if (m0 && !m1) {
+                    w0 = 1.0f; w1 = 0.0f;
+                } else if (!m0 && m1) {
+                    w0 = 0.0f; w1 = 1.0f;
+                } else {
+                    const float sum = w0 + w1;
+                    if (sum > 1e-6f) {
+                        w0 /= sum; w1 /= sum;
+                    } else {
+                        w0 = 1.0f; w1 = 0.0f;
+                    }
+                }
+                outV.boneIdx[0] = m0 ? b0 : 0xFFu;
+                outV.boneIdx[1] = m1 ? b1 : 0xFFu;
+                outV.weight[0] = m0 ? w0 : 0.0f;
+                outV.weight[1] = m1 ? w1 : 0.0f;
+
+                float wx = 0.0f, wy = 0.0f, wz = 0.0f;
+                if (m0 && outV.weight[0] > 1e-6f) {
+                    wx += (m0[0] * px + m0[4] * py + m0[8]  * pz + m0[12]) * outV.weight[0];
+                    wy += (m0[1] * px + m0[5] * py + m0[9]  * pz + m0[13]) * outV.weight[0];
+                    wz += (m0[2] * px + m0[6] * py + m0[10] * pz + m0[14]) * outV.weight[0];
+                }
+                if (m1 && outV.weight[1] > 1e-6f) {
+                    wx += (m1[0] * px + m1[4] * py + m1[8]  * pz + m1[12]) * outV.weight[1];
+                    wy += (m1[1] * px + m1[5] * py + m1[9]  * pz + m1[13]) * outV.weight[1];
+                    wz += (m1[2] * px + m1[6] * py + m1[10] * pz + m1[14]) * outV.weight[1];
+                }
+                outV.worldPos[0] = wx; outV.worldPos[1] = wy; outV.worldPos[2] = wz;
+                return true;
+            };
+
+            const uint8_t targetBone = static_cast<uint8_t>(boneElemIdx);
+            for (size_t ei = 0; ei < mesh->elements.size(); ++ei) {
+                const auto& el = mesh->elements[ei];
+                if (el.type != 2u || el.surfaces.empty()) continue;
+                if (ei < mo->hiddenElements.size() && mo->hiddenElements[ei]) continue;
+                // Skip physics-only CollisionHull elements (ChromeEngine2.c:26755, 288676)
+                const std::string lowerName = chrome::fx::RuntimeFxRegistry::NormalizeKey(el.name);
+                if (lowerName.rfind("collisionhull", 0) == 0) continue;
+                // Skip lower LOD variants (<base>_1..9) when <base>_0 is present (ChromeEngine2.c:192510)
+                if (el.name.size() > 2u &&
+                    el.name[el.name.size() - 2u] == '_' &&
+                    el.name.back() >= '1' && el.name.back() <= '9') {
+                    if (lod0Bases.find(lowerName.substr(0, lowerName.size() - 2u)) != lod0Bases.end()) {
+                        continue;
+                    }
+                }
+                for (const auto& surf : el.surfaces) {
+                    if (surf.skin_vertices.size() < surf.vertex_count || surf.indices.size() < 3u) continue;
+                    for (size_t ii = 0; ii + 2u < surf.indices.size(); ii += 3u) {
+                        const uint16_t i0 = surf.indices[ii + 0u];
+                        const uint16_t i1 = surf.indices[ii + 1u];
+                        const uint16_t i2 = surf.indices[ii + 2u];
+                        if (i0 >= surf.skin_vertices.size() || i1 >= surf.skin_vertices.size() || i2 >= surf.skin_vertices.size()) continue;
+                        auto touchesBone = [&](uint16_t vi) {
+                            const auto& sv = surf.skin_vertices[vi];
+                            return sv.bone_indices[0] == targetBone ||
+                                   (sv.weights[1] > 0u && sv.bone_indices[1] == targetBone);
+                        };
+                        if (!touchesBone(i0) && !touchesBone(i1) && !touchesBone(i2)) continue;
+                        chrome::fx::FxSkinnedTriangle tri{};
+                        if (buildSkinnedVert(surf, i0, tri.v[0]) &&
+                            buildSkinnedVert(surf, i1, tri.v[1]) &&
+                            buildSkinnedVert(surf, i2, tri.v[2])) {
+                            outTriangles.push_back(tri);
+                        }
+                    }
+                }
+            }
+            return !outTriangles.empty();
         });
     }
     return mod.fxManager.get();

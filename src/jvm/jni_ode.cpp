@@ -2304,7 +2304,8 @@ chrome::physics::RuntimeOdeWorld* RuntimeJniBridge::EnsureModuleOdeWorld(Runtime
             if (targetH == 0u) return true;
             if (ownerH != 0u && targetH == ownerH) return false;
             const auto* targetCo = FindControlObject(targetH);
-            if (!targetCo || targetCo->deletedInEngine) return false;
+            // SRC: ChromeEngine2.c:98246 (FUN_1000a610:15050 ODE queries CControlObjectGrid which only holds activeOnModule objects per FUN_100093d0:14292 / FUN_1000aee0:15478 / FUN_10009630:14427-14428)
+            if (!targetCo || targetCo->deletedInEngine || !targetCo->activeOnModule) return false;
             if (targetCo->physicsType == static_cast<int32_t>(OdePhysicsType::Ode) ||
                 targetCo->physicsType == static_cast<int32_t>(OdePhysicsType::OdeGravityWalk)) {
                 return false;
@@ -2391,6 +2392,7 @@ void RuntimeJniBridge::SetupControlObjectOdePhysics(RuntimeControlObject& co, in
                 gw->SetEllipsoidChrome(radius, height, yPos);
             }
             gw->SetControlObjectMass(co.mass);
+            gw->SetMaxFallSpeedChrome(co.maxFallSpeed);
             gw->SetControlObjectForward(co.basisForward);
             gw->SetControlObjectPhysicsActive(co.physicsActive);
         }

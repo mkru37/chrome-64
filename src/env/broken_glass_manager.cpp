@@ -149,9 +149,64 @@ void RuntimeBrokenGlassManager::SubdivideTriangle(const TriWork& tri,
     SubdivideTriangle(t2, maxFragSize, depth + 1, outTris);
 }
 
+void RuntimeBrokenGlassManager::ApplyWorldMatrixToShards(RuntimeGlassInstance& inst,
+                                                         const float worldMatrix[16]) {
+    // SRC: ChromeEngine2.c:156042-156095 (FUN_1013d940 transforms element-local shard verts +0x20 by FUN_1002a080)
+    float minP[3] = {1e30f, 1e30f, 1e30f};
+    float maxP[3] = {-1e30f, -1e30f, -1e30f};
+    for (auto& s : inst.shards) {
+        float wv[3][3]{};
+        for (int vi = 0; vi < 3; ++vi) {
+            TransformPoint(worldMatrix, s.localSrcVerts[vi], wv[vi]);
+        }
+        s.worldPos[0] = (wv[0][0] + wv[1][0] + wv[2][0]) / 3.0f;
+        s.worldPos[1] = (wv[0][1] + wv[1][1] + wv[2][1]) / 3.0f;
+        s.worldPos[2] = (wv[0][2] + wv[1][2] + wv[2][2]) / 3.0f;
+        for (int vi = 0; vi < 3; ++vi) {
+            for (int c = 0; c < 3; ++c) {
+                s.localVerts[vi][c] = wv[vi][c] - s.worldPos[c];
+                minP[c] = std::min(minP[c], wv[vi][c]);
+                maxP[c] = std::max(maxP[c], wv[vi][c]);
+            }
+        }
+        const float e1[3] = {wv[1][0] - wv[0][0], wv[1][1] - wv[0][1], wv[1][2] - wv[0][2]};
+        const float e2[3] = {wv[2][0] - wv[0][0], wv[2][1] - wv[0][1], wv[2][2] - wv[0][2]};
+        s.normal[0] = e1[1] * e2[2] - e1[2] * e2[1];
+        s.normal[1] = e1[2] * e2[0] - e1[0] * e2[2];
+        s.normal[2] = e1[0] * e2[1] - e1[1] * e2[0];
+        const float nLen = std::sqrt(s.normal[0] * s.normal[0] + s.normal[1] * s.normal[1] + s.normal[2] * s.normal[2]);
+        if (nLen > 1e-5f) {
+            s.normal[0] /= nLen; s.normal[1] /= nLen; s.normal[2] /= nLen;
+        } else {
+            s.normal[0] = 0.0f; s.normal[1] = 0.0f; s.normal[2] = 1.0f;
+        }
+    }
+
+    if (!inst.shards.empty()) {
+        for (int c = 0; c < 3; ++c) {
+            inst.centerWorld[c] = 0.5f * (minP[c] + maxP[c]);
+        }
+        inst.boundingRadius = std::max(10.0f, 0.5f * Dist3(minP, maxP));
+    } else if (worldMatrix) {
+        inst.centerWorld[0] = worldMatrix[12];
+        inst.centerWorld[1] = worldMatrix[13];
+        inst.centerWorld[2] = worldMatrix[14];
+    }
+}
+
+void RuntimeBrokenGlassManager::RefreshShardsWorldTransform(RuntimeGlassInstance& inst) {
+    // SRC: ChromeEngine2.c:156042 (FUN_1013d940 -> FUN_1002a080), 156471 (FUN_1013e2f0 -> FUN_1002a080)
+    if (!elemMatrixCb_) return;
+    float elemWorldMat[16]{};
+    if (elemMatrixCb_(inst.meshObjHandle, inst.meshElementIdx, elemWorldMat)) {
+        ApplyWorldMatrixToShards(inst, elemWorldMat);
+    }
+}
+
 void RuntimeBrokenGlassManager::BuildShardsFromMesh(RuntimeGlassInstance& inst,
                                                     const chrome::level::Runtime3daMesh* mesh,
                                                     const float worldMatrix[16]) {
+    // SRC: ChromeEngine2.c:155050-155520 (FUN_1013c440 subdivides element-local mesh triangles into shards)
     inst.shards.clear();
     std::vector<TriWork> rawTris;
 
@@ -170,9 +225,9 @@ void RuntimeBrokenGlassManager::BuildShardsFromMesh(RuntimeGlassInstance& inst,
                     continue;
                 }
                 TriWork tw{};
-                TransformPoint(worldMatrix, &surf.positions[i0 * 3u], tw.v[0]);
-                TransformPoint(worldMatrix, &surf.positions[i1 * 3u], tw.v[1]);
-                TransformPoint(worldMatrix, &surf.positions[i2 * 3u], tw.v[2]);
+                std::memcpy(tw.v[0], &surf.positions[i0 * 3u], sizeof(float) * 3);
+                std::memcpy(tw.v[1], &surf.positions[i1 * 3u], sizeof(float) * 3);
+                std::memcpy(tw.v[2], &surf.positions[i2 * 3u], sizeof(float) * 3);
                 if (hasUv0) {
                     tw.uv[0][0] = surf.uvs[0][i0 * 2u + 0u]; tw.uv[0][1] = surf.uvs[0][i0 * 2u + 1u];
                     tw.uv[1][0] = surf.uvs[0][i1 * 2u + 0u]; tw.uv[1][1] = surf.uvs[0][i1 * 2u + 1u];
@@ -190,47 +245,23 @@ void RuntimeBrokenGlassManager::BuildShardsFromMesh(RuntimeGlassInstance& inst,
         SubdivideTriangle(tw, maxFrag, 0, subTris);
     }
 
-    float minP[3] = {1e30f, 1e30f, 1e30f};
-    float maxP[3] = {-1e30f, -1e30f, -1e30f};
+    inst.shards.reserve(subTris.size());
     for (const auto& tw : subTris) {
         RuntimeGlassShard s{};
         s.vertCount = 3;
-        s.worldPos[0] = (tw.v[0][0] + tw.v[1][0] + tw.v[2][0]) / 3.0f;
-        s.worldPos[1] = (tw.v[0][1] + tw.v[1][1] + tw.v[2][1]) / 3.0f;
-        s.worldPos[2] = (tw.v[0][2] + tw.v[1][2] + tw.v[2][2]) / 3.0f;
         for (int vi = 0; vi < 3; ++vi) {
-            for (int c = 0; c < 3; ++c) {
-                s.localVerts[vi][c] = tw.v[vi][c] - s.worldPos[c];
-                minP[c] = std::min(minP[c], tw.v[vi][c]);
-                maxP[c] = std::max(maxP[c], tw.v[vi][c]);
-            }
+            std::memcpy(s.localSrcVerts[vi], tw.v[vi], sizeof(float) * 3);
             s.uvs[vi][0] = tw.uv[vi][0];
             s.uvs[vi][1] = tw.uv[vi][1];
-        }
-        // Compute face normal
-        const float e1[3] = {tw.v[1][0] - tw.v[0][0], tw.v[1][1] - tw.v[0][1], tw.v[1][2] - tw.v[0][2]};
-        const float e2[3] = {tw.v[2][0] - tw.v[0][0], tw.v[2][1] - tw.v[0][1], tw.v[2][2] - tw.v[0][2]};
-        s.normal[0] = e1[1] * e2[2] - e1[2] * e2[1];
-        s.normal[1] = e1[2] * e2[0] - e1[0] * e2[2];
-        s.normal[2] = e1[0] * e2[1] - e1[1] * e2[0];
-        const float nLen = std::sqrt(s.normal[0] * s.normal[0] + s.normal[1] * s.normal[1] + s.normal[2] * s.normal[2]);
-        if (nLen > 1e-5f) {
-            s.normal[0] /= nLen; s.normal[1] /= nLen; s.normal[2] /= nLen;
-        } else {
-            s.normal[0] = 0.0f; s.normal[1] = 0.0f; s.normal[2] = 1.0f;
         }
         inst.shards.push_back(s);
     }
 
-    if (!inst.shards.empty()) {
-        for (int c = 0; c < 3; ++c) {
-            inst.centerWorld[c] = 0.5f * (minP[c] + maxP[c]);
-        }
-        inst.boundingRadius = std::max(10.0f, 0.5f * Dist3(minP, maxP));
-    } else if (worldMatrix) {
-        inst.centerWorld[0] = worldMatrix[12];
-        inst.centerWorld[1] = worldMatrix[13];
-        inst.centerWorld[2] = worldMatrix[14];
+    float elemWorldMat[16]{};
+    if (elemMatrixCb_ && elemMatrixCb_(inst.meshObjHandle, inst.meshElementIdx, elemWorldMat)) {
+        ApplyWorldMatrixToShards(inst, elemWorldMat);
+    } else {
+        ApplyWorldMatrixToShards(inst, worldMatrix);
     }
 }
 
@@ -264,14 +295,22 @@ size_t RuntimeBrokenGlassManager::AutoRegisterGlassElements(uint32_t meshObjHand
                                                             const chrome::level::Runtime3daMesh& mesh,
                                                             const std::filesystem::path& dataDir,
                                                             const float worldMatrix[16]) {
-    // SRC: ChromeEngine2.c:60430-60495 (FUN_1007b2a0: surfaceType == 4 GLASS -> age=5.0f, maxFrag=60.0f; no name heuristic)
+    // SRC: ChromeEngine2.c:60428-60495 (FUN_1007b2a0: *(short*)(mat + 0x152) == 4 SRF_GLASS -> age=5.0f, maxFrag=60.0f)
     const std::filesystem::path matsDir = dataDir / "materials";
+    const bool hasCachedSurfaceIds = (mesh.material_surface_ids.size() == mesh.materials.size());
     size_t count = 0;
     for (size_t ei = 0; ei < mesh.elements.size(); ++ei) {
         const auto& elem = mesh.elements[ei];
         bool isGlass = false;
         for (const auto& surf : elem.surfaces) {
             if (surf.material_index >= mesh.materials.size()) continue;
+            if (hasCachedSurfaceIds) {
+                if (mesh.material_surface_ids[surf.material_index] == 4) {
+                    isGlass = true;
+                    break;
+                }
+                continue;
+            }
             const std::string& matName = mesh.materials[surf.material_index];
             if (!dataDir.empty()) {
                 const auto matPath = chrome::renderer::ResolveChromeMaterialPath(matName, dataDir);
@@ -333,6 +372,9 @@ void RuntimeBrokenGlassManager::TriggerBreak(RuntimeGlassInstance& inst,
     if (inst.state != GlassState::Intact) {
         return;
     }
+    // Transform local shard vertices by current element world matrix before shattering
+    // SRC: ChromeEngine2.c:156042-156095 (FUN_1013d940 -> FUN_1002a080)
+    RefreshShardsWorldTransform(inst);
     inst.state = GlassState::Shattering;
     inst.elapsedBrokenSec = 0.0f;
 
@@ -437,19 +479,23 @@ bool RuntimeBrokenGlassManager::ShotABulletToElement(uint32_t meshObjHandle,
                                                      const float hitDir[3],
                                                      float velocity,
                                                      float radius) {
+    // SRC: ChromeEngine2.c:156037 (FUN_1013d940), JavaChromeGame/Inventory/Objects/Weapons/Weapon.java:986-990
     auto* inst = FindGlassByElementMutable(meshObjHandle, elemIdx);
-    if (!inst) return false;
+    if (!inst || inst->state != GlassState::Intact) return false;
     TriggerBreak(*inst, hitPos, hitDir, velocity, radius, true);
     return true;
 }
 
-int32_t RuntimeBrokenGlassManager::CauseAnExplosion(uint32_t meshObjHandle,
+int32_t RuntimeBrokenGlassManager::CauseAnExplosion(uint32_t /*meshObjHandle*/,
                                                     const float center[3],
                                                     float velocity,
                                                     float radius) {
+    // SRC: ChromeEngine2.c:156397-156515 (FUN_1013e2f0 iterates all glasses in module CFXBrokenGlassManager),
+    //      JavaChromeEngine/MeshObject.java:1646-1656, JavaChromeGame/ChromeActor.java:595
     int32_t brokenCount = 0;
     for (auto& inst : instances_) {
-        if (inst.meshObjHandle != meshObjHandle || inst.state != GlassState::Intact) continue;
+        if (inst.state != GlassState::Intact) continue;
+        RefreshShardsWorldTransform(inst);
         const float dist = Dist3(inst.centerWorld, center);
         if (dist <= radius + inst.boundingRadius) {
             TriggerBreak(inst, center, nullptr, velocity, radius, false);
@@ -592,7 +638,7 @@ void RuntimeBrokenGlassManager::CaptureSaveState(int32_t& outNextGlassId,
 void RuntimeBrokenGlassManager::RestoreSaveState(int32_t savedNextGlassId,
                                                  const std::vector<RuntimeGlassSaveRecord>& records) {
     // SRC: ChromeEngine2.c:157464-157750 (FUN_10140470: CFXBrokenGlassManager load + element hidden/collision sync)
-    if (savedNextGlassId > 0) {
+    if (savedNextGlassId > nextGlassId_) {
         nextGlassId_ = savedNextGlassId;
     }
 

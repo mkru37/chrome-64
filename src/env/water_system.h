@@ -1,6 +1,7 @@
 #pragma once
 
 #include "env/env_types.h"
+#include "level/level_map_loader.h"
 #include "renderer/vulkan_types.h"
 
 #include <cstdint>
@@ -35,6 +36,11 @@ public:
                    float waterLevel,
                    const std::filesystem::path& dataDir);
 
+    // Populates CWater state from parsed .map chunk 0x0019 (sub-chunks 0x0046 & 0x0068)
+    // SRC: ChromeEngine2.c:18725-18729, 37690-37758 (FUN_10037390)
+    bool LoadFromLevelMap(const chrome::level::RuntimeLevelWater& mapWater,
+                          const std::filesystem::path& dataDir);
+
     void SetWaterLevel(float level) { state_.waterLevel = level; }
     float GetWaterLevel() const { return state_.waterLevel; }
 
@@ -55,15 +61,17 @@ public:
     // SRC: ChromeEngine2.c:38456-38464, 38610-38625, 38810-38960
     WaterCameraEval EvaluateCamera(float camY, float elapsedTimeSec);
 
-    // Builds subdivided water surface mesh at Y = waterLevel with animated noise UV0 and border UV1
-    // SRC: Original/Data/materials/Templates/_Water.mtt:1-447
+    // Builds subdivided water surface mesh at Y = waterLevel + 8 outer ocean quads out to +-outerExtent
+    // SRC: Original/Data/materials/Templates/_Water.mtt:421-445, ChromeEngine2.c:38000-38025 (FUN_10037d20),
+    //      ChromeEngine2.dll:0x10038A53-0x10038B85 & 0x102A0A04 (outer extent = 1000000.0f)
     void BuildWaterSurfaceMesh(float minX,
                                float maxX,
                                float minZ,
                                float maxZ,
                                float timeSec,
                                std::vector<chrome::renderer::GpuVertex3D>& outVerts,
-                               std::vector<uint32_t>& outIndices) const;
+                               std::vector<uint32_t>& outIndices,
+                               float outerExtent = 1000000.0f) const;
 
     const RuntimeWaterState& State() const { return state_; }
     RuntimeWaterState& MutableState() { return state_; }

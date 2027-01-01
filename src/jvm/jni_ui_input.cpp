@@ -2608,9 +2608,20 @@ chrome::renderer::HudAnchorX ResolveSpriteAnchor(const RuntimeSprite& spr,
         return chrome::renderer::ClassifyHudHorizontalAnchor(nx0, nx1);
     }
     // Top-level leaf sprite: anchor left-margin text/hint boxes (HintManager.m_cText / m_cTextBkg)
-    // while keeping 9-slice 3D trigger frames (ActiveTriggerFrames), CursorChrome, and Crosshair centered.
+    // and right-margin right-aligned text-only notifications (HUDConsole.aSprites[i]),
+    // while keeping 9-slice 3D trigger frames (ActiveTriggerFrames), CursorChrome/UICursor,
+    // HitIndicators, and Crosshair centered.
+    // SRC: JavaChromeGame/Hint/HintManager.java:332-338,
+    //      JavaChromeGame/HUD/HUDConsole.java:24-25,50-51,62-77,139-145,
+    //      JavaChromeEngine/Menu/ESpriteText.java:8,
+    //      JavaChromeEngine/Menu/Cursor.java:75-86, JavaChromeEngine/MenuNew/UICursor.java:39-51
     if (!spr.frameMode && nx0 >= 0.0f && nx0 < 0.03f && nx1 > 0.08f && nx1 < 0.60f) {
         return chrome::renderer::HudAnchorX::Left;
+    }
+    if (!spr.frameMode && spr.activeTextureId == 0 && spr.backgroundPath.empty() &&
+        (spr.textPosFlags & kSpriteTextHorizRight) != 0 &&
+        nx0 > 0.40f && nx1 > 0.85f && nx1 <= 1.01f) {
+        return chrome::renderer::HudAnchorX::Right;
     }
     return chrome::renderer::HudAnchorX::Center;
 }
@@ -2993,6 +3004,7 @@ void RuntimeJniBridge::CollectModuleSpritesToHudQuads(
     }
 
     const float virtW = static_cast<float>(std::max(1, gameState_.screenWidth));
+    const float virtH = static_cast<float>(std::max(1, gameState_.screenHeight));
 
     std::function<void(uint32_t, chrome::renderer::HudAnchorX)> collectRecursive =
         [&](uint32_t sprH, chrome::renderer::HudAnchorX inheritedAnchor) {
@@ -3008,8 +3020,10 @@ void RuntimeJniBridge::CollectModuleSpritesToHudQuads(
 
         const auto subtreeAnchor = ResolveSpriteAnchor(*spr, virtW, inheritedAnchor);
         // Full-width sprites (e.g. ID_BACKGROUND_LEFT inside ID_BACKGROUND_TOP) stay centered so
-        // BuildHud2DBatches extends them cleanly across the full swapchain width.
+        // BuildHud2DBatches extends/covers them cleanly across the full swapchain width.
         const bool isFullWidthQuad = (x <= 1.0f && (x + w) >= virtW - 1.0f);
+        const bool isFullHeightQuad = (y <= 1.0f && (y + h) >= virtH - 1.0f);
+        const bool isFullscreenQuad = isFullWidthQuad && isFullHeightQuad;
         const auto anchorX = isFullWidthQuad ? chrome::renderer::HudAnchorX::Center : subtreeAnchor;
 
         // 1. Optional background quad (SetBackground)
@@ -3030,6 +3044,13 @@ void RuntimeJniBridge::CollectModuleSpritesToHudQuads(
             bg.a = spr->backgroundAlpha * spr->alpha;
             bg.material_binding = spr->backgroundMaterialBinding;
             bg.anchor_x = anchorX;
+            if (isFullscreenQuad && anchorX == chrome::renderer::HudAnchorX::Center) {
+                // SRC: Data/Menu/ChromeMenuBackground.scr:380-393, Data/Menu/ChromeLoadingScreen.scr:21-34
+                bg.fullscreen_mode = chrome::renderer::ClassifyHudFullscreenMode(
+                    static_cast<float>(spr->backgroundWidth),
+                    static_cast<float>(spr->backgroundHeight),
+                    false);
+            }
             outQuads.push_back(bg);
         }
 
@@ -3125,6 +3146,35 @@ void RuntimeJniBridge::CollectModuleSpritesToHudQuads(
                     q.pivot_y = y + h * 0.5f;
                 }
                 ApplyBlendingToQuad(*spr, q);
+                const bool isBottomEdgeProgressBar =
+                    spr->parentHandle == 0 && spr->children.empty() && !spr->frameMode &&
+                    spr->text.empty() && !q.has_mask && std::fabs(q.angle_rad) <= 1e-4f &&
+                    chrome::renderer::IsBottomEdgeProgressBarRect(x, y, w, h, virtW, virtH);
+                if (isBottomEdgeProgressBar) {
+                    // Bottom-edge loading progress bar (ChromeMenuModule.cProgressBar: pos=(0, H-8),
+                    // size=(fPercent*W, 8)) sweeps proportionally from 0 to swapW on any aspect ratio
+                    // instead of jumping between Center/Left/Center as w crosses 0.08..0.60 of virtW.
+                    // SRC: JavaChromeGame/ChromeMenuModule.java:73-77,198-210,227-235,420-428,
+                    //      ChromeEngine2.c:242603-242628 (FUN_101d4660: CLoadingProgress OnLoadingProgress)
+                    q.anchor_x = chrome::renderer::HudAnchorX::Left;
+                    q.fullscreen_mode = chrome::renderer::HudFullscreenMode::StretchFullWidth;
+                } else if (isFullscreenQuad && anchorX == chrome::renderer::HudAnchorX::Center &&
+                    !q.has_mask && std::fabs(q.angle_rad) <= 1e-4f &&
+                    !q.additive_blend && !q.additive_one_one && !q.multiply_blend) {
+                    // Classify 4:3 fullscreen artwork (e.g. ID_BLACKNESS Background_univ.png, ChromeLoadingScreen
+                    // Background_loading.png) for aspect-preserving top-aligned edge-to-edge cover fill, while
+                    // keeping AVI video 4:3 pillarboxed and uniform tints / 2:1 splash logos / 1:1 binoculars edge-extended.
+                    // SRC: ChromeEngine2.c:238867-238930 (FUN_101cf1c0), Data/Menu/ChromeMenuBackground.scr:350-393,
+                    //      Data/Menu/ChromeLoadingScreen.scr:21-34, JavaChromeGame/Menu/Intro/MovieModule.java:49-107,
+                    //      JavaChromeGame/HUD/HUDCompNiunia.java:400-423, JavaChromeGame/HUD/HUDBinoculars.java:18-28
+                    const auto* aviState = FindSpriteAviState(sprH);
+                    const bool isAvi = (aviState != nullptr && aviState->playing);
+                    const float texW = (tex && tex->width > 0) ? static_cast<float>(tex->width) : 0.0f;
+                    const float texH = (tex && tex->height > 0) ? static_cast<float>(tex->height) : 0.0f;
+                    const float sampledW = std::fabs(u1 - u0) * texW;
+                    const float sampledH = std::fabs(v1 - v0) * texH;
+                    q.fullscreen_mode = chrome::renderer::ClassifyHudFullscreenMode(sampledW, sampledH, isAvi);
+                }
                 outQuads.push_back(q);
             }
         }

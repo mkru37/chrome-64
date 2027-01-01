@@ -812,6 +812,8 @@ bool RuntimeJniBridge::SyncAndLoadMeshFromJavaField(RuntimeMeshObject& mo) {
             siblingScr.replace_extension(".scr");
             LoadMeshAnimSeqFile(mo, siblingScr.string());
         }
+        // SRC: ChromeEngine2.c:60428-60501 (FUN_1007b2a0 called from CMeshObject::LoadMesh FUN_1007b390)
+        RegisterMeshBrokenGlass(mo);
     }
     return true;
 }
@@ -904,12 +906,21 @@ bool RuntimeJniBridge::DestroyJavaObject(uint32_t handle) {
             mod->disabledTimeHandlers.clear();
             mod->spriteIds.clear();
             mod->spriteMgr.rootSprites.clear();
+            // Destroy movie-owned virtual objects (0x167A, CMovieManager+0x370)
+            // SRC: ChromeEngine2.c:227189-227193 (FUN_101bd940 CMovieManager::~CMovieManager)
+            for (uint32_t vh : mod->movieVirtualObjectIds) {
+                handles_.Free(vh);
+                ownedObjects_.erase(vh);
+            }
+            mod->movieVirtualObjectIds.clear();
             mod->odeWorld.reset();
             mod->fxManager.reset();
             mod->pathMap = chrome::nav::RuntimePathMap{};
             mod->collisionWorld.Clear();
             mod->active = false;
         }
+        // SRC: ChromeEngine2.c:17034 (CModule::~CModule -> FUN_101c7be0 stops waves owned by destroyed module)
+        StopAllWavesForModule(handle);
         auto& activeList = gameState_.activeModuleHandles;
         activeList.erase(std::remove(activeList.begin(), activeList.end(), handle), activeList.end());
         if (callbacks_.onModuleDestroyed) {
@@ -1079,6 +1090,32 @@ void RuntimeJniBridge::AcquireObjectModule(uint32_t sourceHandle, uint32_t targe
             }
         }
     }
+}
+
+bool RuntimeJniBridge::IsControlObjectActiveForRender(const RuntimeControlObject& co) const {
+    // SRC: ChromeEngine2.c:20452-20469 (FUN_1001abe0 CLevel::Render queries CControlObjectGrid FUN_1000a940/FUN_1000abf0
+    //      which only contains activeOnModule objects per FUN_100093d0:14292 / FUN_1000aee0:15478),
+    //      ChromeEngine2.c:81415-81436 (FUN_100a4db0 DeactivateOnModule/DeactivateOnModuleAlways -> FUN_10009630:14427-14428),
+    //      ChromeEngine2.c:55321-55333 (FUN_10058c70 renders attached non-grid children piVar1[0x92]==0 under an active ancestor),
+    //      JavaChromeGame/Destroyable.java:328-330 (DeleteAttachedFXes + DetachFromParentAndKeepWorldPos + DeactivateOnModuleAlways hides exploded barrels)
+    if (co.deletedInEngine) {
+        return false;
+    }
+    if (co.activeOnModule) {
+        return true;
+    }
+    uint32_t parentH = co.parentHandle;
+    for (int depth = 0; parentH != 0u && depth < 64; ++depth) {
+        const auto* parent = FindControlObject(parentH);
+        if (!parent || parent->deletedInEngine) {
+            return false;
+        }
+        if (parent->activeOnModule) {
+            return true;
+        }
+        parentH = parent->parentHandle;
+    }
+    return false;
 }
 
 bool RuntimeJniBridge::InvokeGamePreInitialize(uint32_t gameHandle, const std::vector<std::string>& args) {

@@ -644,8 +644,16 @@ def build_scene3d_frag() -> list[int]:
 
     # Decode packed mp_z = is_terrain (bit 0) | (tmu0_planar_texgen << 1) (bit 1)
     # | (detail_planar_texgen << 2) (bit 2) | (dual_uv_scale_mode << 3) (bit 3)
-    # SRC: ChromeEngine2.c:295053-295092 (TexGen), 321318-321341 (FUN_10243340 case 1: planar = worldPos.xz),
-    #      322469-322590 (FUN_102454d0 SetTexMod per TMU), Data/materials/Templates/_PowierzchniaPozioma.mtt:18-29
+    # | (detail_uses_uv0 << 4) (bit 4: Stream() TexCoord maps detail TMU to SS_TEXCOORD0)
+    # | (tmu0_uses_uv1 << 5) (bit 5: Stream() TexCoord maps TMU0 to SS_TEXCOORD1)
+    # | (fog_mode << 6) (bits 6..7: 0=Normal, 1=NoFog, 2=BlackFog) | (is_opaque_alpha << 8) (bit 8)
+    # SRC: ChromeEngine2.c:293655-293669 (FUN_10226b30 s_TexCoord), 295632-295652 (FUN_102285a0),
+    #      295053-295092 (TexGen), 321318-321341 (FUN_10243340 case 1),
+    #      322469-322745 (FUN_102454d0/FUN_102457c0 CalcTexMods), Data/materials/Templates/_PowierzchniaPozioma.mtt:18-29,
+    #      Data/Materials/Templates/_Pulsowanie.mtt:13, Data/Materials/Templates/_Tex3_Rotate_NoLightmaps.mtt:11-52
+    c_i3 = b.const_i32(3)
+    c_i6 = b.const_i32(6)
+    c_i32 = b.const_i32(32)
     mp_z_i = b.emit_res(OP_CONVERT_F_TO_S, b.t_i32, b.emit_res(OP_FADD, b.t_f32, mp_z, c_f05))
     cond_terr = b.emit_res(OP_INOT_EQUAL, b.t_bool, b.emit_res(OP_BITWISE_AND, b.t_i32, mp_z_i, b.c_i1), b.c_i0)
     use_tmu0_planar = b.emit_res(OP_INOT_EQUAL, b.t_bool, b.emit_res(OP_BITWISE_AND, b.t_i32, mp_z_i, b.c_i2), b.c_i0)
@@ -654,10 +662,25 @@ def build_scene3d_frag() -> list[int]:
     use_detail_planar2 = b.emit_res(OP_COMPOSITE_CONSTRUCT, t_bvec2, use_detail_planar, use_detail_planar)
     use_dual_uv_scale = b.emit_res(OP_INOT_EQUAL, b.t_bool, b.emit_res(OP_BITWISE_AND, b.t_i32, mp_z_i, b.c_i8), b.c_i0)
     use_dual_uv_scale2 = b.emit_res(OP_COMPOSITE_CONSTRUCT, t_bvec2, use_dual_uv_scale, use_dual_uv_scale)
+    use_detail_uv0 = b.emit_res(OP_INOT_EQUAL, b.t_bool, b.emit_res(OP_BITWISE_AND, b.t_i32, mp_z_i, c_i16), b.c_i0)
+    use_detail_uv0_2 = b.emit_res(OP_COMPOSITE_CONSTRUCT, t_bvec2, use_detail_uv0, use_detail_uv0)
+    use_tmu0_uv1 = b.emit_res(OP_INOT_EQUAL, b.t_bool, b.emit_res(OP_BITWISE_AND, b.t_i32, mp_z_i, c_i32), b.c_i0)
+    use_tmu0_uv1_2 = b.emit_res(OP_COMPOSITE_CONSTRUCT, t_bvec2, use_tmu0_uv1, use_tmu0_uv1)
+    fog_mode_i = b.emit_res(OP_BITWISE_AND, b.t_i32, b.emit_res(OP_SHIFT_RIGHT_LOGICAL, b.t_i32, mp_z_i, c_i6), c_i3)
+    is_opaque_a = b.emit_res(OP_INOT_EQUAL, b.t_bool, b.emit_res(OP_BITWISE_AND, b.t_i32, mp_z_i, c_i256), b.c_i0)
 
-    # Sample textures (apply TexGen("planar") = wp.xz + TexMod uv_transform on TMU0 and/or detail TMU; or reflection env_uv)
-    # SRC: ChromeEngine2.c:295053-295092 (TexGen), 321318-321341 (FUN_10243340 case 1), 295429 (TexMod),
-    #      322460-322732 (FUN_102454d0/FUN_102457c0 SetTexMod),
+    # Load state_params early: xy = (alpha_op, alpha_ref), zw = TexMod 2D affine cross-terms (m10=dU'/dV, m01=dV'/dU)
+    # SRC: ChromeEngine2.c:322592-322745 (FUN_102457c0 CalcTexMods), Data/Materials/Templates/_Tex3_Rotate_NoLightmaps.mtt:26-43
+    p_sp = b.emit_res(OP_ACCESS_CHAIN, ptr_pc_vec4, var_pc, b.c_i2)
+    sp = b.emit_res(OP_LOAD, b.t_vec4, p_sp)
+    sp_aop = b.emit_res(OP_COMPOSITE_EXTRACT, b.t_f32, sp, 0)   # alpha_op (0..6)
+    sp_aref = b.emit_res(OP_COMPOSITE_EXTRACT, b.t_f32, sp, 1)  # alpha_ref (0..1)
+    uv_cross = b.emit_res(OP_VECTOR_SHUFFLE, b.t_vec2, sp, sp, 2, 3)
+
+    # Sample textures (apply TexGen("planar") = wp.xz + 2D affine TexMod on TMU0 and/or detail TMU; or reflection env_uv)
+    # SRC: ChromeEngine2.c:293655-293669 (FUN_10226b30 s_TexCoord), 295632-295652 (FUN_102285a0),
+    #      295053-295092 (TexGen), 321318-321341 (FUN_10243340 case 1),
+    #      295429 (TexMod), 322460-322745 (FUN_102454d0/FUN_102457c0 CalcTexMods),
     #      Data/Materials/Templates/_PowierzchniaPozioma.mtt:18-29, _ColorMap.mtt:24, _Pulsowanie.mtt:13,32-33, RE-039B
     p_uvt = b.emit_res(OP_ACCESS_CHAIN, ptr_pc_vec4, var_pc, b.c_i4)
     uvt = b.emit_res(OP_LOAD, b.t_vec4, p_uvt)
@@ -667,12 +690,17 @@ def build_scene3d_frag() -> list[int]:
     uv0_raw = b.emit_res(OP_LOAD, b.t_vec2, in_uv0)
     uv1 = b.emit_res(OP_LOAD, b.t_vec2, in_uv1)
     uvl = b.emit_res(OP_LOAD, b.t_vec2, in_uvl)
-    uv0_base = b.emit_res(OP_SELECT, b.t_vec2, use_tmu0_planar2, planar_uv, uv0_raw)
-    detail_src_mesh = b.emit_res(OP_SELECT, b.t_vec2, use_detail_texmod2, uv0_raw, uv1)
+    uv0_src_mesh = b.emit_res(OP_SELECT, b.t_vec2, use_tmu0_uv1_2, uv1, uv0_raw)
+    uv0_base = b.emit_res(OP_SELECT, b.t_vec2, use_tmu0_planar2, planar_uv, uv0_src_mesh)
+    detail_src_mesh = b.emit_res(OP_SELECT, b.t_vec2, use_detail_uv0_2, uv0_raw, uv1)
     detail_base_nondual = b.emit_res(OP_SELECT, b.t_vec2, use_detail_planar2, planar_uv, detail_src_mesh)
-    detail_base_dual = b.emit_res(OP_SELECT, b.t_vec2, use_detail_planar2, planar_uv, uv1)
-    uv0_mod_nondual = b.emit_res(OP_FADD, b.t_vec2, b.emit_res(OP_FMUL, b.t_vec2, uv0_base, uv_scale), uv_scroll)
-    detail_mod_nondual = b.emit_res(OP_FADD, b.t_vec2, b.emit_res(OP_FMUL, b.t_vec2, detail_base_nondual, uv_scale), uv_scroll)
+    detail_base_dual = b.emit_res(OP_SELECT, b.t_vec2, use_detail_planar2, planar_uv, detail_src_mesh)
+    uv0_yx = b.emit_res(OP_VECTOR_SHUFFLE, b.t_vec2, uv0_base, uv0_base, 1, 0)
+    detail_yx = b.emit_res(OP_VECTOR_SHUFFLE, b.t_vec2, detail_base_nondual, detail_base_nondual, 1, 0)
+    uv0_lin = b.emit_res(OP_FADD, b.t_vec2, b.emit_res(OP_FMUL, b.t_vec2, uv0_base, uv_scale), b.emit_res(OP_FMUL, b.t_vec2, uv0_yx, uv_cross))
+    detail_lin = b.emit_res(OP_FADD, b.t_vec2, b.emit_res(OP_FMUL, b.t_vec2, detail_base_nondual, uv_scale), b.emit_res(OP_FMUL, b.t_vec2, detail_yx, uv_cross))
+    uv0_mod_nondual = b.emit_res(OP_FADD, b.t_vec2, uv0_lin, uv_scroll)
+    detail_mod_nondual = b.emit_res(OP_FADD, b.t_vec2, detail_lin, uv_scroll)
     uv0_nondual = b.emit_res(OP_SELECT, b.t_vec2, use_detail_texmod2, uv0_base, uv0_mod_nondual)
     detail_nondual = b.emit_res(OP_SELECT, b.t_vec2, use_detail_texmod2, detail_mod_nondual, detail_base_nondual)
     uv0_dual = b.emit_res(OP_FMUL, b.t_vec2, uv0_base, uv_scale)
@@ -699,13 +727,6 @@ def build_scene3d_frag() -> list[int]:
                           albedo_a_raw)
     detail_rgb = b.emit_res(OP_VECTOR_SHUFFLE, b.t_vec3, detail, detail, 0, 1, 2)
     lmap_rgb = b.emit_res(OP_VECTOR_SHUFFLE, b.t_vec3, lmap, lmap, 0, 1, 2)
-
-    p_sp = b.emit_res(OP_ACCESS_CHAIN, ptr_pc_vec4, var_pc, b.c_i2)
-    sp = b.emit_res(OP_LOAD, b.t_vec4, p_sp)
-    sp_aop = b.emit_res(OP_COMPOSITE_EXTRACT, b.t_f32, sp, 0)   # alpha_op (0..6)
-    sp_aref = b.emit_res(OP_COMPOSITE_EXTRACT, b.t_f32, sp, 1)  # alpha_ref (0..1)
-    sp_fog = b.emit_res(OP_COMPOSITE_EXTRACT, b.t_f32, sp, 2)   # fog_mode (0=Normal, 1=NoFog, 2=BlackFog)
-    sp_amul = b.emit_res(OP_COMPOSITE_EXTRACT, b.t_f32, sp, 3)  # < -0.5 => opaque (out.a = 1.0), >= 0 => blended
 
     # Per-draw RGBA tint (D3DRS_TEXTUREFACTOR / CMeshObject::meshColor / FX q.colorRgba)
     # SRC: ChromeEngine2.c:322330-322455 (FUN_10244ff0 SetColorGen), RE-039A #1 & #5
@@ -749,16 +770,24 @@ def build_scene3d_frag() -> list[int]:
 
     # baseRgb: detail mul2x (2.5 < mp_y <= 3.5: D3DTOP_MODULATE2X), detail add (1.5 < mp_y <= 2.5: D3DTOP_ADD),
     # detail multiply (0.5 < mp_y <= 1.5), AlphaSiNoise (4.0) / AlphaSi (5.0) / AlphaSiBx2Noise (7.0) / AlphaSiBx2 (8.0),
-    # PostLightmapMulAdd (6.0), reflection envmap blend (mp_y < 0: D3DTOP_BLENDDIFFUSEALPHA), or raw albedo
-    # SRC: ChromeEngine2.c:295499-295545 (ColorOp), 294845 (PixelShader),
+    # PostLightmapMulAdd (6.0), detail sub tex-cur (8.5 < mp_y <= 9.5: D3DTOP_SUBTRACT) / cur-tex (mp_y > 9.5),
+    # reflection envmap blend (mp_y < 0: D3DTOP_BLENDDIFFUSEALPHA), or raw albedo
+    # SRC: ChromeEngine2.c:295499-295545 (ColorOp), 322301-322305 (FUN_10244b60), 294845 (PixelShader),
+    #      Data/Materials/sky/Kosmos1024.mat:29 (ColorOp("sub", "texture", "current", "current")),
     #      Data/materials/Templates/_Tex3_Rotate_NoLightmaps.mtt:37, @Glass1_CUBEENV.mtt:34,
     #      Sterowka.psh:25-33, Tex_Lightmap_AlphaSINoise.psh:9-13, LightmapMask.psh:15-17,
     #      Tex_Lightmap_AlphaSISin.psh:6-9, Tex_Lightmap_AlphaEnv&SI.psh:10-16, Tex_Lightmap_AlphaEnv&SISin.psh:9-15, RE-039B
     c_f65 = b.const_f32(6.5)
     c_f75 = b.const_f32(7.5)
+    c_f85 = b.const_f32(8.5)
+    c_f95 = b.const_f32(9.5)
     albedo_x_detail = b.emit_res(OP_FMUL, b.t_vec3, albedo_rgb, detail_rgb)
     albedo_x_detail_2x = b.emit_res(OP_VECTOR_TIMES_SCALAR, b.t_vec3, albedo_x_detail, c_f2)
     albedo_p_detail = b.emit_res(OP_FADD, b.t_vec3, albedo_rgb, detail_rgb)
+    detail_m_albedo_raw = b.emit_res(OP_FSUB, b.t_vec3, detail_rgb, albedo_rgb)
+    detail_m_albedo = b.emit_res(OP_EXT_INST, b.t_vec3, b.glsl_id, GLSL_FMAX, detail_m_albedo_raw, c_zero3)
+    albedo_m_detail_raw = b.emit_res(OP_FSUB, b.t_vec3, albedo_rgb, detail_rgb)
+    albedo_m_detail = b.emit_res(OP_EXT_INST, b.t_vec3, b.glsl_id, GLSL_FMAX, albedo_m_detail_raw, c_zero3)
     is_post_mul_add = b.emit_res(OP_LOGICAL_AND, b.t_bool,
                                  b.emit_res(OP_FORD_GREATER_THAN, b.t_bool, mp_y, c_f55),
                                  b.emit_res(OP_FORD_LESS_THAN_EQUAL, b.t_bool, mp_y, c_f65))
@@ -772,21 +801,33 @@ def build_scene3d_frag() -> list[int]:
     is_alpha_si_bx2_noise = b.emit_res(OP_LOGICAL_AND, b.t_bool,
                                        b.emit_res(OP_FORD_GREATER_THAN, b.t_bool, mp_y, c_f65),
                                        b.emit_res(OP_FORD_LESS_THAN_EQUAL, b.t_bool, mp_y, c_f75))
-    is_alpha_si_bx2_pure = b.emit_res(OP_FORD_GREATER_THAN, b.t_bool, mp_y, c_f75)
+    is_alpha_si_bx2_pure = b.emit_res(OP_LOGICAL_AND, b.t_bool,
+                                      b.emit_res(OP_FORD_GREATER_THAN, b.t_bool, mp_y, c_f75),
+                                      b.emit_res(OP_FORD_LESS_THAN_EQUAL, b.t_bool, mp_y, c_f85))
+    is_detail_sub_tex_cur = b.emit_res(OP_LOGICAL_AND, b.t_bool,
+                                       b.emit_res(OP_FORD_GREATER_THAN, b.t_bool, mp_y, c_f85),
+                                       b.emit_res(OP_FORD_LESS_THAN_EQUAL, b.t_bool, mp_y, c_f95))
+    is_detail_sub_cur_tex = b.emit_res(OP_FORD_GREATER_THAN, b.t_bool, mp_y, c_f95)
+    is_detail_sub = b.emit_res(OP_LOGICAL_OR, b.t_bool, is_detail_sub_tex_cur, is_detail_sub_cur_tex)
     is_alpha_si_bx2 = b.emit_res(OP_LOGICAL_OR, b.t_bool, is_alpha_si_bx2_noise, is_alpha_si_bx2_pure)
     is_alpha_si_tfactor = b.emit_res(OP_LOGICAL_OR, b.t_bool, is_alpha_si_pure, is_alpha_si_bx2_pure)
     is_alpha_si = b.emit_res(OP_LOGICAL_OR, b.t_bool,
                              b.emit_res(OP_LOGICAL_OR, b.t_bool, is_alpha_si_noise, is_alpha_si_pure),
                              is_alpha_si_bx2)
     not_special_detail = b.emit_res(OP_FORD_LESS_THAN_EQUAL, b.t_bool, mp_y, c_f35)
-    use_detail = b.emit_res(OP_LOGICAL_AND, b.t_bool, b.emit_res(OP_FORD_GREATER_THAN, b.t_bool, mp_y, c_f05), not_special_detail)
+    use_detail_basic = b.emit_res(OP_LOGICAL_AND, b.t_bool, b.emit_res(OP_FORD_GREATER_THAN, b.t_bool, mp_y, c_f05), not_special_detail)
+    use_detail = b.emit_res(OP_LOGICAL_OR, b.t_bool, use_detail_basic, is_detail_sub)
     use_detail_add = b.emit_res(OP_FORD_GREATER_THAN, b.t_bool, mp_y, c_f15)
     use_detail_mul2x = b.emit_res(OP_FORD_GREATER_THAN, b.t_bool, mp_y, c_f25)
     use_detail3 = b.emit_res(OP_COMPOSITE_CONSTRUCT, b.t_bvec3, use_detail, use_detail, use_detail)
     use_detail_add3 = b.emit_res(OP_COMPOSITE_CONSTRUCT, b.t_bvec3, use_detail_add, use_detail_add, use_detail_add)
     use_detail_mul2x3 = b.emit_res(OP_COMPOSITE_CONSTRUCT, b.t_bvec3, use_detail_mul2x, use_detail_mul2x, use_detail_mul2x)
+    is_detail_sub3 = b.emit_res(OP_COMPOSITE_CONSTRUCT, b.t_bvec3, is_detail_sub, is_detail_sub, is_detail_sub)
+    is_detail_sub_cur_tex3 = b.emit_res(OP_COMPOSITE_CONSTRUCT, b.t_bvec3, is_detail_sub_cur_tex, is_detail_sub_cur_tex, is_detail_sub_cur_tex)
     detail_add_or_mul = b.emit_res(OP_SELECT, b.t_vec3, use_detail_add3, albedo_p_detail, albedo_x_detail)
-    detail_rgb_combined = b.emit_res(OP_SELECT, b.t_vec3, use_detail_mul2x3, albedo_x_detail_2x, detail_add_or_mul)
+    detail_mul2x_or_add = b.emit_res(OP_SELECT, b.t_vec3, use_detail_mul2x3, albedo_x_detail_2x, detail_add_or_mul)
+    detail_sub_rgb = b.emit_res(OP_SELECT, b.t_vec3, is_detail_sub_cur_tex3, albedo_m_detail, detail_m_albedo)
+    detail_rgb_combined = b.emit_res(OP_SELECT, b.t_vec3, is_detail_sub3, detail_sub_rgb, detail_mul2x_or_add)
     env_k = b.emit_res(OP_FNEGATE, b.t_f32, mp_y)
     env_k3 = b.emit_res(OP_COMPOSITE_CONSTRUCT, b.t_vec3, env_k, env_k, env_k)
     env_blended = b.emit_res(OP_EXT_INST, b.t_vec3, b.glsl_id, GLSL_FMIX, albedo_rgb, detail_rgb, env_k3)
@@ -1459,8 +1500,8 @@ def build_scene3d_frag() -> list[int]:
     f_fac = b.emit_res(OP_SELECT, b.t_f32, is_fog_exp, f_exp_sel, f_lin)
     f_fac3 = b.emit_res(OP_COMPOSITE_CONSTRUCT, b.t_vec3, f_fac, f_fac, f_fac)
 
-    is_black_fog = b.emit_res(OP_FORD_GREATER_THAN, b.t_bool, sp_fog, c_f15)
-    is_norm_fog = b.emit_res(OP_FORD_LESS_THAN, b.t_bool, sp_fog, c_f05)
+    is_black_fog = b.emit_res(OP_INOT_EQUAL, b.t_bool, b.emit_res(OP_BITWISE_AND, b.t_i32, fog_mode_i, b.c_i2), b.c_i0)
+    is_norm_fog = b.emit_res(OP_LOGICAL_NOT, b.t_bool, b.emit_res(OP_INOT_EQUAL, b.t_bool, fog_mode_i, b.c_i0))
     apply_fog = b.emit_res(OP_LOGICAL_AND, b.t_bool, fog_en, b.emit_res(OP_LOGICAL_OR, b.t_bool, is_norm_fog, is_black_fog))
     is_black_fog3 = b.emit_res(OP_COMPOSITE_CONSTRUCT, b.t_bvec3, is_black_fog, is_black_fog, is_black_fog)
     apply_fog3 = b.emit_res(OP_COMPOSITE_CONSTRUCT, b.t_bvec3, apply_fog, apply_fog, apply_fog)
@@ -1470,10 +1511,9 @@ def build_scene3d_frag() -> list[int]:
     final_rgb = b.emit_res(OP_SELECT, b.t_vec3, apply_fog3, fogged_rgb, pre_fog_rgb)
 
     # Opaque materials (D3DRS_ALPHABLENDENABLE == FALSE, e.g. @SpecularMask.mtt / SpecularMask.psh:15 "+mov r0.a, c0.a")
-    # signal sp_amul < -0.5 so out_col.a is 1.0 (specular mask in texture alpha must not punch holes in transparent 3D overlays).
+    # set mp_z bit 8 (is_opaque_a) so out_col.a is 1.0 (specular mask in texture alpha must not punch holes in transparent 3D overlays).
     # SRC: Data/materials/Templates/SpecularMask.psh:14-15, Data/materials/Templates/@SpecularMask.mtt:2,76,144,
     #      ChromeEngine2.c:238932-238970 (FUN_101cf1c0: renderAfterSprites draws opaque meshes directly over backbuffer)
-    is_opaque_a = b.emit_res(OP_FORD_LESS_THAN, b.t_bool, sp_amul, c_fm05)
     final_a = b.emit_res(OP_SELECT, b.t_f32, is_opaque_a, c_f1, eff_a)
     out_c4 = b.emit_res(OP_COMPOSITE_CONSTRUCT, b.t_vec4, final_rgb, final_a)
     b.emit(OP_STORE, out_col, out_c4)
