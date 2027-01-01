@@ -2,6 +2,7 @@
 
 #include "jvm/jni_bridge.h"
 #include "level/lightmap_loader.h"
+#include "renderer/scene_geometry.h"
 #include "renderer/vulkan_renderer.h"
 
 #include <cstdint>
@@ -33,6 +34,27 @@ struct RuntimeModuleGpuScene {
     // Terrain horizon draw item (CTerrain::RenderHorizon FUN_1002f160/FUN_1002f1a0; gated by mod.terrainHorizonEnabled)
     chrome::renderer::VulkanDrawItem horizonDrawItem{};
     bool hasHorizonDrawItem = false;
+
+    // E11-03: GeoMipMap terrain LOD metadata (CMipMapTerrainBlock: 6 LODs x 16 stitch masks)
+    // SRC: ChromeEngine2.c:32042-32870, 35261-35470, docs/re/E11-03-geometry-fx-physics-cpu-optimization.md §3.3
+    std::vector<chrome::renderer::TerrainSectorRange> terrainSectors;
+    chrome::renderer::TerrainLodIndexRange terrainLodPatterns[6][16]{};
+    uint32_t terrainSectorsX = 0;
+    uint32_t terrainSectorsZ = 0;
+    std::vector<size_t> terrainStaticDrawIndices; // indices into staticDrawItems corresponding to terrainSectors
+
+    // E11-03: Spatial Static Batching cells (60x60 m) for trees with per-cell .3da LOD selection
+    // SRC: ChromeEngine2.c:46450-46736 (CTrees spatial grid + LOD), 49495 (param_64), docs/re/E11-03-geometry-fx-physics-cpu-optimization.md §3.3
+    struct StaticTreeBatchCell {
+        float center[3] = {0.0f, 0.0f, 0.0f};
+        float aabbMin[3] = {0.0f, 0.0f, 0.0f};
+        float aabbMax[3] = {0.0f, 0.0f, 0.0f};
+        float avgTreeRadius = 500.0f;
+        float lodFactor = 0.3f; // CTrees+0x20e0 (ChromeEngine2.c:45180)
+        uint32_t lodCount = 1u; // Available LOD levels from .3da (1..3)
+        std::vector<chrome::renderer::VulkanDrawItem> lodItems[3];
+    };
+    std::vector<StaticTreeBatchCell> batchedTreeCells;
 
     // Współdzielona geometria GPU dla nie-skinowanych submeshy per meshAssetId (.3da)
     // SRC: ChromeEngine2.c:289222-289310 (FUN_1021c730: CFile3DAMgr::LoadFile shares CFile3DA across CMesh instances)
@@ -96,17 +118,27 @@ struct RuntimeModuleGpuScene {
     };
     std::unordered_map<uint32_t, DynamicMeshGpuEntry> dynamicMeshes;
 
-    // Cache tekstur 2D (Sprite / Font / AVI) zmapowanych na Vulkan material binding
+    // Cache tekstur 2D (Sprite / AVI) zmapowanych na Vulkan material binding
     std::unordered_map<std::string, uint32_t> uiTexPathToVkBinding;
     std::unordered_map<std::string, uint32_t> uiTexPathToVkTex;
     std::unordered_map<uint64_t, uint32_t> uiMaskedPairToVkBinding;
-    std::unordered_map<std::string, uint32_t> fontIdToVkBinding;
 
     // Dynamic FX 3D quad vertex/index buffer + FX texture material binding cache (RE-031)
     // SRC: ChromeEngine2.c:172750-172995 (CFXManager quad batch buffer)
     uint32_t fxQuadMeshHandle = 0;
     size_t fxQuadCapacity = 0;
     std::unordered_map<std::string, uint32_t> fxTexPathToVkBinding;
+    // E11-03B: Flat O(1) lookup table indexed by RuntimeFxManager interned fxTexPathId (0xFFFFFFFF = unresolved)
+    // SRC: docs/re/E11-03B-combat-cpu-fx-ode-skinning.md §3.1
+    std::vector<uint32_t> fxTexIdToVkBinding;
+
+    // E11-03: Persistent GPU cache for static world-space CFXTraceClipObject decals (25x25 m frustum-culled cells)
+    // SRC: ChromeEngine2.c:188985-189130 (FUN_1017e920), 190085-190096 (FUN_101800e0), docs/re/E11-03-geometry-fx-physics-cpu-optimization.md §3.2
+    uint32_t staticFxTraceMeshHandle = 0;
+    size_t staticFxTraceTriCapacity = 0;
+    uint64_t cachedStaticFxTraceRevision = 0;
+    std::vector<chrome::renderer::VulkanDrawItem> cachedStaticFxTraceDrawItems;
+    uint32_t cachedStaticFxTraceTriCount = 0;
 
     // RE-032: Dynamic GPU buffers for CGrass (per grass type) and CWater surface plane
     // SRC: ChromeEngine2.c:40800-41500 (CGrass), 37658-38790 (CWater)
@@ -164,6 +196,10 @@ struct RuntimeScenePerfStats {
     uint32_t skinnedUpdates = 0;
     uint32_t grassQuads = 0;
     uint32_t fxQuads3D = 0;
+    // E11-03: Static FX cache & GeoMipMap terrain LOD telemetry
+    // SRC: docs/re/E11-03-geometry-fx-physics-cpu-optimization.md §4.3.3
+    uint32_t fxStaticTris = 0;
+    float terrainLodAvg = 0.0f;
 };
 
 // Zarządca scen GPU (Vulkan) dla wszystkich aktywnych modułów JVM (RE-028).
@@ -214,11 +250,18 @@ private:
                            const chrome::jvm::RuntimeCamera* cam = nullptr,
                            uint32_t viewportW = 0,
                            uint32_t viewportH = 0,
-                           bool dynamicShadowsActive = false);
+                           bool dynamicShadowsActive = false,
+                           bool stampVisibilityFrame = false);
     void EnsureModuleUiTexturesUploaded(RuntimeModuleGpuScene& scene,
                                         chrome::jvm::RuntimeJniBridge& bridge,
                                         chrome::jvm::RuntimeModule& mod,
                                         chrome::renderer::RuntimeVulkanRenderer& vkRenderer);
+    // Synchronizes process-global bitmap font GPU textures with RuntimeJniBridge::loadedFonts_
+    // (frees Vulkan resources released via ReleaseFont/ReleaseFontTexture/ReleaseFontsTextures).
+    // SRC: ChromeEngine2.c:119339-119349 (FUN_10107690), 119943-120063 (FUN_10107f10/7fd0/8050),
+    //      120114-120118 (FUN_10108110 global CFontMgr DAT_10431a30 -> global CTextureMgr DAT_104bb0a0)
+    void SyncGlobalFontGpuResources(const chrome::jvm::RuntimeJniBridge& bridge,
+                                    chrome::renderer::RuntimeVulkanRenderer& vkRenderer);
     uint32_t ResolveOrUploadMaterialBinding(RuntimeModuleGpuScene& scene,
                                             const std::string& matName,
                                             uint32_t lightmapTexHandle,
@@ -249,6 +292,16 @@ private:
                                      bool repeat,
                                      chrome::renderer::RuntimeVulkanRenderer& vkRenderer);
 
+    // Process-global bitmap font GPU resources owned independently of per-module scenes so
+    // DestroyModuleScene() on level transitions never invalidates shared font textures.
+    // SRC: ChromeEngine2.c:119339-119349 (FUN_10107690), 120114-120118 (FUN_10108110 global CFontMgr DAT_10431a30)
+    struct GlobalFontGpuResource {
+        uint32_t vkTexHandle = 0;
+        uint32_t vkMatBinding = 0;
+        std::string resolvedDatPath;
+    };
+    std::unordered_map<std::string, GlobalFontGpuResource> globalFontGpuResources_;
+
     std::unordered_map<uint32_t, RuntimeModuleGpuScene> scenes_;
     std::unordered_map<std::string, chrome::renderer::RuntimeMaterialDesc> materialCache_;
     std::vector<chrome::renderer::VulkanDrawItem> frameDrawItems_;
@@ -257,6 +310,21 @@ private:
     std::vector<chrome::renderer::VulkanOverlay3DView> framePreHudOverlayViews_;
     std::vector<chrome::renderer::VulkanOverlay3DView> frameOverlayViews_;
     std::vector<chrome::fx::RuntimeFxQuad> frameFxQuads_;
+    // E11-03: Reused scratch buffers for FX & CPU skinning (zero per-frame heap allocations)
+    // SRC: docs/re/E11-03-geometry-fx-physics-cpu-optimization.md §3.2, §4.3.3
+    std::vector<chrome::fx::StaticFxTraceTriangle> frameStaticFxTris_;
+    std::vector<chrome::renderer::GpuVertex3D> frameFxVerts_;
+    std::vector<chrome::renderer::VulkanDrawItem> frameFxDrawItems_;
+    std::vector<std::array<float, 16>> scratchEvaluatedWorldMats_;
+    std::vector<std::array<float, 16>> scratchSkinPalette_;
+    std::vector<std::array<float, 16>> scratchRefObjMats_;
+    std::vector<std::array<float, 16>> scratchFinalObjMats_;
+    std::vector<uint8_t> scratchDrivenBones_;
+    std::vector<float> scratchSkinnedPos_;
+    std::vector<float> scratchSkinnedNorm_;
+    std::vector<chrome::renderer::GpuVertex3D> scratchWorkingVerts_;
+    std::vector<uint8_t> scratchTerrainLods_;
+    std::vector<uint8_t> scratchTerrainMasks_;
     std::function<void()> pumpEventsCallback_;
     size_t lastFrameDrawItemCount_ = 0;
     size_t lastFrameHudQuadCount_ = 0;

@@ -237,7 +237,10 @@ void GatherCandidates(const RuntimeCollisionWorld& world,
         }
     }
 
-    if (outCandidates.size() > 1) {
+    // Skip sort+unique when query spans a single grid cell with no large_instances (BuildSpatialGrid inserts each instance once per cell).
+    // SRC: docs/re/E11-03-geometry-fx-physics-cpu-optimization.md §4.1
+    const bool singleCellOnly = (cx0 == cx1 && cz0 == cz1 && world.large_instances.empty());
+    if (!singleCellOnly && outCandidates.size() > 1) {
         std::sort(outCandidates.begin(), outCandidates.end());
         outCandidates.erase(std::unique(outCandidates.begin(), outCandidates.end()), outCandidates.end());
     }
@@ -379,7 +382,13 @@ bool RuntimeCollisionWorld::AddInstance(uint32_t objectId,
         return false;
     }
 
+    const uint32_t newIdx = static_cast<uint32_t>(instances.size());
     instances.push_back(inst);
+    // Keep dynamically spawned instances visible in broad-phase queries when spatial grid is already built
+    // SRC: ChromeEngine2.c:14231-14350 (FUN_100093d0 CObjectContainer::Insert), 14655 (FUN_10009b30 queries overflow list this+8)
+    if (grid_w > 0 && grid_h > 0) {
+        large_instances.push_back(newIdx);
+    }
     return true;
 }
 
@@ -468,14 +477,16 @@ void RuntimeCollisionWorld::CollectTrianglesInAabb(const Vec3& minPt,
         return;
     }
 
-    std::vector<uint32_t> candidates;
+    auto& candidates = scratchCandidates_;
     GatherCandidates(*this, minPt, maxPt, candidates);
 
     const Vec3 cW = Vec3Scale(Vec3Add(minPt, maxPt), 0.5f);
     const Vec3 hW = Vec3Scale(Vec3Sub(maxPt, minPt), 0.5f);
 
-    std::vector<int32_t> stack;
-    stack.reserve(64);
+    auto& stack = scratchOctreeStack_;
+    if (stack.capacity() < 64u) {
+        stack.reserve(64u);
+    }
 
     for (uint32_t instIdx : candidates) {
         const auto& inst = instances[instIdx];

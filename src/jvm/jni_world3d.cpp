@@ -1400,6 +1400,12 @@ void JNICALL JniMeshOdeBipedPhysicsCreate(JNIEnv*, jobject thiz, jfloat bodyMass
     // Activate immediately only if EFlags._NO_BODY_PHYSICS (0x0040) is already cleared
     if ((mo->flags & 0x0040u) == 0u) {
         b->ActivateMeshOdeBiped(*mo);
+    } else if (auto* mod = b->ResolveOwnerModule(mo)) {
+        // Track deferred activation in activeOdeBipedHandles (avoids scanning all controlObjectIds)
+        auto& active = mod->activeOdeBipedHandles;
+        if (std::find(active.begin(), active.end(), mo->handleId) == active.end()) {
+            active.push_back(mo->handleId);
+        }
     }
 }
 
@@ -1618,6 +1624,9 @@ void JNICALL JniMeshLoadMesh(JNIEnv* env, jobject thiz) {
 
     mo->meshAssetId = assetId;
     if (const auto* mesh = b->GetCached3da(assetId)) {
+        // SRC: Original/ChromeEngine2.dll:0x1007bf20-0x1007bf30 (CModelObject vtable+0xf0 unconditionally copies CMesh+0x264 -> +0x294 objectSize),
+        //      ChromeEngine2.c:26883-26886 (FUN_100237b0 CMesh+0x264)
+        mo->objectSize = mesh->mesh_size;
         mo->hiddenElements.assign(mesh->elements.size(), false);
         mo->elementCollisionEnabled.assign(mesh->elements.size(), true);
         mo->elementSkins.assign(mesh->elements.size(), std::string());
@@ -1632,26 +1641,11 @@ void JNICALL JniMeshLoadMesh(JNIEnv* env, jobject thiz) {
         }
 
         // Register collision instance on owner module if .3da contains collision octree
-        if (auto* mod = b->ResolveOwnerModule(mo)) {
-            float worldMat[16]{};
-            BuildObjectWorldMatrix(*mo, worldMat);
-            if (mesh->has_collision && !mesh->collision.Empty()) {
-                chrome::level::Runtime3daCollisionData copyColl = mesh->collision;
-                const uint32_t collMeshIdx = mod->collisionWorld.AddCollisionMesh(std::move(copyColl));
-                // SRC: ChromeEngine2.c:19106/19301 (0x09), 99031/211413 (0x21), 177992 (0x2000), JavaChromeEngine/Enums/EFlags.java:11,29,41,63
-                const bool blocksMove = (mo->flags & 0x0020u) != 0u;
-                const bool blocksTrace = (mo->flags & 0x0008u) != 0u;
-                const bool blocksFxParticle = (mo->flags & 0x2000u) != 0u;
-                if (mod->collisionWorld.AddInstance(mo->handleId, false, collMeshIdx, worldMat, blocksMove, blocksTrace, blocksFxParticle)) {
-                    mo->collisionInstanceId = static_cast<uint32_t>(mod->collisionWorld.instances.size());
-                    b->SyncControlObjectCollision(*mo);
-                    mod->collisionWorld.BuildSpatialGrid(1000.0f);
-                }
-            }
-            // Auto-register breakable glass elements (surfaceType == 4 SRF_GLASS, age=5.0f, maxFrag=60.0f)
-            // SRC: ChromeEngine2.c:60428-60501 (FUN_1007b2a0 called from CMeshObject::LoadMesh FUN_1007b390)
-            b->RegisterMeshBrokenGlass(*mo);
-        }
+        // SRC: ChromeEngine2.c:60371-60395 (FUN_1007b170 -> FUN_1007b390 LoadMesh)
+        b->RegisterMeshCollisionInstance(*mo);
+        // Auto-register breakable glass elements (surfaceType == 4 SRF_GLASS, age=5.0f, maxFrag=60.0f)
+        // SRC: ChromeEngine2.c:60428-60501 (FUN_1007b2a0 called from CMeshObject::LoadMesh FUN_1007b390)
+        b->RegisterMeshBrokenGlass(*mo);
     }
 }
 
@@ -2165,18 +2159,26 @@ jobject JNICALL JniMeshVectorWorldToLocal(JNIEnv*, jobject thiz, jint elemId, jo
 }
 
 jboolean JNICALL JniMeshHideElement(JNIEnv*, jobject thiz, jint elemId) {
+    // SRC: ChromeEngine2.c:31633 (FUN_1002b090 CMeshHierarchy::HideElement sets +0x210 |= 0x40), 28286 (FUN_10025d90)
     RuntimeJniBridge* b = nullptr;
     auto* mo = ResolveMesh(thiz, b);
     if (!mo || elemId < 0 || static_cast<size_t>(elemId) >= mo->hiddenElements.size()) return JNI_FALSE;
     mo->hiddenElements[static_cast<size_t>(elemId)] = true;
+    if (auto* mod = b->ResolveOwnerModule(mo); mod && mod->odeWorld) {
+        mod->odeWorld->InvalidateGeomTriCache();
+    }
     return JNI_TRUE;
 }
 
 jboolean JNICALL JniMeshUnhideElement(JNIEnv*, jobject thiz, jint elemId) {
+    // SRC: ChromeEngine2.c:31649 (FUN_1002b0e0 CMeshHierarchy::UnhideElement clears +0x210 &= ~0x40), 28286 (FUN_10025d90)
     RuntimeJniBridge* b = nullptr;
     auto* mo = ResolveMesh(thiz, b);
     if (!mo || elemId < 0 || static_cast<size_t>(elemId) >= mo->hiddenElements.size()) return JNI_FALSE;
     mo->hiddenElements[static_cast<size_t>(elemId)] = false;
+    if (auto* mod = b->ResolveOwnerModule(mo); mod && mod->odeWorld) {
+        mod->odeWorld->InvalidateGeomTriCache();
+    }
     return JNI_TRUE;
 }
 
@@ -2188,10 +2190,14 @@ jboolean JNICALL JniMeshIsElementHidden(JNIEnv*, jobject thiz, jint elemId) {
 }
 
 jboolean JNICALL JniMeshEnableCollisionsElement(JNIEnv*, jobject thiz, jint elemId, jboolean en) {
+    // SRC: ChromeEngine2.c:28286 (FUN_10025d90 checks element +0x210 collision mask), 108787 (ODE StaticObjects cache)
     RuntimeJniBridge* b = nullptr;
     auto* mo = ResolveMesh(thiz, b);
     if (!mo || elemId < 0 || static_cast<size_t>(elemId) >= mo->elementCollisionEnabled.size()) return JNI_FALSE;
     mo->elementCollisionEnabled[static_cast<size_t>(elemId)] = (en == JNI_TRUE);
+    if (auto* mod = b->ResolveOwnerModule(mo); mod && mod->odeWorld) {
+        mod->odeWorld->InvalidateGeomTriCache();
+    }
     return JNI_TRUE;
 }
 
@@ -2885,8 +2891,10 @@ jint PlayAnimOnElement(RuntimeJniBridge& b,
             return encodedId;
         }
         const float effMorph = (ch.morphTime > 0.001f) ? ch.morphTime : mo.anim.morphTime;
-        const int32_t prevId = (ch.playing && ch.activeSeqId >= 0) ? ch.activeSeqId : mo.anim.activeSeqId;
-        const float prevFrame = (ch.playing && ch.activeSeqId >= 0) ? ch.currentFrame : mo.anim.currentFrame;
+        // SRC: ChromeEngine2.c:61777-61779 (FUN_1007df00: prevSeq = elem->activeSeq, morphFromFrame = elem->currentFrame)
+        const bool chOwnsPose = ch.hasManualFrame || (ch.playing && ch.activeSeqId >= 0);
+        const int32_t prevId = chOwnsPose ? ch.activeSeqId : mo.anim.activeSeqId;
+        const float prevFrame = chOwnsPose ? ch.currentFrame : mo.anim.currentFrame;
         if (prevId >= 0 && prevId != seqIdx && effMorph > 0.001f) {
             ch.prevSeqId = prevId;
             ch.morphFromFrame = prevFrame;
@@ -3004,6 +3012,30 @@ void JNICALL JniMeshStopAnimI(JNIEnv*, jobject thiz, jint elem) {
             mo->anim.playing = false;
             ++mo->anim.animRevision;
         } else if (auto it = mo->anim.elementChannels.find(elem); it != mo->anim.elementChannels.end()) {
+            // SRC: ChromeEngine2.c:61944 (FUN_1007e540 only clears +0x105=0; +0x128 stays at stopped frame
+            //      unless a playing ancestor overwrites it via FUN_1002a4e0 at 0x1007E48D)
+            if (it->second.playing && it->second.activeSeqId >= 0) {
+                bool ancestorPlaying = false;
+                if (mesh && elem >= 0 && static_cast<size_t>(elem) < mesh->elements.size()) {
+                    int32_t cur = mesh->elements[static_cast<size_t>(elem)].parent_index;
+                    int guard = 0;
+                    while (cur >= 0 && static_cast<size_t>(cur) < mesh->elements.size() && guard++ < 64) {
+                        if (auto ancIt = mo->anim.elementChannels.find(cur);
+                            ancIt != mo->anim.elementChannels.end() && ancIt->second.playing) {
+                            ancestorPlaying = true;
+                            break;
+                        }
+                        if (mesh->elements[static_cast<size_t>(cur)].parent_index < 0) {
+                            ancestorPlaying = mo->anim.playing;
+                            break;
+                        }
+                        cur = mesh->elements[static_cast<size_t>(cur)].parent_index;
+                    }
+                }
+                if (!ancestorPlaying) {
+                    it->second.hasManualFrame = true;
+                }
+            }
             it->second.playing = false;
             ++mo->anim.animRevision;
         }
@@ -3230,51 +3262,63 @@ void JNICALL JniMeshSetAnimLengthS(JNIEnv* env, jobject thiz, jstring jname, jfl
     }
 }
 
-void JNICALL JniMeshSetAnimFreqI(JNIEnv*, jobject thiz, jint elem, jfloat f) {
-    // SRC: ChromeEngine2.c:62115 (FUN_1007ea50 per-element animation channel parameters)
-    RuntimeJniBridge* b = nullptr;
-    if (auto* mo = ResolveMesh(thiz, b); mo && f > 0.0f) {
-        if (IsPrimaryAnimElementByIndex(b->GetCached3da(mo->meshAssetId), elem)) {
-            mo->anim.freqScale = f;
-        } else if (elem >= 0) {
-            auto& ch = mo->anim.elementChannels[elem];
-            ch.elementIndex = elem;
-            ch.freqScale = f;
-        }
-    }
-}
-
-void JNICALL JniMeshSetAnimFreqS(JNIEnv* env, jobject thiz, jstring jelem, jfloat f) {
-    // SRC: ChromeEngine2.c:62115 (FUN_1007ea50), 62164 (FUN_1007f210)
-    RuntimeJniBridge* b = nullptr;
-    if (auto* mo = ResolveMesh(thiz, b); mo && f > 0.0f) {
-        const int32_t elemIdx = ResolveAnimElementIndex(b->GetCached3da(mo->meshAssetId), JStringToStd(env, jelem));
-        if (elemIdx >= 0) {
-            JniMeshSetAnimFreqI(env, thiz, elemIdx, f);
-        }
-    }
-}
-
-jfloat JNICALL JniMeshGetAnimFreqI(JNIEnv*, jobject thiz, jint elem) {
-    // SRC: ChromeEngine2.c:62115 (FUN_1007ea50)
+void JNICALL JniMeshSetAnimFreqI(JNIEnv*, jobject thiz, jint animId, jfloat f) {
+    // SRC: Original/ChromeEngine2.dll:0x1007df90 (CModelObject::SetAnimFreq(int, float): seqIdx = animId / elemCount -> seq[seqIdx].fps = f),
+    //      JavaChromeEngine/MeshObject.java:483-487
     RuntimeJniBridge* b = nullptr;
     auto* mo = ResolveMesh(thiz, b);
-    if (!mo) return 1.0f;
-    if (!IsPrimaryAnimElementByIndex(b->GetCached3da(mo->meshAssetId), elem)) {
-        if (auto it = mo->anim.elementChannels.find(elem); it != mo->anim.elementChannels.end()) {
-            return it->second.freqScale;
-        }
+    if (!mo || !std::isfinite(f) || f < 0.0f) return;
+    int32_t seqIdx = -1, elemIdx = -1;
+    if (DecodeAnimId(GetMeshAnimElemCount(b->GetCached3da(mo->meshAssetId)), animId, seqIdx, elemIdx) &&
+        static_cast<size_t>(seqIdx) < mo->anim.sequences.size()) {
+        mo->anim.sequences[static_cast<size_t>(seqIdx)].fps = f;
     }
-    return mo->anim.freqScale;
 }
 
-jfloat JNICALL JniMeshGetAnimFreqS(JNIEnv* env, jobject thiz, jstring jelem) {
-    // SRC: ChromeEngine2.c:62115 (FUN_1007ea50), 62164 (FUN_1007f210)
+void JNICALL JniMeshSetAnimFreqS(JNIEnv* env, jobject thiz, jstring jseqName, jfloat f) {
+    // SRC: Original/ChromeEngine2.dll:0x1007df30 (CModelObject::SetAnimFreq(const char*, float): "" updates all sequences, else FUN_10080630 -> seq->fps = f),
+    //      ChromeEngine2.c:63198 (FUN_10080630), JavaChromeEngine/MeshObject.java:478-481
     RuntimeJniBridge* b = nullptr;
     auto* mo = ResolveMesh(thiz, b);
-    if (!mo) return 1.0f;
-    const int32_t elemIdx = ResolveAnimElementIndex(b->GetCached3da(mo->meshAssetId), JStringToStd(env, jelem));
-    return (elemIdx >= 0) ? JniMeshGetAnimFreqI(env, thiz, elemIdx) : mo->anim.freqScale;
+    if (!mo || mo->anim.sequences.empty() || !std::isfinite(f) || f < 0.0f) return;
+    const std::string seqName = JStringToStd(env, jseqName);
+    if (seqName.empty()) {
+        for (auto& s : mo->anim.sequences) {
+            s.fps = f;
+        }
+        return;
+    }
+    const int32_t seqIdx = FindSeqIndexByName(mo->anim, seqName);
+    if (seqIdx >= 0 && static_cast<size_t>(seqIdx) < mo->anim.sequences.size()) {
+        mo->anim.sequences[static_cast<size_t>(seqIdx)].fps = f;
+    }
+}
+
+jfloat JNICALL JniMeshGetAnimFreqI(JNIEnv*, jobject thiz, jint animId) {
+    // SRC: Original/ChromeEngine2.dll:0x1007e000 (CModelObject::GetAnimFreq(int): seqIdx = animId / elemCount -> seq[seqIdx].fps, else 0.0f),
+    //      JavaChromeEngine/MeshObject.java:495-499
+    RuntimeJniBridge* b = nullptr;
+    auto* mo = ResolveMesh(thiz, b);
+    if (!mo) return 0.0f;
+    int32_t seqIdx = -1, elemIdx = -1;
+    if (DecodeAnimId(GetMeshAnimElemCount(b->GetCached3da(mo->meshAssetId)), animId, seqIdx, elemIdx) &&
+        static_cast<size_t>(seqIdx) < mo->anim.sequences.size()) {
+        return mo->anim.sequences[static_cast<size_t>(seqIdx)].fps;
+    }
+    return 0.0f;
+}
+
+jfloat JNICALL JniMeshGetAnimFreqS(JNIEnv* env, jobject thiz, jstring jseqName) {
+    // SRC: Original/ChromeEngine2.dll:0x1007dfe0 (CModelObject::GetAnimFreq(const char*): FUN_10080630 -> seq->fps, else 0.0f),
+    //      ChromeEngine2.c:63198 (FUN_10080630), JavaChromeEngine/MeshObject.java:489-493
+    RuntimeJniBridge* b = nullptr;
+    auto* mo = ResolveMesh(thiz, b);
+    if (!mo) return 0.0f;
+    const int32_t seqIdx = FindSeqIndexByName(mo->anim, JStringToStd(env, jseqName));
+    if (seqIdx >= 0 && static_cast<size_t>(seqIdx) < mo->anim.sequences.size()) {
+        return mo->anim.sequences[static_cast<size_t>(seqIdx)].fps;
+    }
+    return 0.0f;
 }
 
 void JNICALL JniMeshSetAnimMorphI(JNIEnv*, jobject thiz, jint elem, jfloat t, jboolean rec) {
@@ -4086,7 +4130,10 @@ const chrome::level::Runtime3daMesh* RuntimeJniBridge::GetCached3da(uint32_t mes
 
 void RuntimeJniBridge::RegisterMeshBrokenGlass(RuntimeMeshObject& mo) {
     // SRC: ChromeEngine2.c:60428-60501 (FUN_1007b2a0 called from CMeshObject::LoadMesh FUN_1007b390:
-    //      any element whose material has SurfaceID == 4 SRF_GLASS registers breakable glass age=5.0f, maxFrag=60.0f)
+    //      any element whose material has SurfaceID == 4 SRF_GLASS registers breakable glass age=5.0f, maxFrag=60.0f
+    //      and marks CMeshObject+0x728 = 1),
+    //      ChromeEngine2.c:156106/156501 (FUN_1013d940/FUN_1013e2f0 set element+0x210 |= 0x40 on break),
+    //      ChromeEngine2.c:27075 (FUN_10024220 skips rendering elements with flag 0x40)
     if (mo.meshAssetId == 0) return;
     const auto* mesh = GetCached3da(mo.meshAssetId);
     if (!mesh) return;
@@ -4095,7 +4142,17 @@ void RuntimeJniBridge::RegisterMeshBrokenGlass(RuntimeMeshObject& mo) {
     float worldMat[16]{};
     BuildObjectWorldMatrix(mo, worldMat);
     const std::filesystem::path dataDir = ResolveGamePath("Data");
-    mod->brokenGlassManager.AutoRegisterGlassElements(mo.handleId, *mesh, dataDir, worldMat);
+    const size_t glassCount = mod->brokenGlassManager.AutoRegisterGlassElements(mo.handleId, *mesh, dataDir, worldMat);
+    // Objects containing breakable SRF_GLASS elements hide those elements at runtime/save-load (flag 0x40),
+    // so they must render via SyncDynamicMeshes (per-element hiddenElements check) rather than immutable staticDrawItems.
+    // SRC: ChromeEngine2.c:60475 (FUN_1007b2a0 +0x728 = 1), 27075 (FUN_10024220 & 0x40), 156106 (FUN_1013d940 |= 0x40)
+    if (glassCount > 0 && mo.isStaticMapMesh) {
+        mo.isStaticMapMesh = false;
+        if (std::find(mod->dynamicMeshObjectIds.begin(), mod->dynamicMeshObjectIds.end(), mo.handleId) ==
+            mod->dynamicMeshObjectIds.end()) {
+            mod->dynamicMeshObjectIds.push_back(mo.handleId);
+        }
+    }
 }
 
 bool RuntimeJniBridge::InvokeCameraViewCallback(uint32_t camHandle, const char* methodName, int32_t viewId) {
@@ -4529,10 +4586,12 @@ bool RuntimeJniBridge::ActivateMeshOdeBiped(RuntimeMeshObject& mo) {
     };
     std::unordered_map<std::string, std::array<float, 16>> initialBoneMats;
     std::unordered_map<std::string, std::array<float, 6>> initialBoneAabbs;
+    std::unordered_map<std::string, int32_t> initialBoneElemIds;
     for (const char* bName : kRagdollBones) {
         int32_t elemId = FindElementIndexByName(mesh, std::string("Bip01 ") + bName);
         if (elemId < 0) elemId = FindElementIndexByName(mesh, bName);
         if (elemId >= 0) {
+            initialBoneElemIds[bName] = elemId;
             std::array<float, 16> mat{};
             if (ComputeMeshElementWorldMatrix(mo, elemId, mat.data())) {
                 initialBoneMats[bName] = mat;
@@ -4560,6 +4619,15 @@ bool RuntimeJniBridge::ActivateMeshOdeBiped(RuntimeMeshObject& mo) {
         mo.odeBiped.reset();
         return false;
     }
+    // Resolve and store meshElementId once per bone (FUN_1018af00 +0x150: zero per-frame string lookups)
+    // SRC: ChromeEngine2.c:198810-198960 (FUN_1018af00)
+    for (const auto& [bName, elemId] : initialBoneElemIds) {
+        mo.odeBiped->SetBoneMeshElementId(bName, elemId);
+    }
+    if (std::find(mod->activeOdeBipedHandles.begin(), mod->activeOdeBipedHandles.end(), mo.handleId) ==
+        mod->activeOdeBipedHandles.end()) {
+        mod->activeOdeBipedHandles.push_back(mo.handleId);
+    }
     // Stop standing CPhysics walk/gravity so the ragdoll drives the fallen body
     mo.physicsActive = false;
     mo.speed[0] = mo.speed[1] = mo.speed[2] = 0.0f;
@@ -4573,6 +4641,10 @@ void RuntimeJniBridge::DeactivateMeshOdeBiped(RuntimeMeshObject& mo) {
     //      200776-200845 (FUN_1018f4f0/f560 CODEBiped ODE resource teardown),
     //      30965-30996 (FUN_1002a150 CMeshElement+0xd4 overrideFlag reset)
     const bool hadRagdoll = (mo.odeBiped != nullptr) || !mo.elementWorldOverrides.empty();
+    if (auto* mod = ResolveOwnerModule(&mo)) {
+        auto& active = mod->activeOdeBipedHandles;
+        active.erase(std::remove(active.begin(), active.end(), mo.handleId), active.end());
+    }
     if (mo.odeBiped) {
         mo.odeBiped.reset();
     }
@@ -4586,46 +4658,63 @@ void RuntimeJniBridge::DeactivateMeshOdeBiped(RuntimeMeshObject& mo) {
 }
 
 void RuntimeJniBridge::UpdateMeshOdeBipeds(RuntimeModule& mod) {
-    // SRC: ChromeEngine2.c:200854-201020 (FUN_1018f6d0 auto-disable, FUN_1018f730 pose sync),
-    //      101398-101465 (FUN_100d98a0 overrideFlag=9)
-    for (uint32_t coH : mod.controlObjectIds) {
+    // Iterates only live/non-frozen CODEBiped ragdolls using pre-resolved meshElementId (zero allocs/frame).
+    // Frozen ragdolls are removed from activeOdeBipedHandles permanently (FUN_100d7f50 -> FUN_100d87d0 == 0).
+    // SRC: ChromeEngine2.c:100334-100340 (FUN_100d7f50), 100635-100650 (FUN_100d87d0),
+    //      101398-101465 (FUN_100d98a0 overrideFlag=9), 200776-201020 (FUN_1018f4f0/f6d0/f730)
+    if (mod.activeOdeBipedHandles.empty()) return;
+
+    std::vector<chrome::physics::OdeBipedBonePoseOut> poses;
+    poses.reserve(16u);
+
+    size_t i = 0u;
+    while (i < mod.activeOdeBipedHandles.size()) {
+        const uint32_t coH = mod.activeOdeBipedHandles[i];
         auto* mo = FindMeshObject(coH);
-        if (!mo || mo->deletedInEngine) continue;
+        if (!mo || mo->deletedInEngine) {
+            mod.activeOdeBipedHandles.erase(mod.activeOdeBipedHandles.begin() + static_cast<ptrdiff_t>(i));
+            continue;
+        }
         // EFlags._NO_BODY_PHYSICS = 0x0040 (JavaChromeEngine/Enums/EFlags.java:46)
-        if ((mo->flags & 0x0040u) != 0u) continue;
+        if ((mo->flags & 0x0040u) != 0u) {
+            ++i;
+            continue;
+        }
         if (mo->odeBipedRequested && !mo->odeBiped) {
-            ActivateMeshOdeBiped(*mo);
-        }
-        if (!mo->odeBiped || !mo->odeBiped->IsCreated()) continue;
-
-        const bool wasFrozen = mo->odeBiped->IsFrozen();
-        std::unordered_map<std::string, std::array<float, 16>> boneWorldMats;
-        mo->odeBiped->UpdatePoseSync(boneWorldMats);
-        if (boneWorldMats.empty()) continue;
-
-        if (!wasFrozen && mo->odeBiped->IsFrozen()) {
-            chrome::diag::LogLine("Ragdoll", "obj=" + mo->name + " " + mo->odeBiped->FormatDebugSnapshot());
-        }
-
-        const auto* mesh = GetCached3da(mo->meshAssetId);
-        if (!mesh) continue;
-        bool overridesInserted = false;
-        for (const auto& [bName, mat] : boneWorldMats) {
-            int32_t elemId = FindElementIndexByName(mesh, std::string("Bip01 ") + bName);
-            if (elemId < 0) elemId = FindElementIndexByName(mesh, bName);
-            if (elemId >= 0) {
-                auto [it, inserted] = mo->elementWorldOverrides.try_emplace(elemId);
-                if (inserted || it->second.overrideFlag != 9u) {
-                    overridesInserted = true;
-                }
-                std::memcpy(it->second.worldMat, mat.data(), sizeof(it->second.worldMat));
-                it->second.overrideFlag = 9u;
-                it->second.dirty = false;
+            if (!ActivateMeshOdeBiped(*mo)) {
+                ++i;
+                continue;
             }
         }
-        if (!wasFrozen || overridesInserted) {
-            ++mo->anim.animRevision;
-            RefreshControlObjectWorldTransform(*mo);
+        if (!mo->odeBiped || !mo->odeBiped->IsCreated() || mo->odeBiped->IsFrozen()) {
+            mod.activeOdeBipedHandles.erase(mod.activeOdeBipedHandles.begin() + static_cast<ptrdiff_t>(i));
+            continue;
+        }
+
+        if (!mo->odeBiped->UpdatePoseSyncDirect(poses) || poses.empty()) {
+            if (mo->odeBiped->IsFrozen()) {
+                mod.activeOdeBipedHandles.erase(mod.activeOdeBipedHandles.begin() + static_cast<ptrdiff_t>(i));
+            } else {
+                ++i;
+            }
+            continue;
+        }
+
+        for (const auto& pose : poses) {
+            if (pose.meshElementId < 0) continue;
+            auto& ov = mo->elementWorldOverrides[pose.meshElementId];
+            std::memcpy(ov.worldMat, pose.worldMat.data(), sizeof(ov.worldMat));
+            ov.overrideFlag = 9u;
+            ov.dirty = false;
+        }
+        ++mo->anim.animRevision;
+        RefreshControlObjectWorldTransform(*mo);
+
+        if (mo->odeBiped->IsFrozen()) {
+            chrome::diag::LogLine("Ragdoll", "obj=" + mo->name + " " + mo->odeBiped->FormatDebugSnapshot());
+            mod.activeOdeBipedHandles.erase(mod.activeOdeBipedHandles.begin() + static_cast<ptrdiff_t>(i));
+        } else {
+            ++i;
         }
     }
 }
@@ -5062,6 +5151,55 @@ void EvaluateMeshAnimElementWorldMatrices(
             std::memcpy(outWorldMats[bi].data(), localTrs, sizeof(localTrs));
         }
     }
+}
+
+bool RuntimeJniBridge::ComputeControlObjectWorldAabb(const RuntimeControlObject& co,
+                                                     float outMin[3],
+                                                     float outMax[3]) const {
+    // SRC: ChromeEngine2.dll:0x100585B0-0x100587CF (CControlObject::GetWorldAABB calls vtable+0xD8 local extents & transforms by co+0x80),
+    //      ChromeEngine2.dll:0x10081380-0x10081412 (CMeshObject::GetMeshExtents calls same vtable+0xD8)
+    auto transformLocalBox = [&](const float lmin[3], const float lmax[3]) {
+        float objMat[16]{};
+        BuildObjectWorldMatrix(co, objMat);
+        outMin[0] = outMin[1] = outMin[2] = 1e30f;
+        outMax[0] = outMax[1] = outMax[2] = -1e30f;
+        for (int i = 0; i < 8; ++i) {
+            const float lp[3] = {
+                (i & 1) ? lmax[0] : lmin[0],
+                (i & 2) ? lmax[1] : lmin[1],
+                (i & 4) ? lmax[2] : lmin[2]
+            };
+            float wp[3]{};
+            TransformPointMat4(objMat, lp, wp);
+            for (int k = 0; k < 3; ++k) {
+                outMin[k] = std::min(outMin[k], wp[k]);
+                outMax[k] = std::max(outMax[k], wp[k]);
+            }
+        }
+    };
+
+    if (co.handleType == RuntimeHandleType::MeshObject) {
+        const auto& mo = static_cast<const RuntimeMeshObject&>(co);
+        if (mo.meshAssetId != 0u || mo.hasCustomExtents) {
+            float lmin[3]{}, lmax[3]{};
+            ComputeMeshLocalExtents(mo, *this, lmin, lmax);
+            transformLocalBox(lmin, lmax);
+            return true;
+        }
+        if (mo.ellipsoid[0] > 0.0f && mo.ellipsoid[1] > 0.0f) {
+            const float r = mo.ellipsoid[0];
+            const float hh = mo.ellipsoid[1] * 0.5f;
+            const float cy = co.worldPos[1] + mo.ellipsoid[2];
+            outMin[0] = co.worldPos[0] - r; outMax[0] = co.worldPos[0] + r;
+            outMin[1] = cy - hh;            outMax[1] = cy + hh;
+            outMin[2] = co.worldPos[2] - r; outMax[2] = co.worldPos[2] + r;
+            return true;
+        }
+    }
+    outMin[0] = outMax[0] = co.worldPos[0];
+    outMin[1] = outMax[1] = co.worldPos[1];
+    outMin[2] = outMax[2] = co.worldPos[2];
+    return false;
 }
 
 } // namespace chrome::jvm

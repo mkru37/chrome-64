@@ -208,6 +208,18 @@ struct RuntimeOdeObjectSync {
     float squeezeDamageToApply = 0.0f;
     float squeezeDamageDir[3] = {0.0f, 1.0f, 0.0f};
     bool notifyOdePostUpdate = true;
+    // Per-step NonODE (Static & Moving) and contact-joint summary for OBJCOL_FLAG_AUTOATTACH (0x80000)
+    // SRC: ChromeEngine2.c:98395-98462 (FUN_100d39e0 MovingNonODEObjects, max depth at +0x20),
+    //      98620-98695 (FUN_100d4220 StaticObjects, max depth at +0x20),
+    //      98906-98988 (FUN_100d6360/FUN_100d6450), 107015-107058 (FUN_100e0fd0),
+    //      109899-109908 (FUN_100ea8d0), 110190-110200 (FUN_100eae10)
+    bool hadStaticNonOdeContact = false;
+    uint32_t bestStaticNonOdeObjectHandle = 0;
+    float bestStaticNonOdeNormalY = -1.0f;
+    bool hadMovingNonOdeContact = false;
+    uint32_t bestMovingNonOdeObjectHandle = 0;
+    float bestMovingNonOdeNormalY = -1.0f;
+    bool hadAnyContactJoint = false;
 };
 
 // Global ODE Physics Manager (x86 counterpart: CODEPhysicsManager)
@@ -219,6 +231,9 @@ public:
     using SyncCallback = std::function<void(const RuntimeOdeObjectSync&)>;
     // SRC: ChromeEngine2.c:98257-98272, 98840-98905 (FUN_100d6250 non-ODE filter, FUN_100d6290 interaction filter)
     using NonOdeObjectFilterCallback = std::function<bool(uint32_t ownerControlObjectHandle, uint32_t targetObjectHandle)>;
+    // Distinguishes static .map buildings/floors from moving/animated NonODEObjects (doors/lifts) in geomTriCache
+    // SRC: ChromeEngine2.c:108787 (StaticObjects), 111374 (MovingNonODEObjects), Data/Physics/ODEWorld.scr:37-42
+    using OdeMovingNonOdePredicate = std::function<bool(uint32_t objectHandle)>;
 
     RuntimeOdeWorld();
     ~RuntimeOdeWorld();
@@ -235,12 +250,16 @@ public:
     // Binds external terrain & static collision world (non-owning pointers)
     void SetTerrainSampler(const chrome::scene::RuntimeTerrainSampler* sampler) { terrainSampler_ = sampler; }
     void SetCollisionWorld(const chrome::scene::RuntimeCollisionWorld* world);
+    // Invalidates per-geom StaticObjectsDistance(60) triangle cache when static element collision changes (e.g. broken glass)
+    // SRC: ChromeEngine2.c:28286 (FUN_10025d90), 108787 (StaticObjects), 156106 (FUN_1013d940), Data/Physics/ODEWorld.scr:37-42
+    void InvalidateGeomTriCache();
     void SetCollisionCallback(CollisionCallback cb) { collisionCallback_ = std::move(cb); }
     void SetSyncCallback(SyncCallback cb) { syncCallback_ = std::move(cb); }
     void SetNonOdeObjectFilter(NonOdeObjectFilterCallback cb) { nonOdeObjectFilter_ = std::move(cb); }
     // Animated element world-matrix provider for NonODEObjects (doors, lifts, gates)
     // SRC: ChromeEngine2.c:28178-28600 (FUN_10025d90), 111374 (MovingNonODEObjects)
     void SetElementMatrixProvider(chrome::scene::ElementMatrixProvider cb) { elemMatProvider_ = std::move(cb); }
+    void SetMovingNonOdePredicate(OdeMovingNonOdePredicate pred) { movingNonOdePredicate_ = std::move(pred); }
 
     // Fixed-timestep update called from CLevel::Update (64 Hz = 0.015625 s), no double timeScale
     // SRC: ChromeEngine2.c:18192-18255 (FUN_1000e890, FUN_1000e900)
@@ -250,6 +269,7 @@ public:
     // SRC: ChromeEngine2.c:107356-107432 (FUN_100e1730)
     void Step(float dtSec);
     uint64_t StepCount() const { return stepCount_; }
+    uint64_t GeomTriCacheRebuildCount() const { return geomTriCacheRebuildCount_; }
 
     // World configuration getters/setters (Chrome units: cm/s^2, seconds)
     RuntimeOdeWorldConfig& Config() { return config_; }
@@ -441,6 +461,7 @@ private:
     RuntimeOdeWorldConfig config_{};
     float stepAccumulatorSec_ = 0.0f;
     uint64_t stepCount_ = 0u;
+    uint64_t geomTriCacheRebuildCount_ = 0u;
 
     RuntimeOdeHandleTable handles_;
     int32_t globalSpaceHandle_ = 0;
@@ -460,6 +481,7 @@ private:
     CollisionCallback collisionCallback_;
     SyncCallback syncCallback_;
     NonOdeObjectFilterCallback nonOdeObjectFilter_;
+    OdeMovingNonOdePredicate movingNonOdePredicate_;
     chrome::scene::ElementMatrixProvider elemMatProvider_;
 };
 

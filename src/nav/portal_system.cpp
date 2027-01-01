@@ -2,6 +2,9 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
+#include <cstring>
+#include <unordered_set>
 
 namespace chrome::nav {
 
@@ -16,10 +19,57 @@ bool RuntimePortalSystem::CaseInsensitiveEquals(const std::string& a, const std:
     return true;
 }
 
-bool RuntimePortalSystem::PointInsideAabb(const float p[3], const float bmin[3], const float bmax[3]) {
-    return p[0] >= bmin[0] && p[0] <= bmax[0] &&
-           p[1] >= bmin[1] && p[1] <= bmax[1] &&
-           p[2] >= bmin[2] && p[2] <= bmax[2];
+void RuntimePortalSystem::InvertAffineColMajor4x4(const float m[16], float out[16]) {
+    // Column-major 4x4 affine inverse (mirrors CMatrix::Invert / FUN_1002a0f0 used by FUN_1001cda0)
+    // SRC: ChromeEngine2.c:22015-22026 (FUN_1001cda0 -> FUN_1002a0f0)
+    const float a00 = m[0], a01 = m[4], a02 = m[8];
+    const float a10 = m[1], a11 = m[5], a12 = m[9];
+    const float a20 = m[2], a21 = m[6], a22 = m[10];
+
+    const float c00 =  (a11 * a22 - a12 * a21);
+    const float c01 = -(a10 * a22 - a12 * a20);
+    const float c02 =  (a10 * a21 - a11 * a20);
+    const float c10 = -(a01 * a22 - a02 * a21);
+    const float c11 =  (a00 * a22 - a02 * a20);
+    const float c12 = -(a00 * a21 - a01 * a20);
+    const float c20 =  (a01 * a12 - a02 * a11);
+    const float c21 = -(a00 * a12 - a02 * a10);
+    const float c22 =  (a00 * a11 - a01 * a10);
+
+    const float det = a00 * c00 + a01 * c01 + a02 * c02;
+    if (std::fabs(det) < 1e-8f) {
+        const float ident[16] = {
+            1.0f, 0.0f, 0.0f, 0.0f,
+            0.0f, 1.0f, 0.0f, 0.0f,
+            0.0f, 0.0f, 1.0f, 0.0f,
+            0.0f, 0.0f, 0.0f, 1.0f,
+        };
+        std::memcpy(out, ident, sizeof(ident));
+        return;
+    }
+
+    const float invDet = 1.0f / det;
+    out[0]  = c00 * invDet; out[1]  = c01 * invDet; out[2]  = c02 * invDet; out[3]  = 0.0f;
+    out[4]  = c10 * invDet; out[5]  = c11 * invDet; out[6]  = c12 * invDet; out[7]  = 0.0f;
+    out[8]  = c20 * invDet; out[9]  = c21 * invDet; out[10] = c22 * invDet; out[11] = 0.0f;
+
+    const float tx = m[12], ty = m[13], tz = m[14];
+    out[12] = -(out[0] * tx + out[4] * ty + out[8]  * tz);
+    out[13] = -(out[1] * tx + out[5] * ty + out[9]  * tz);
+    out[14] = -(out[2] * tx + out[6] * ty + out[10] * tz);
+    out[15] = 1.0f;
+}
+
+bool RuntimePortalSystem::PointInsideSector(const float worldPos[3], const RuntimePortalSector& sec) {
+    // Transform worldPos into sector local space via invWorldMatrix and test strict 0x003A bounds
+    // SRC: ChromeEngine2.c:22015-22026 (FUN_1001cda0: pfVar10=invWorldMatrix, strict min < local < max)
+    const float* m = sec.invWorldMatrix;
+    const float lx = m[0] * worldPos[0] + m[4] * worldPos[1] + m[8]  * worldPos[2] + m[12];
+    const float ly = m[1] * worldPos[0] + m[5] * worldPos[1] + m[9]  * worldPos[2] + m[13];
+    const float lz = m[2] * worldPos[0] + m[6] * worldPos[1] + m[10] * worldPos[2] + m[14];
+    return lx > sec.boundsMin[0] && lx < sec.boundsMax[0] &&
+           ly > sec.boundsMin[1] && ly < sec.boundsMax[1] &&
+           lz > sec.boundsMin[2] && lz < sec.boundsMax[2];
 }
 
 void RuntimePortalSystem::Clear() {
@@ -53,14 +103,27 @@ void RuntimePortalSystem::BuildFromLevelMap(const chrome::level::RuntimeLevelMap
                 sector.groupHandleId = it->second;
             }
         }
+        if (obj.has_world_matrix) {
+            // SRC: ChromeEngine2.c:22015-22026 (FUN_1001cda0 uses invWorldMatrix FUN_1002a0f0 for chunk 0x003A bounds)
+            std::memcpy(sector.worldMatrix, obj.world_matrix, sizeof(sector.worldMatrix));
+            InvertAffineColMajor4x4(sector.worldMatrix, sector.invWorldMatrix);
+        }
         if (obj.has_extents) {
-            sector.hasBounds = true;
-            sector.boundsMin[0] = std::min(obj.extents[0], obj.extents[3]);
-            sector.boundsMin[1] = std::min(obj.extents[1], obj.extents[4]);
-            sector.boundsMin[2] = std::min(obj.extents[2], obj.extents[5]);
-            sector.boundsMax[0] = std::max(obj.extents[0], obj.extents[3]);
-            sector.boundsMax[1] = std::max(obj.extents[1], obj.extents[4]);
-            sector.boundsMax[2] = std::max(obj.extents[2], obj.extents[5]);
+            const float minX = std::min(obj.extents[0], obj.extents[3]);
+            const float minY = std::min(obj.extents[1], obj.extents[4]);
+            const float minZ = std::min(obj.extents[2], obj.extents[5]);
+            const float maxX = std::max(obj.extents[0], obj.extents[3]);
+            const float maxY = std::max(obj.extents[1], obj.extents[4]);
+            const float maxZ = std::max(obj.extents[2], obj.extents[5]);
+            if (maxX > minX && maxY > minY && maxZ > minZ) {
+                sector.hasBounds = true;
+                sector.boundsMin[0] = minX;
+                sector.boundsMin[1] = minY;
+                sector.boundsMin[2] = minZ;
+                sector.boundsMax[0] = maxX;
+                sector.boundsMax[1] = maxY;
+                sector.boundsMax[2] = maxZ;
+            }
         }
         sector.isOuterSector = false;
         sector.portalFlags = kFlagPortalObject;
@@ -220,16 +283,82 @@ int32_t RuntimePortalSystem::FindPortalForDoor(int32_t ownerGroupUniqueId,
 }
 
 int32_t RuntimePortalSystem::FindSectorContainingPoint(const float pos[3]) const {
-    // SRC: ChromeEngine2.c:25630-25760 (chunk 0x003A AABB containment)
+    // SRC: ChromeEngine2.c:22015-22026 (FUN_1001cda0: local-space chunk 0x003A containment via invWorldMatrix)
     if (!pos) return kOuterSectorUniqueId;
     for (const auto& kv : sectors_) {
         const auto& sec = kv.second;
         if (sec.isOuterSector || !sec.hasBounds) continue;
-        if (PointInsideAabb(pos, sec.boundsMin, sec.boundsMax)) {
+        if (PointInsideSector(pos, sec)) {
             return sec.groupUniqueId;
         }
     }
     return kOuterSectorUniqueId;
+}
+
+std::vector<int32_t> RuntimePortalSystem::FindSectorsContainingPoint(const float pos[3]) const {
+    // SRC: ChromeEngine2.c:22015-22048 (FUN_1001cda0 collects all portal sectors containing camPos)
+    std::vector<int32_t> result;
+    if (!pos) return result;
+    for (const auto& kv : sectors_) {
+        const auto& sec = kv.second;
+        if (sec.isOuterSector || !sec.hasBounds) continue;
+        if (PointInsideSector(pos, sec)) {
+            result.push_back(sec.groupUniqueId);
+        }
+    }
+    return result;
+}
+
+PortalCameraVisibility RuntimePortalSystem::EvaluateCameraVisibility(const float camPos[3]) const {
+    // SRC: ChromeEngine2.c:21963-22055 (FUN_1001cda0: CLevel::UpdatePortalVisibility),
+    //      58080-58320 (CGroupObject::vtable+0x6c: recursive traversal through open linked portals
+    //      checking sector+0x2fd isOuterSector with cycle guard +0x2fc)
+    PortalCameraVisibility vis{};
+    if (!camPos) {
+        return vis;
+    }
+
+    const std::vector<int32_t> startSectors = FindSectorsContainingPoint(camPos);
+    if (startSectors.empty()) {
+        vis.cameraInside = false;
+        vis.outdoorVisible = true;
+        return vis;
+    }
+
+    vis.cameraInside = true;
+    vis.outdoorVisible = false;
+
+    std::unordered_set<int32_t> visited;
+    std::vector<int32_t> stack = startSectors;
+    while (!stack.empty()) {
+        const int32_t uid = stack.back();
+        stack.pop_back();
+        if (!visited.insert(uid).second) {
+            continue;
+        }
+        const auto* sec = FindSector(uid);
+        if (!sec) {
+            continue;
+        }
+        if (sec->isOuterSector) {
+            vis.outdoorVisible = true;
+            return vis;
+        }
+        for (int32_t ph : sec->portalHandleIds) {
+            const auto* link = FindPortal(ph);
+            if (!link || !link->linked || !link->isOpen) {
+                continue;
+            }
+            if (link->dstGroupUniqueId == kOuterSectorUniqueId) {
+                vis.outdoorVisible = true;
+                return vis;
+            }
+            if (visited.find(link->dstGroupUniqueId) == visited.end()) {
+                stack.push_back(link->dstGroupUniqueId);
+            }
+        }
+    }
+    return vis;
 }
 
 int32_t RuntimePortalSystem::CheckPortalSystemActive(const float camPos[3], bool currentlyActive) const {

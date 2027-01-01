@@ -788,6 +788,72 @@ void RuntimeOdeBiped::UpdatePoseSync(std::unordered_map<std::string, std::array<
     }
 }
 
+void RuntimeOdeBiped::SetBoneMeshElementId(const std::string& boneName, int32_t meshElementId) {
+    // SRC: ChromeEngine2.c:198810-198960 (FUN_1018af00 +0x150: element indices resolved once at Create)
+    const std::string key = ToLowerAscii(boneName);
+    for (auto& bone : bones_) {
+        if (ToLowerAscii(bone.boneName) == key) {
+            bone.meshElementId = meshElementId;
+            return;
+        }
+    }
+}
+
+bool RuntimeOdeBiped::UpdatePoseSyncDirect(std::vector<OdeBipedBonePoseOut>& outPoses) {
+    // Zero-allocation pose sync for active CODEBiped ragdolls; skips frozen bipeds immediately.
+    // SRC: ChromeEngine2.c:100334-100340 (FUN_100d7f50), 100635-100650 (FUN_100d87d0),
+    //      200776-201020 (FUN_1018f4f0/f6d0/f730)
+    outPoses.clear();
+    if (!created_ || frozen_ || !world_) {
+        return false;
+    }
+
+    const uint64_t curStep = world_->StepCount();
+    const uint64_t stepsDelta = (curStep >= lastSyncedStepCount_) ? (curStep - lastSyncedStepCount_) : 0u;
+    lastSyncedStepCount_ = curStep;
+
+    if (stepsDelta > 0u) {
+        simulatedSteps_ += stepsDelta;
+        activeExplosion_.remainingDurationSec = 0.0f;
+    }
+
+    outPoses.reserve(bones_.size());
+    bool allDisabled = !bones_.empty();
+    for (const auto& bone : bones_) {
+        const RuntimeOdeBody* body = world_->FindBody(bone.bodyHandle);
+        if (!body) continue;
+        if (body->enabled) {
+            allDisabled = false;
+        }
+        OdeBipedBonePoseOut pose{};
+        pose.meshElementId = bone.meshElementId;
+        SyncMeshElementMatrixFromOdeBody(*body, pose.worldMat.data());
+        // Subtract rotated local AABB center (+0x2c8) to recover bone pivot world position
+        // SRC: ChromeEngine2.c:198944-198956 (FUN_1018af00), 199715-199722 (FUN_1018cce0), 200173-200178 (FUN_1018d930)
+        float worldCenterOffCm[3]{};
+        MulMat3Vec3(body->rot, bone.aabbCenterCm, worldCenterOffCm);
+        pose.worldMat[12] -= worldCenterOffCm[0];
+        pose.worldMat[13] -= worldCenterOffCm[1];
+        pose.worldMat[14] -= worldCenterOffCm[2];
+        outPoses.push_back(pose);
+    }
+
+    if (allDisabled) {
+        frozenBoneMatrices_.clear();
+        size_t poseIdx = 0u;
+        for (const auto& bone : bones_) {
+            if (!world_->FindBody(bone.bodyHandle)) continue;
+            if (poseIdx < outPoses.size()) {
+                frozenBoneMatrices_[bone.boneName] = outPoses[poseIdx].worldMat;
+                ++poseIdx;
+            }
+        }
+        frozen_ = true;
+        ReleaseOdeResources();
+    }
+    return true;
+}
+
 void RuntimeOdeBiped::ApplyExplosionForcesOnce(const ActiveExplosion& exp) {
     // SRC: Data/Physics/ODEBiped.scr:8-11,38-53, ChromeEngine2.c:62780-62825 (FUN_1007fdd0/fe90), 201276-201296
     if (!created_ || frozen_ || !world_ || bones_.empty()) return;

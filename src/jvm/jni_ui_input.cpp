@@ -1794,6 +1794,14 @@ bool RuntimeJniBridge::LoadFont(const std::string& fontId,
         return false;
     }
 
+    // Global CFontMgr deduplication + refcounting: if fontId is already loaded, increment
+    // refCount (+0x2578) and keep the existing glyphs, char mappings, and global GPU texture (+0x2574).
+    // SRC: ChromeEngine2.c:119476-119480 (FUN_10107940: FUN_10108090 -> *(pbVar3 + 0x2578) += 1)
+    if (auto it = loadedFonts_.find(fontId); it != loadedFonts_.end() && it->second.loaded) {
+        it->second.refCount += 1;
+        return true;
+    }
+
     const std::string cleanTtf = TrimWhitespace(ttfName);
     const bool isBold = (style != 0);
 
@@ -1851,18 +1859,28 @@ bool RuntimeJniBridge::LoadFont(const std::string& fontId,
         loaded.glyphs[i].origU1 = bmp.glyphs[i].origU1;
         loaded.glyphs[i].origU2 = bmp.glyphs[i].origU2;
     }
+    loaded.refCount = 1;
     loaded.loaded = true;
     loadedFonts_[fontId] = std::move(loaded);
     return true;
 }
 
 void RuntimeJniBridge::ReleaseFont(const std::string& fontId) {
-    // SRC: ChromeEngine2.c:121170, GameObject.java:3010
-    loadedFonts_.erase(fontId);
+    // Decrement refCount (+0x2578) and remove font only when refCount drops below 1.
+    // SRC: ChromeEngine2.c:119943-119995 (FUN_10107f10), GameObject.java:3010
+    auto it = loadedFonts_.find(fontId);
+    if (it == loadedFonts_.end()) {
+        return;
+    }
+    it->second.refCount -= 1;
+    if (it->second.refCount < 1) {
+        loadedFonts_.erase(it);
+    }
 }
 
 void RuntimeJniBridge::ReleaseFontTexture(const std::string& fontId) {
-    // SRC: ChromeEngine2.c:121210, GameObject.java:3015
+    // Releases GPU texture (+0x2574 = 0) while preserving font metadata so next render re-uploads lazily.
+    // SRC: ChromeEngine2.c:120002-120046 (FUN_10107fd0), GameObject.java:3015
     if (auto it = loadedFonts_.find(fontId); it != loadedFonts_.end()) {
         it->second.gpuTexHandle = 0;
         it->second.gpuMaterialBinding = 0;
@@ -1870,7 +1888,8 @@ void RuntimeJniBridge::ReleaseFontTexture(const std::string& fontId) {
 }
 
 void RuntimeJniBridge::ReleaseFontsTextures() {
-    // SRC: ChromeEngine2.c:121250, GameObject.java:3020
+    // Releases all font GPU textures (+0x2574 = 0) in global CFontMgr.
+    // SRC: ChromeEngine2.c:120052-120063 (FUN_10108050), GameObject.java:3020
     for (auto& [id, f] : loadedFonts_) {
         f.gpuTexHandle = 0;
         f.gpuMaterialBinding = 0;

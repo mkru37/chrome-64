@@ -240,6 +240,31 @@ bool RuntimeJniBridge::CacheJniFields(std::string& outError) {
         return false;
     }
 
+    // E11-03: Cache base empty handler methodIDs so InvokeHandler / StepControlObjectPhysics skip unoverridden stubs.
+    // SRC: ChromeEngine2.c:78303-78328 (FUN_1009ffc0), 78675-78695 (FUN_100a0530), docs/re/E11-03-geometry-fx-physics-cpu-optimization.md §3.1
+    auto tryGetMid = [&](jclass cls, const char* name, const char* sig) -> void* {
+        if (!cls) return nullptr;
+        jmethodID m = env->GetMethodID(cls, name, sig);
+        if (env->ExceptionCheck() == JNI_TRUE) {
+            env->ExceptionClear();
+            return nullptr;
+        }
+        return static_cast<void*>(m);
+    };
+    // SRC: ChromeEngine2.dll:0x1005FE4B (OnPhysicsUpdate (FF)V slot 0x0b), JavaChromeEngine/ControlObject.java:1230
+    baseGameObjectOnFrameMid_ = tryGetMid(goCls, "OnFrame", "()V");
+    baseGameObjectOnPostUpdateMid_ = tryGetMid(goCls, "OnPostUpdate", "()V");
+    baseControlObjectOnPhysicsUpdateMid_ =
+        tryGetMid(static_cast<jclass>(controlObjectClassRef_), "OnPhysicsUpdate", "(FF)V");
+    if (jclass stateCls = env->FindClass("State")) {
+        baseStateOnFrameMid_ = tryGetMid(stateCls, "OnFrame", "()V");
+        baseStateOnPostUpdateMid_ = tryGetMid(stateCls, "OnPostUpdate", "()V");
+        baseStateOnPhysicsUpdateMid_ = tryGetMid(stateCls, "OnPhysicsUpdate", "(FF)V");
+        env->DeleteLocalRef(stateCls);
+    } else if (env->ExceptionCheck() == JNI_TRUE) {
+        env->ExceptionClear();
+    }
+
     jclass pkCls = static_cast<jclass>(parseKeywordClassRef_);
     parseKeywordIdField_ = env->GetFieldID(pkCls, "nID", "I");
     parseKeywordCtor_ = env->GetMethodID(pkCls, "<init>", "()V");
@@ -732,6 +757,9 @@ uint32_t RuntimeJniBridge::CreateJavaObject(const std::string& className,
                            handleType == RuntimeHandleType::MeshObject ||
                            handleType == RuntimeHandleType::LightObject) {
                     ownerMod->controlObjectIds.push_back(handle);
+                    if (handleType == RuntimeHandleType::MeshObject) {
+                        ownerMod->dynamicMeshObjectIds.push_back(handle);
+                    }
                 }
             }
         }
@@ -802,6 +830,9 @@ bool RuntimeJniBridge::SyncAndLoadMeshFromJavaField(RuntimeMeshObject& mo) {
 
     mo.meshAssetId = assetId;
     if (const auto* mesh = GetCached3da(assetId)) {
+        // SRC: Original/ChromeEngine2.dll:0x1007bf20-0x1007bf30 (CModelObject vtable+0xf0 unconditionally copies CMesh+0x264 -> CControlObject+0x294 objectSize),
+        //      ChromeEngine2.c:26883-26886 (FUN_100237b0 CMesh+0x264)
+        mo.objectSize = mesh->mesh_size;
         mo.hiddenElements.assign(mesh->elements.size(), false);
         mo.elementCollisionEnabled.assign(mesh->elements.size(), true);
         mo.elementSkins.assign(mesh->elements.size(), std::string());
@@ -812,10 +843,52 @@ bool RuntimeJniBridge::SyncAndLoadMeshFromJavaField(RuntimeMeshObject& mo) {
             siblingScr.replace_extension(".scr");
             LoadMeshAnimSeqFile(mo, siblingScr.string());
         }
+        // SRC: ChromeEngine2.c:60371-60395 (FUN_1007b170 -> FUN_1007b390 LoadMesh registers collision on module)
+        RegisterMeshCollisionInstance(mo);
         // SRC: ChromeEngine2.c:60428-60501 (FUN_1007b2a0 called from CMeshObject::LoadMesh FUN_1007b390)
         RegisterMeshBrokenGlass(mo);
     }
     return true;
+}
+
+void RuntimeJniBridge::RegisterMeshCollisionInstance(RuntimeMeshObject& mo) {
+    // SRC: ChromeEngine2.c:60371-60395 (FUN_1007b170 CMeshObject::OnInit -> vtable+0xf4 LoadMesh FUN_1007b390),
+    //      ChromeEngine2.c:19106/19301 (0x09), 99031/211413 (0x21), 177992 (0x2000), JavaChromeEngine/Enums/EFlags.java:11,29,41,63
+    auto* mod = ResolveOwnerModule(&mo);
+    if (!mod) {
+        return;
+    }
+    if (mo.collisionInstanceId != 0u) {
+        const size_t oldIdx = static_cast<size_t>(mo.collisionInstanceId - 1u);
+        CHROME_VERIFY(oldIdx < mod->collisionWorld.instances.size(),
+                      "RegisterMeshCollisionInstance: out-of-bounds collisionInstanceId");
+        CHROME_VERIFY(mod->collisionWorld.instances[oldIdx].object_id == mo.handleId,
+                      "RegisterMeshCollisionInstance: stale collisionInstanceId owner mismatch");
+        mod->collisionWorld.instances[oldIdx].enabled = false;
+        mo.collisionInstanceId = 0u;
+    }
+    const auto* mesh = GetCached3da(mo.meshAssetId);
+    if (!mesh || !mesh->has_collision || mesh->collision.Empty()) {
+        return;
+    }
+    const float sx = (mo.scale[0] != 0.0f) ? mo.scale[0] : 1.0f;
+    const float sy = (mo.scale[1] != 0.0f) ? mo.scale[1] : 1.0f;
+    const float sz = (mo.scale[2] != 0.0f) ? mo.scale[2] : 1.0f;
+    const float worldMat[16] = {
+        mo.basisRight[0] * sx,   mo.basisRight[1] * sx,   mo.basisRight[2] * sx,   0.0f,
+        mo.basisUp[0] * sy,      mo.basisUp[1] * sy,      mo.basisUp[2] * sy,      0.0f,
+        mo.basisForward[0] * sz, mo.basisForward[1] * sz, mo.basisForward[2] * sz, 0.0f,
+        mo.worldPos[0],          mo.worldPos[1],          mo.worldPos[2],          1.0f
+    };
+    chrome::level::Runtime3daCollisionData copyColl = mesh->collision;
+    const uint32_t collMeshIdx = mod->collisionWorld.AddCollisionMesh(std::move(copyColl));
+    const bool blocksMove = (mo.flags & 0x0020u) != 0u;
+    const bool blocksTrace = (mo.flags & 0x0008u) != 0u;
+    const bool blocksFxParticle = (mo.flags & 0x2000u) != 0u;
+    if (mod->collisionWorld.AddInstance(mo.handleId, false, collMeshIdx, worldMat, blocksMove, blocksTrace, blocksFxParticle)) {
+        mo.collisionInstanceId = static_cast<uint32_t>(mod->collisionWorld.instances.size());
+        SyncControlObjectCollision(mo);
+    }
 }
 
 void RuntimeJniBridge::InitJavaObject(uint32_t handle) {
@@ -978,6 +1051,10 @@ bool RuntimeJniBridge::DestroyJavaObject(uint32_t handle) {
         if (auto* mod = FindModule(obj->ownerModuleHandle)) {
             auto& coIds = mod->controlObjectIds;
             coIds.erase(std::remove(coIds.begin(), coIds.end(), handle), coIds.end());
+            auto& dmIds = mod->dynamicMeshObjectIds;
+            dmIds.erase(std::remove(dmIds.begin(), dmIds.end(), handle), dmIds.end());
+            auto& bipIds = mod->activeOdeBipedHandles;
+            bipIds.erase(std::remove(bipIds.begin(), bipIds.end(), handle), bipIds.end());
             auto& chIds = mod->childObjectIds;
             chIds.erase(std::remove(chIds.begin(), chIds.end(), handle), chIds.end());
             if (obj->uniqueId >= 0) {
@@ -985,6 +1062,17 @@ bool RuntimeJniBridge::DestroyJavaObject(uint32_t handle) {
                     mapIt != mod->mapObjectIdToHandle.end() && mapIt->second == handle) {
                     mod->mapObjectIdToHandle.erase(mapIt);
                 }
+            }
+            // SRC: ChromeEngine2.c:55113-55116 (CControlObject::~CControlObject -> FUN_10009630),
+            //      55285-55291 (FUN_10058bb0 CControlObject::SetLevel -> FUN_10009630)
+            if (auto* mo = FindMeshObject(handle); mo && mo->collisionInstanceId != 0u) {
+                const size_t idx = static_cast<size_t>(mo->collisionInstanceId - 1u);
+                CHROME_VERIFY(idx < mod->collisionWorld.instances.size(),
+                              "DestroyJavaObject: out-of-bounds collisionInstanceId");
+                CHROME_VERIFY(mod->collisionWorld.instances[idx].object_id == handle,
+                              "DestroyJavaObject: collisionInstanceId owner mismatch");
+                mod->collisionWorld.instances[idx].enabled = false;
+                mo->collisionInstanceId = 0u;
             }
         }
         obj->ownerModuleHandle = 0;
@@ -1035,6 +1123,10 @@ void RuntimeJniBridge::AcquireObjectModule(uint32_t sourceHandle, uint32_t targe
     if (oldMod != nullptr) {
         auto& coIds = oldMod->controlObjectIds;
         coIds.erase(std::remove(coIds.begin(), coIds.end(), targetHandle), coIds.end());
+        auto& dmIds = oldMod->dynamicMeshObjectIds;
+        dmIds.erase(std::remove(dmIds.begin(), dmIds.end(), targetHandle), dmIds.end());
+        auto& bipIds = oldMod->activeOdeBipedHandles;
+        bipIds.erase(std::remove(bipIds.begin(), bipIds.end(), targetHandle), bipIds.end());
         auto& chIds = oldMod->childObjectIds;
         chIds.erase(std::remove(chIds.begin(), chIds.end(), targetHandle), chIds.end());
         if (target->handleType == RuntimeHandleType::Sprite) {
@@ -1054,9 +1146,11 @@ void RuntimeJniBridge::AcquireObjectModule(uint32_t sourceHandle, uint32_t targe
         }
         if (auto* mo = FindMeshObject(targetHandle); mo && mo->collisionInstanceId != 0u) {
             const size_t idx = static_cast<size_t>(mo->collisionInstanceId - 1u);
-            if (idx < oldMod->collisionWorld.instances.size()) {
-                oldMod->collisionWorld.instances[idx].enabled = false;
-            }
+            CHROME_VERIFY(idx < oldMod->collisionWorld.instances.size(),
+                          "AcquireObjectModule: out-of-bounds collisionInstanceId");
+            CHROME_VERIFY(oldMod->collisionWorld.instances[idx].object_id == targetHandle,
+                          "AcquireObjectModule: collisionInstanceId owner mismatch");
+            oldMod->collisionWorld.instances[idx].enabled = false;
             mo->collisionInstanceId = 0u;
         }
     }
@@ -1087,6 +1181,20 @@ void RuntimeJniBridge::AcquireObjectModule(uint32_t sourceHandle, uint32_t targe
             if (std::find(newMod->controlObjectIds.begin(), newMod->controlObjectIds.end(), targetHandle) ==
                 newMod->controlObjectIds.end()) {
                 newMod->controlObjectIds.push_back(targetHandle);
+            }
+            if (auto* mo = FindMeshObject(targetHandle); mo && !mo->isStaticMapMesh) {
+                if (std::find(newMod->dynamicMeshObjectIds.begin(), newMod->dynamicMeshObjectIds.end(), targetHandle) ==
+                    newMod->dynamicMeshObjectIds.end()) {
+                    newMod->dynamicMeshObjectIds.push_back(targetHandle);
+                }
+                const bool hasActiveOrPendingRagdoll =
+                    (mo->odeBipedRequested && !mo->odeBiped) ||
+                    (mo->odeBiped && !mo->odeBiped->IsFrozen());
+                if (hasActiveOrPendingRagdoll &&
+                    std::find(newMod->activeOdeBipedHandles.begin(), newMod->activeOdeBipedHandles.end(), targetHandle) ==
+                        newMod->activeOdeBipedHandles.end()) {
+                    newMod->activeOdeBipedHandles.push_back(targetHandle);
+                }
             }
         }
     }

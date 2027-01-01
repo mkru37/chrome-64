@@ -347,6 +347,23 @@ struct Runtime3daMesh {
     std::vector<int16_t> material_surface_ids;
     std::vector<Runtime3daElement> elements;
     Runtime3daCollisionData collision;
+    // Cached whole-mesh local-space AABB across renderable elements (for FUN_10058e50 CControlObject::GetWorldAABB)
+    // SRC: ChromeEngine2.c:55460-55515 (FUN_10058e50)
+    bool has_local_aabb = false;
+    float local_aabb_min[3] = {0.0f, 0.0f, 0.0f};
+    float local_aabb_max[3] = {0.0f, 0.0f, 0.0f};
+    // Cached coarse bounding box in root element[0] local space (CModelObject+0x2AC / CMeshObject+0x5D0)
+    // and object-space extents box (CModelObject+0x270 / CMeshObject+0x594 = FUN_10024040(elem[0].rest_matrix, coarse_box)).
+    // Used by ECollTraceFlags._COARSE_BOX (1), _COARSE_ELIPSOID (2), and _EXTENTS (6) in CMeshObject::Trace (0x1007AB60/ABA7/AD7E).
+    // SRC: ChromeEngine2.c:26743-26873 (FUN_100237b0), 27014-27050 (FUN_10024040), Original/ChromeEngine2.dll:0x1007AB60-0x1007AD9B
+    bool has_coarse_box = false;
+    float coarse_box_min[3] = {0.0f, 0.0f, 0.0f};
+    float coarse_box_max[3] = {0.0f, 0.0f, 0.0f};
+    float extents_box_min[3] = {0.0f, 0.0f, 0.0f};
+    float extents_box_max[3] = {0.0f, 0.0f, 0.0f};
+    // Full 3D diagonal of extents_box (CMesh+0x264), copied to CControlObject::objectSize (+0x294) on LoadMesh
+    // SRC: ChromeEngine2.c:26883-26886 (FUN_100237b0), Original/ChromeEngine2.dll:0x1007bf20-0x1007bf30
+    float mesh_size = 0.0f;
 };
 
 // Propagates material SurfaceFlag (+0x150) and SurfaceID (+0x152) into octree & anim_meshes

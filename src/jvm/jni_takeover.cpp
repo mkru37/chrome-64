@@ -1000,7 +1000,15 @@ jboolean JNICALL JniGameObjectNativeSGLoad(JNIEnv*, jobject thiz, jobject chunkO
             mo->colorEnabled = colorEnabled;
             mo->alphaEnabled = alphaEnabled;
             mo->facingObserver = facingObserver;
-            mo->traceCollType = traceCollType;
+            // SRC: ChromeEngine2.c:60417 (FUN_1007b1e0: default traceCollType = 1 _COARSE_BOX),
+            //      ChromeEngine2.c:63420 (FUN_10080d80: saves +0x66C),
+            //      Original/ChromeEngine2.dll:0x1007AB49-0x1007AD7B (CMeshObject::Trace switch 1..6),
+            //      JavaChromeEngine/Enums/ECollTraceFlags.java:5-21 (valid enum range is 1..6; 0 is invalid)
+            // Legacy pre-QA-126 saves wrote 0 for objects whose traceCollType came from .map chunk 0x000E;
+            // only apply saved traceCollType when in valid 1..6 range so .map/init _HULL (5) is preserved.
+            if (traceCollType >= 1 && traceCollType <= 6) {
+                mo->traceCollType = traceCollType;
+            }
 
             mo->anim.activeSeqId = activeSeqId;
             mo->anim.primaryElementIndex = primaryElem;
@@ -1113,11 +1121,15 @@ jboolean JNICALL JniGameObjectNativeSGLoad(JNIEnv*, jobject thiz, jobject chunkO
             }
 
             // Restore explicit element hidden/collision overrides saved after skin application
+            // SRC: ChromeEngine2.c:28286 (FUN_10025d90), 108787 (invalidate ODE StaticObjects cache on element collision restore)
             if (!loadedHidden.empty()) {
                 mo->hiddenElements = std::move(loadedHidden);
             }
             if (!loadedElemColl.empty()) {
                 mo->elementCollisionEnabled = std::move(loadedElemColl);
+                if (mod && mod->odeWorld) {
+                    mod->odeWorld->InvalidateGeomTriCache();
+                }
             }
 
             if (hasBiped) {
@@ -1153,12 +1165,26 @@ jboolean JNICALL JniGameObjectNativeSGLoad(JNIEnv*, jobject thiz, jobject chunkO
                                 }
                             }
                         }
-                        mo->odeBiped->RestoreLiveSnapshot(
-                            *odeWorld,
-                            mo->handleId,
-                            b->ResolveGamePath("Data/Physics/ODEBiped.scr"),
-                            bipedSnap,
-                            initialBoneAabbs.empty() ? nullptr : &initialBoneAabbs);
+                        if (mo->odeBiped->RestoreLiveSnapshot(
+                                *odeWorld,
+                                mo->handleId,
+                                b->ResolveGamePath("Data/Physics/ODEBiped.scr"),
+                                bipedSnap,
+                                initialBoneAabbs.empty() ? nullptr : &initialBoneAabbs)) {
+                            // Resolve bone meshElementId once and register live ragdoll in activeOdeBipedHandles
+                            // SRC: ChromeEngine2.c:198810-198960 (FUN_1018af00), docs/re/E11-03B-combat-cpu-fx-ode-skinning.md §5.2
+                            for (const auto& bs : bipedSnap.bones) {
+                                const int32_t elIdx = FindMeshBoneElementIdx(mesh, bs.boneName, bs.meshElementId);
+                                if (elIdx >= 0) {
+                                    mo->odeBiped->SetBoneMeshElementId(bs.boneName, elIdx);
+                                }
+                            }
+                            if (!mo->odeBiped->IsFrozen() &&
+                                std::find(mod->activeOdeBipedHandles.begin(), mod->activeOdeBipedHandles.end(), mo->handleId) ==
+                                    mod->activeOdeBipedHandles.end()) {
+                                mod->activeOdeBipedHandles.push_back(mo->handleId);
+                            }
+                        }
                     } else {
                         mo->odeBiped->RestoreFrozenSnapshot(bipedSnap);
                     }
@@ -1276,6 +1302,9 @@ jboolean JNICALL JniGameObjectNativeSGLoad(JNIEnv*, jobject thiz, jobject chunkO
                     }
                 }
                 selfMod->brokenGlassManager.RestoreSaveState(savedNextGlassId, glassRecords);
+                if (selfMod->odeWorld) {
+                    selfMod->odeWorld->InvalidateGeomTriCache();
+                }
             }
         }
     }
@@ -2019,17 +2048,26 @@ jobject JNICALL JniGameObjectGetOnScreenPoint(JNIEnv*, jobject, jobject camObj, 
 }
 
 jobject JNICALL JniGameObjectGetObjectInExtentsOfClass(JNIEnv* env, jobject thiz, jobject minObj, jobject maxObj, jint classId) {
-    // SRC: code.pak (GameObject.class)
+    // SRC: ChromeEngine2.dll:0x100B94E0-0x100B96EE (GetObjectInExtentsOfClass normalizes min/max corners & queries FUN_100096f0),
+    //      ChromeEngine2.dll:0x100096F0-0x1000981A (3D world AABB overlap via FUN_100585b0 CControlObject::GetWorldAABB),
+    //      JavaChromeEngine/GameObject.java:1563, JavaChromeGame/Player/Player.java:6942-7001
     if (auto* b = RuntimeJniBridge::ActiveInstance()) {
         float mn[3] = {0.0f, 0.0f, 0.0f};
         float mx[3] = {0.0f, 0.0f, 0.0f};
         b->ReadJavaVector(minObj, mn);
         b->ReadJavaVector(maxObj, mx);
-        RuntimeModule* mod = b->FindModule(b->ActiveModuleHandle());
-        if (!mod && thiz) {
+        for (int k = 0; k < 3; ++k) {
+            if (mn[k] > mx[k]) std::swap(mn[k], mx[k]);
+        }
+        // SRC: ChromeEngine2.dll:0x100B9508-0x100B9511 (resolves owner module via this->vtable+0x30 GetModule)
+        RuntimeModule* mod = nullptr;
+        if (thiz) {
             if (auto* obj = b->FindObject(b->ReadThisIdFromJava(thiz))) {
                 mod = b->ResolveOwnerModule(obj);
             }
+        }
+        if (!mod) {
+            mod = b->FindModule(b->ActiveModuleHandle());
         }
         if (!mod) return nullptr;
 
@@ -2041,14 +2079,18 @@ jobject JNICALL JniGameObjectGetObjectInExtentsOfClass(JNIEnv* env, jobject thiz
             targetCls = env->FindClass(jniName.c_str());
             if (env->ExceptionCheck() == JNI_TRUE) env->ExceptionClear();
         }
+        if (classId != 0 && !targetCls) {
+            return nullptr;
+        }
 
         jobject found = nullptr;
         for (uint32_t h : mod->controlObjectIds) {
             auto* co = b->FindControlObject(h);
-            if (!co || co->deletedInEngine || !co->javaGlobalRef) continue;
-            if (co->worldPos[0] < mn[0] || co->worldPos[0] > mx[0] ||
-                co->worldPos[1] < mn[1] || co->worldPos[1] > mx[1] ||
-                co->worldPos[2] < mn[2] || co->worldPos[2] > mx[2]) {
+            if (!co || co->deletedInEngine || !co->activeOnModule || !co->javaGlobalRef) continue;
+            float oMin[3]{}, oMax[3]{};
+            b->ComputeControlObjectWorldAabb(*co, oMin, oMax);
+            if (oMax[0] < mn[0] || oMax[1] < mn[1] || oMax[2] < mn[2] ||
+                oMin[0] > mx[0] || oMin[1] > mx[1] || oMin[2] > mx[2]) {
                 continue;
             }
             jobject jObj = static_cast<jobject>(co->javaGlobalRef);

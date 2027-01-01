@@ -579,8 +579,8 @@ bool RaycastAnimCollisionMeshes(RuntimeJniBridge& b,
         auto* mo = b.FindMeshObject(h);
         if (!mo || mo->deletedInEngine || !mo->activeOnModule) continue;
         if ((mo->flags & reqMask) != reqMask) continue;
-        // SRC: ChromeEngine2.c:19301, ECollTraceFlags.java:1-21 (only default 0 or _HULL 5 use octree/anim_meshes)
-        if (mo->traceCollType != 0 && mo->traceCollType != 5) continue;
+        // SRC: Original/ChromeEngine2.dll:0x1007AB49-0x1007AD7B (CMeshObject::Trace switch: only _HULL 5 calls FUN_100252d0)
+        if (mo->traceCollType != 5) continue;
         const auto* mesh = b.GetCached3da(mo->meshAssetId);
         if (!mesh || mesh->collision.anim_meshes.empty()) continue;
 
@@ -806,43 +806,111 @@ bool RaycastTraceCollShapes(RuntimeJniBridge& b,
         const int32_t tc = mo->traceCollType;
         if (tc != 1 && tc != 2 && tc != 4 && tc != 6) continue;
 
-        if (tc == 2) {
-            // _COARSE_ELIPSOID (2) (FUN_1019fa50)
-            const float r = (mo->ellipsoid[0] > 0.0f) ? mo->ellipsoid[0] : 35.0f;
-            const float hh = (mo->ellipsoid[1] > 0.0f) ? (mo->ellipsoid[1] * 0.5f) : 92.5f;
-            const float center[3] = {mo->worldPos[0], mo->worldPos[1] + mo->ellipsoid[2], mo->worldPos[2]};
-            const float rad[3] = {r, hh, r};
-            float t = 0.0f, wn[3]{};
-            if (rayEllipsoidTest(s, dir, center, rad, inOutBestT, t, wn)) {
+        if (tc == 1) {
+            // _COARSE_BOX (1): CModelObject+0x2AC (CMeshObject+0x5D0) coarse local box in element[0] world space
+            // SRC: Original/ChromeEngine2.dll:0x1007AB60-0x1007AB9B (mov eax,[ebp+0x328]; lea ecx,[ebp+0x5D0]; call 1019BBE0),
+            //      ChromeEngine2.c:26743-26855 (FUN_100237b0), 210205-210275 (FUN_1019fa50)
+            const auto* mesh = b.GetCached3da(mo->meshAssetId);
+            if (!mesh || !mesh->has_coarse_box || mesh->elements.empty()) continue;
+            float elem0WorldMat[16]{};
+            if (!b.ComputeMeshElementWorldMatrix(*mo, 0, elem0WorldMat)) continue;
+            float invElem0[16]{};
+            if (!InvertAffineMat4(elem0WorldMat, invElem0)) continue;
+            const float ls[3] = {
+                invElem0[0] * s[0] + invElem0[4] * s[1] + invElem0[8]  * s[2] + invElem0[12],
+                invElem0[1] * s[0] + invElem0[5] * s[1] + invElem0[9]  * s[2] + invElem0[13],
+                invElem0[2] * s[0] + invElem0[6] * s[1] + invElem0[10] * s[2] + invElem0[14]
+            };
+            const float ld[3] = {
+                invElem0[0] * dir[0] + invElem0[4] * dir[1] + invElem0[8]  * dir[2],
+                invElem0[1] * dir[0] + invElem0[5] * dir[1] + invElem0[9]  * dir[2],
+                invElem0[2] * dir[0] + invElem0[6] * dir[1] + invElem0[10] * dir[2]
+            };
+            float t = 0.0f, ln[3]{};
+            if (rayBoxTest(ls, ld, mesh->coarse_box_min, mesh->coarse_box_max, inOutBestT, t, ln)) {
                 inOutBestT = t;
                 outObjId = h;
                 outElemId = 0;
                 outHitPt = {s[0] + dir[0] * t, s[1] + dir[1] * t, s[2] + dir[2] * t};
-                outHitNorm = {wn[0], wn[1], wn[2]};
+                float wn[3] = {
+                    elem0WorldMat[0] * ln[0] + elem0WorldMat[4] * ln[1] + elem0WorldMat[8]  * ln[2],
+                    elem0WorldMat[1] * ln[0] + elem0WorldMat[5] * ln[1] + elem0WorldMat[9]  * ln[2],
+                    elem0WorldMat[2] * ln[0] + elem0WorldMat[6] * ln[1] + elem0WorldMat[10] * ln[2]
+                };
+                const float nl = std::sqrt(wn[0] * wn[0] + wn[1] * wn[1] + wn[2] * wn[2]);
+                outHitNorm = (nl > 1e-6f) ? chrome::scene::Vec3{wn[0] / nl, wn[1] / nl, wn[2] / nl}
+                                          : chrome::scene::Vec3{0.0f, 1.0f, 0.0f};
+                hitAny = true;
+            }
+        } else if (tc == 2) {
+            // _COARSE_ELIPSOID (2): CModelObject+0x2C4 (CMeshObject+0x5E8) ellipsoid inscribed in coarse box in element[0] world space
+            // SRC: Original/ChromeEngine2.dll:0x1007ABA7-0x1007ABC5 (mov eax,[ebp+0x328]; lea ecx,[ebp+0x5E8]; call 1019C5D0),
+            //      ChromeEngine2.c:26859 (FUN_101a0060), 210422-210439, 210557-210645 (FUN_101a0440)
+            const auto* mesh = b.GetCached3da(mo->meshAssetId);
+            if (!mesh || !mesh->has_coarse_box || mesh->elements.empty()) continue;
+            const float rad[3] = {
+                0.5f * (mesh->coarse_box_max[0] - mesh->coarse_box_min[0]),
+                0.5f * (mesh->coarse_box_max[1] - mesh->coarse_box_min[1]),
+                0.5f * (mesh->coarse_box_max[2] - mesh->coarse_box_min[2])
+            };
+            if (rad[0] <= 1e-4f || rad[1] <= 1e-4f || rad[2] <= 1e-4f) continue;
+            const float center[3] = {
+                0.5f * (mesh->coarse_box_min[0] + mesh->coarse_box_max[0]),
+                0.5f * (mesh->coarse_box_min[1] + mesh->coarse_box_max[1]),
+                0.5f * (mesh->coarse_box_min[2] + mesh->coarse_box_max[2])
+            };
+            float elem0WorldMat[16]{};
+            if (!b.ComputeMeshElementWorldMatrix(*mo, 0, elem0WorldMat)) continue;
+            float invElem0[16]{};
+            if (!InvertAffineMat4(elem0WorldMat, invElem0)) continue;
+            const float ls[3] = {
+                invElem0[0] * s[0] + invElem0[4] * s[1] + invElem0[8]  * s[2] + invElem0[12],
+                invElem0[1] * s[0] + invElem0[5] * s[1] + invElem0[9]  * s[2] + invElem0[13],
+                invElem0[2] * s[0] + invElem0[6] * s[1] + invElem0[10] * s[2] + invElem0[14]
+            };
+            const float ld[3] = {
+                invElem0[0] * dir[0] + invElem0[4] * dir[1] + invElem0[8]  * dir[2],
+                invElem0[1] * dir[0] + invElem0[5] * dir[1] + invElem0[9]  * dir[2],
+                invElem0[2] * dir[0] + invElem0[6] * dir[1] + invElem0[10] * dir[2]
+            };
+            float t = 0.0f, ln[3]{};
+            if (rayEllipsoidTest(ls, ld, center, rad, inOutBestT, t, ln)) {
+                inOutBestT = t;
+                outObjId = h;
+                outElemId = 0;
+                outHitPt = {s[0] + dir[0] * t, s[1] + dir[1] * t, s[2] + dir[2] * t};
+                float wn[3] = {
+                    elem0WorldMat[0] * ln[0] + elem0WorldMat[4] * ln[1] + elem0WorldMat[8]  * ln[2],
+                    elem0WorldMat[1] * ln[0] + elem0WorldMat[5] * ln[1] + elem0WorldMat[9]  * ln[2],
+                    elem0WorldMat[2] * ln[0] + elem0WorldMat[6] * ln[1] + elem0WorldMat[10] * ln[2]
+                };
+                const float nl = std::sqrt(wn[0] * wn[0] + wn[1] * wn[1] + wn[2] * wn[2]);
+                outHitNorm = (nl > 1e-6f) ? chrome::scene::Vec3{wn[0] / nl, wn[1] / nl, wn[2] / nl}
+                                          : chrome::scene::Vec3{0.0f, 1.0f, 0.0f};
                 hitAny = true;
             }
         } else if (tc == 6) {
-            // _EXTENTS (6): world AABB
-            const float r = (mo->ellipsoid[0] > 0.0f) ? mo->ellipsoid[0] : 35.0f;
-            const float hh = (mo->ellipsoid[1] > 0.0f) ? (mo->ellipsoid[1] * 0.5f) : 92.5f;
-            const float bmin[3] = {mo->worldPos[0] - r, mo->worldPos[1] + mo->ellipsoid[2] - hh, mo->worldPos[2] - r};
-            const float bmax[3] = {mo->worldPos[0] + r, mo->worldPos[1] + mo->ellipsoid[2] + hh, mo->worldPos[2] + r};
-            float t = 0.0f, wn[3]{};
-            if (rayBoxTest(s, dir, bmin, bmax, inOutBestT, t, wn)) {
-                inOutBestT = t;
-                outObjId = h;
-                outElemId = 0;
-                outHitPt = {s[0] + dir[0] * t, s[1] + dir[1] * t, s[2] + dir[2] * t};
-                outHitNorm = {wn[0], wn[1], wn[2]};
-                hitAny = true;
+            // _EXTENTS (6): CModelObject+0x270 (CMeshObject+0x594) extents box in object world space ([ebp+0x80])
+            // SRC: Original/ChromeEngine2.dll:0x1007AD7E-0x1007AD9B (lea eax,[ebp+0x80]; lea ecx,[ebp+0x594]; jmp 1007AB79),
+            //      ChromeEngine2.c:26869-26873, 27014-27050 (FUN_10024040), 210205-210275 (FUN_1019fa50)
+            float bmin[3]{}, bmax[3]{};
+            if (mo->hasCustomExtents) {
+                std::memcpy(bmin, mo->customExtentsMin, sizeof(bmin));
+                std::memcpy(bmax, mo->customExtentsMax, sizeof(bmax));
+            } else if (const auto* mesh = b.GetCached3da(mo->meshAssetId); mesh && mesh->has_coarse_box) {
+                std::memcpy(bmin, mesh->extents_box_min, sizeof(bmin));
+                std::memcpy(bmax, mesh->extents_box_max, sizeof(bmax));
+            } else {
+                continue;
             }
-        } else if (tc == 1) {
-            // _COARSE_BOX (1): object-local OBB (FUN_1019f280)
+            const float sx = (mo->scale[0] != 0.0f) ? mo->scale[0] : 1.0f;
+            const float sy = (mo->scale[1] != 0.0f) ? mo->scale[1] : 1.0f;
+            const float sz = (mo->scale[2] != 0.0f) ? mo->scale[2] : 1.0f;
             const float worldMat[16] = {
-                mo->basisRight[0] * mo->scale[0],   mo->basisRight[1] * mo->scale[0],   mo->basisRight[2] * mo->scale[0],   0.0f,
-                mo->basisUp[0] * mo->scale[1],      mo->basisUp[1] * mo->scale[1],      mo->basisUp[2] * mo->scale[1],      0.0f,
-                mo->basisForward[0] * mo->scale[2], mo->basisForward[1] * mo->scale[2], mo->basisForward[2] * mo->scale[2], 0.0f,
-                mo->worldPos[0],                    mo->worldPos[1],                    mo->worldPos[2],                    1.0f
+                mo->basisRight[0] * sx,   mo->basisRight[1] * sx,   mo->basisRight[2] * sx,   0.0f,
+                mo->basisUp[0] * sy,      mo->basisUp[1] * sy,      mo->basisUp[2] * sy,      0.0f,
+                mo->basisForward[0] * sz, mo->basisForward[1] * sz, mo->basisForward[2] * sz, 0.0f,
+                mo->worldPos[0],          mo->worldPos[1],          mo->worldPos[2],          1.0f
             };
             float invWorld[16]{};
             if (!InvertAffineMat4(worldMat, invWorld)) continue;
@@ -856,10 +924,6 @@ bool RaycastTraceCollShapes(RuntimeJniBridge& b,
                 invWorld[1] * dir[0] + invWorld[5] * dir[1] + invWorld[9]  * dir[2],
                 invWorld[2] * dir[0] + invWorld[6] * dir[1] + invWorld[10] * dir[2]
             };
-            const float r = (mo->ellipsoid[0] > 0.0f) ? mo->ellipsoid[0] : 35.0f;
-            const float hh = (mo->ellipsoid[1] > 0.0f) ? (mo->ellipsoid[1] * 0.5f) : 92.5f;
-            const float bmin[3] = {-r, mo->ellipsoid[2] - hh, -r};
-            const float bmax[3] = {r, mo->ellipsoid[2] + hh, r};
             float t = 0.0f, ln[3]{};
             if (rayBoxTest(ls, ld, bmin, bmax, inOutBestT, t, ln)) {
                 inOutBestT = t;
@@ -972,8 +1036,8 @@ jobject TraceObjectsInternal(RuntimeJniBridge* b,
             const auto* co = b->FindControlObject(objId);
             if (!co || co->deletedInEngine || !co->activeOnModule) return false;
             if ((co->flags & reqMask) != reqMask) return false;
-            // SRC: ChromeEngine2.c:19301, ECollTraceFlags.java:1-21 (shapes 1,2,3,4,6 are mutually exclusive with _HULL octree)
-            if (const auto* mo = b->FindMeshObject(objId); mo && mo->traceCollType != 0 && mo->traceCollType != 5) {
+            // SRC: Original/ChromeEngine2.dll:0x1007AB49-0x1007AD7B (CMeshObject::Trace switch: only _HULL 5 traces octree)
+            if (const auto* mo = b->FindMeshObject(objId); mo && mo->traceCollType != 5) {
                 return false;
             }
             return true;
@@ -1247,32 +1311,22 @@ jobjectArray JNICALL JniGetObjectsInRadiusOfFlagsFromClass(JNIEnv* env, jobject 
 }
 
 jobjectArray JNICALL JniGetObjectsInExtents(JNIEnv* env, jobject thiz, jobject minObj, jobject maxObj) {
-    // SRC: ChromeEngine2.c:14609 (FUN_10009b30 spatial grid holds activeOnModule objects; AABB overlap test)
+    // SRC: ChromeEngine2.dll:0x100B9566-0x100B95E1 (normalize min/max corners),
+    //      0x100096F0-0x1000981A (FUN_100096f0 AABB overlap query), 0x100585B0-0x100587CF (CControlObject::GetWorldAABB)
     auto* b = RuntimeJniBridge::ActiveInstance();
     auto* mod = ResolveModuleForCall(b, thiz);
     float mn[3]{}, mx[3]{};
     if (b) { b->ReadJavaVector(minObj, mn); b->ReadJavaVector(maxObj, mx); }
+    for (int k = 0; k < 3; ++k) {
+        if (mn[k] > mx[k]) std::swap(mn[k], mx[k]);
+    }
     std::vector<uint32_t> found;
     if (b && mod) {
         for (uint32_t h : mod->controlObjectIds) {
             auto* co = b->FindControlObject(h);
             if (!co || co->deletedInEngine || !co->activeOnModule || !co->javaGlobalRef) continue;
-            float oMin[3] = {co->worldPos[0], co->worldPos[1], co->worldPos[2]};
-            float oMax[3] = {co->worldPos[0], co->worldPos[1], co->worldPos[2]};
-            const auto* mo = b->FindMeshObject(h);
-            if (mo && mo->collisionInstanceId != 0u &&
-                mo->collisionInstanceId <= mod->collisionWorld.instances.size()) {
-                const auto& inst = mod->collisionWorld.instances[mo->collisionInstanceId - 1u];
-                oMin[0] = inst.world_aabb_min.x; oMin[1] = inst.world_aabb_min.y; oMin[2] = inst.world_aabb_min.z;
-                oMax[0] = inst.world_aabb_max.x; oMax[1] = inst.world_aabb_max.y; oMax[2] = inst.world_aabb_max.z;
-            } else if (mo && mo->ellipsoid[0] > 0.0f && mo->ellipsoid[1] > 0.0f) {
-                const float r = mo->ellipsoid[0];
-                const float hh = mo->ellipsoid[1] * 0.5f;
-                const float cy = co->worldPos[1] + mo->ellipsoid[2];
-                oMin[0] = co->worldPos[0] - r; oMax[0] = co->worldPos[0] + r;
-                oMin[1] = cy - hh;             oMax[1] = cy + hh;
-                oMin[2] = co->worldPos[2] - r; oMax[2] = co->worldPos[2] + r;
-            }
+            float oMin[3]{}, oMax[3]{};
+            b->ComputeControlObjectWorldAabb(*co, oMin, oMax);
             if (oMin[0] <= mx[0] && oMax[0] >= mn[0] &&
                 oMin[1] <= mx[1] && oMax[1] >= mn[1] &&
                 oMin[2] <= mx[2] && oMax[2] >= mn[2]) {
@@ -1551,7 +1605,8 @@ jboolean JNICALL JniCoCheckTraceAbsolute(JNIEnv*, jobject thiz, jobject targetOb
 }
 
 void JNICALL JniCoUpdatePhysics(JNIEnv* env, jobject thiz, jfloat dt) {
-    // SRC: ChromeEngine2.c:17883-17888, 112389-115410 (unified single-object physics step), code.pak OnPhysicsUpdate
+    // SRC: ChromeEngine2.dll:0x1000E1A6-0x1000E1CA, ChromeEngine2.c:17883-17888, 112389-115410
+    // StepControlObjectPhysics already invokes OnPhysicsUpdate(now, dt) via post_physics_cb.
     auto* b = RuntimeJniBridge::ActiveInstance();
     if (!b || !thiz || !env) return;
     auto* co = b->FindControlObject(b->ReadThisIdFromJava(thiz));
@@ -1562,23 +1617,6 @@ void JNICALL JniCoUpdatePhysics(JNIEnv* env, jobject thiz, jfloat dt) {
 
     if (co->physicsActive || (co->flags & 524288u) != 0) {
         b->StepControlObjectPhysics(*mod, *co, dt, now);
-
-        // Invoke OnPhysicsUpdate(float dt, float time) if defined in Java
-        if (auto* coPost = b->FindControlObject(co->handleId); coPost && !coPost->deletedInEngine) {
-            jobject targetObj = coPost->currentStateGlobalRef
-                                    ? static_cast<jobject>(coPost->currentStateGlobalRef)
-                                    : static_cast<jobject>(coPost->javaGlobalRef);
-            if (targetObj) {
-                jclass cls = env->GetObjectClass(targetObj);
-                jmethodID mid = cls ? env->GetMethodID(cls, "OnPhysicsUpdate", "(FF)V") : nullptr;
-                if (cls) env->DeleteLocalRef(cls);
-                if (env->ExceptionCheck() == JNI_TRUE) { env->ExceptionClear(); mid = nullptr; }
-                if (mid) {
-                    env->CallVoidMethod(targetObj, mid, dt, now);
-                    if (env->ExceptionCheck() == JNI_TRUE) b->RecordException("OnPhysicsUpdate");
-                }
-            }
-        }
     }
 }
 
@@ -3473,8 +3511,13 @@ void RuntimeJniBridge::UpdateModuleWorld3D(RuntimeModule& mod, float dtSec) {
     if (dtSec < 0.0f) dtSec = 0.0f;
 
     // 1. Update MeshObject animations (primary + per-element layered channels) & TrackCamera playback
-    // SRC: ChromeEngine2.c:31098 (FUN_1002a420), 61530-61585 (FUN_1007d8d0/da10), 61686-61722 (FUN_1007dd10), 61808-61860 (FUN_1007e070)
-    auto advanceChannel = [&](const std::vector<RuntimeMeshAnimSeqEntry>& seqs,
+    // SRC: ChromeEngine2.c:17815-17828 (unImportance anim throttling), 52652-52660 (s_l_max_update_interval = 0.5f s),
+    //      31098 (FUN_1002a420), 61530-61585 (FUN_1007d8d0/da10), 61686-61722 (FUN_1007dd10), 61808-61860 (FUN_1007e070)
+    static constexpr float kMaxAnimUpdateIntervalSec = 0.5f; // ChromeEngine2.c:52652, 52660
+    const float simNow = mod.timer.currentTimeSec;
+
+    auto advanceChannel = [&](float stepDt,
+                              const std::vector<RuntimeMeshAnimSeqEntry>& seqs,
                               int32_t activeSeqId,
                               float& currentFrame,
                               float& morphAlpha,
@@ -3487,7 +3530,7 @@ void RuntimeJniBridge::UpdateModuleWorld3D(RuntimeModule& mod, float dtSec) {
         bool finished = false;
         if (morphAlpha < 1.0f) {
             if (morphTime > 0.001f) {
-                morphAlpha = std::min(1.0f, morphAlpha + dtSec / morphTime);
+                morphAlpha = std::min(1.0f, morphAlpha + stepDt / morphTime);
             } else {
                 morphAlpha = 1.0f;
             }
@@ -3495,7 +3538,7 @@ void RuntimeJniBridge::UpdateModuleWorld3D(RuntimeModule& mod, float dtSec) {
         }
         if (playing && activeSeqId >= 0 && static_cast<size_t>(activeSeqId) < seqs.size()) {
             const auto& seq = seqs[static_cast<size_t>(activeSeqId)];
-            const float deltaFrames = dtSec * seq.fps * freqScale;
+            const float deltaFrames = stepDt * seq.fps * freqScale;
             if (seq.lastFrame == seq.firstFrame) {
                 currentFrame = static_cast<float>(seq.firstFrame);
                 if (!looping) {
@@ -3546,77 +3589,183 @@ void RuntimeJniBridge::UpdateModuleWorld3D(RuntimeModule& mod, float dtSec) {
     };
 
     std::vector<std::pair<uint32_t, int32_t>> finishedAnims;
+    std::vector<RuntimeMeshObject*> meshesWithChildren;
     for (uint32_t h : mod.controlObjectIds) {
-        if (auto* mo = FindMeshObject(h); mo && !mo->deletedInEngine) {
-            // SRC: Original/ChromeEngine2.dll:0x1007E293-0x1007E2A2 (CModelObject::UpdateAnim:
-            //      test byte ptr [ecx+0x27C], 4 (EFlags._NO_ANIMATION); jne return)
-            if ((mo->flags & 0x0004u) != 0u) {
+        auto* mo = FindMeshObject(h);
+        if (!mo || mo->deletedInEngine) {
+            continue;
+        }
+        // Static .map meshes have neither keyframe animation nor attached children (fast skip)
+        // SRC: docs/re/E11-03-geometry-fx-physics-cpu-optimization.md §4.1
+        if (mo->isStaticMapMesh && mo->childHandles.empty()) {
+            continue;
+        }
+        if (!mo->childHandles.empty()) {
+            meshesWithChildren.push_back(mo);
+        }
+        // SRC: Original/ChromeEngine2.dll:0x1007E293-0x1007E2A2 (CModelObject::UpdateAnim:
+        //      test byte ptr [ecx+0x27C], 4 (EFlags._NO_ANIMATION); jne return)
+        if ((mo->flags & 0x0004u) != 0u) {
+            continue;
+        }
+        // Throttling distant animations by unImportance * 0.5f s (FPP _ALWAYS_ON_TOP 0x200 & near objects stay 100% full rate)
+        // SRC: ChromeEngine2.c:17815-17828 (FUN_1000d930), 52652-52660 (s_l_max_update_interval = 0.5f s)
+        float effDt = dtSec;
+        if (mo->unImportance > 0.0f && (mo->flags & 0x0200u) == 0u && dtSec > 0.0f) {
+            if (mo->lastAnimUpdateTimeSec < 0.0f || simNow < mo->lastAnimUpdateTimeSec) {
+                mo->lastAnimUpdateTimeSec = simNow - dtSec;
+            }
+            const float elapsed = simNow - mo->lastAnimUpdateTimeSec;
+            if (elapsed > 2.0f * kMaxAnimUpdateIntervalSec) {
+                mo->lastAnimUpdateTimeSec = simNow;
                 continue;
             }
-            const auto* mesh = GetCached3da(mo->meshAssetId);
-            const int32_t elemCount = (mesh && !mesh->elements.empty()) ? static_cast<int32_t>(mesh->elements.size()) : 1;
-            bool changed = false;
-            if (advanceChannel(mo->anim.sequences,
-                               mo->anim.activeSeqId,
-                               mo->anim.currentFrame,
-                               mo->anim.morphAlpha,
-                               mo->anim.morphTime,
-                               mo->anim.freqScale,
-                               mo->anim.playing,
-                               mo->anim.looping,
-                               mo->anim.loopsRemaining,
-                               changed)) {
-                finishedAnims.emplace_back(h, mo->anim.activeSeqId * elemCount + mo->anim.primaryElementIndex);
+            if (elapsed < mo->unImportance * kMaxAnimUpdateIntervalSec) {
+                continue;
             }
+            mo->lastAnimUpdateTimeSec = simNow;
+            effDt = elapsed;
+        } else {
+            mo->lastAnimUpdateTimeSec = simNow;
+        }
+
+        const auto* mesh = GetCached3da(mo->meshAssetId);
+        const int32_t elemCount = (mesh && !mesh->elements.empty()) ? static_cast<int32_t>(mesh->elements.size()) : 1;
+        bool changed = false;
+        const bool primaryWasPlaying = mo->anim.playing;
+        if (advanceChannel(effDt,
+                           mo->anim.sequences,
+                           mo->anim.activeSeqId,
+                           mo->anim.currentFrame,
+                           mo->anim.morphAlpha,
+                           mo->anim.morphTime,
+                           mo->anim.freqScale,
+                           mo->anim.playing,
+                           mo->anim.looping,
+                           mo->anim.loopsRemaining,
+                           changed)) {
+            finishedAnims.emplace_back(h, mo->anim.activeSeqId * elemCount + mo->anim.primaryElementIndex);
+        }
+
+        // Snapshot secondary channels that are playing on this tick before advancing them,
+        // so FUN_1002a4e0 (0x1007E48D) can propagate playing ancestor frames to non-playing, non-blocked descendants.
+        // SRC: Original/ChromeEngine2.dll:0x1007E48D, ChromeEngine2.c:31130-31144 (FUN_1002a4e0)
+        std::vector<int32_t> playingSecondaryElems;
+        for (const auto& [chIdx, chState] : mo->anim.elementChannels) {
+            if (chState.playing) {
+                playingSecondaryElems.push_back(chIdx);
+            }
+        }
+        auto hasPlayingAncestor = [&](int32_t elemIdx, bool useSnapshot) -> bool {
+            if (!mesh || elemIdx < 0 || static_cast<size_t>(elemIdx) >= mesh->elements.size()) {
+                return false;
+            }
+            int32_t cur = mesh->elements[static_cast<size_t>(elemIdx)].parent_index;
+            int guard = 0;
+            while (cur >= 0 && static_cast<size_t>(cur) < mesh->elements.size() && guard++ < 64) {
+                if (useSnapshot) {
+                    if (std::find(playingSecondaryElems.begin(), playingSecondaryElems.end(), cur) !=
+                        playingSecondaryElems.end()) {
+                        return true;
+                    }
+                } else if (auto ancIt = mo->anim.elementChannels.find(cur);
+                           ancIt != mo->anim.elementChannels.end() && ancIt->second.playing) {
+                    return true;
+                }
+                if (mesh->elements[static_cast<size_t>(cur)].parent_index < 0) {
+                    return useSnapshot ? primaryWasPlaying : mo->anim.playing;
+                }
+                cur = mesh->elements[static_cast<size_t>(cur)].parent_index;
+            }
+            return false;
+        };
+
+        // SRC: Original/ChromeEngine2.dll:0x1007E48D -> FUN_1002a4e0 (ChromeEngine2.c:31130-31144):
+        // A playing ancestor overwrites child+0x128 when child+0x105 == 0 && child+0x106 != 0 (!movieBlocked).
+        if (primaryWasPlaying || !playingSecondaryElems.empty()) {
             for (auto& [elemIdx, ch] : mo->anim.elementChannels) {
-                const float effMorph = (ch.morphTime > 0.001f) ? ch.morphTime : mo->anim.morphTime;
-                if (advanceChannel(mo->anim.sequences,
-                                   ch.activeSeqId,
-                                   ch.currentFrame,
-                                   ch.morphAlpha,
-                                   effMorph,
-                                   ch.freqScale,
-                                   ch.playing,
-                                   ch.looping,
-                                   ch.loopsRemaining,
-                                   changed)) {
-                    finishedAnims.emplace_back(h, ch.activeSeqId * elemCount + elemIdx);
-                    // SRC: Original/ChromeEngine2.dll:0x1007E35D-0x1007E3D6 (CModelObject::UpdateAnim):
-                    // When a finite-loop animation finishes on a child element, save finishing seq/frame into
-                    // prevSeq/morphFromFrame and reset morphAlpha=0 so it smoothly morphs back to parent's seq.
-                    if (mesh && elemIdx >= 0 && static_cast<size_t>(elemIdx) < mesh->elements.size() &&
-                        mesh->elements[static_cast<size_t>(elemIdx)].parent_index >= 0) {
+                if (!ch.playing && ch.hasManualFrame && !ch.movieBlocked &&
+                    hasPlayingAncestor(elemIdx, true)) {
+                    ch.hasManualFrame = false;
+                    changed = true;
+                }
+            }
+        }
+
+        for (auto& [elemIdx, ch] : mo->anim.elementChannels) {
+            const float effMorph = (ch.morphTime > 0.001f) ? ch.morphTime : mo->anim.morphTime;
+            if (advanceChannel(effDt,
+                               mo->anim.sequences,
+                               ch.activeSeqId,
+                               ch.currentFrame,
+                               ch.morphAlpha,
+                               effMorph,
+                               ch.freqScale,
+                               ch.playing,
+                               ch.looping,
+                               ch.loopsRemaining,
+                               changed)) {
+                const int32_t finishedSeqId = ch.activeSeqId;
+                finishedAnims.emplace_back(h, finishedSeqId * elemCount + elemIdx);
+                // SRC: Original/ChromeEngine2.dll:0x1007E35D-0x1007E48D (CModelObject::UpdateAnim),
+                //      0x1002A350-0x1002A3E5 (CElement::UpdateLocalMatrix evaluates +0x128 even when +0x105 == 0),
+                //      ChromeEngine2.c:31130-31144 (FUN_1002a4e0):
+                // On finite-loop finish, +0x105=0, +0x114=prevSeq, +0x12C=lastFrame, +0x128=lastFrame, and if parent!=NULL
+                // +0x118=parent->activeSeq. If an ancestor is playing, FUN_1002a4e0 overwrites +0x128 so child morphs back
+                // to parent; if no ancestor is playing, +0x128 stays at lastFrame until overwritten by a later PlayAnim/SetFrame.
+                if (mesh && elemIdx >= 0 && static_cast<size_t>(elemIdx) < mesh->elements.size()) {
+                    const int32_t parentIdx = mesh->elements[static_cast<size_t>(elemIdx)].parent_index;
+                    if (parentIdx >= 0) {
+                        int32_t parentActiveSeqId = mo->anim.activeSeqId;
+                        int32_t cur = parentIdx;
+                        int guard = 0;
+                        while (cur >= 0 && static_cast<size_t>(cur) < mesh->elements.size() && guard++ < 64) {
+                            if (auto ancIt = mo->anim.elementChannels.find(cur);
+                                ancIt != mo->anim.elementChannels.end() &&
+                                (ancIt->second.playing || ancIt->second.hasManualFrame)) {
+                                parentActiveSeqId = ancIt->second.activeSeqId;
+                                break;
+                            }
+                            cur = mesh->elements[static_cast<size_t>(cur)].parent_index;
+                        }
+                        const bool ancestorPlaying = hasPlayingAncestor(elemIdx, false);
+                        ch.activeSeqId = parentActiveSeqId;
                         if (effMorph > 0.001f) {
-                            ch.prevSeqId = ch.activeSeqId;
+                            ch.prevSeqId = finishedSeqId;
                             ch.morphFromFrame = ch.currentFrame;
                             ch.morphAlpha = 0.0f;
                         } else {
                             ch.prevSeqId = -1;
                             ch.morphAlpha = 1.0f;
                         }
-                    }
-                }
-            }
-            for (auto& [elemIdx, pa] : mo->anim.proceduralAnims) {
-                (void)elemIdx;
-                if (pa.hasProceduralRot && pa.rotBlendT < 1.0f) {
-                    // SRC: ChromeEngine2.c:62263-62334 (FUN_1007f300 SLERP blend progression)
-                    // TODO(RE): verify exact rotBlendT step rate in CModelObject::Update
-                    if (mo->anim.morphTime > 0.001f) {
-                        pa.rotBlendT = std::min(1.0f, pa.rotBlendT + dtSec / mo->anim.morphTime);
+                        ch.hasManualFrame = !ancestorPlaying;
                     } else {
-                        pa.rotBlendT = std::min(1.0f, pa.rotBlendT + dtSec * pa.rotBlendSpeed);
+                        ch.hasManualFrame = true;
+                        ch.prevSeqId = -1;
+                        ch.morphAlpha = 1.0f;
                     }
-                    changed = true;
                 }
-            }
-            if (changed) {
-                ++mo->anim.animRevision;
             }
         }
+        for (auto& [elemIdx, pa] : mo->anim.proceduralAnims) {
+            (void)elemIdx;
+            if (pa.hasProceduralRot && pa.rotBlendT < 1.0f) {
+                // SRC: ChromeEngine2.c:62263-62334 (FUN_1007f300 SLERP blend progression)
+                // TODO(RE): verify exact rotBlendT step rate in CModelObject::Update
+                if (mo->anim.morphTime > 0.001f) {
+                    pa.rotBlendT = std::min(1.0f, pa.rotBlendT + effDt / mo->anim.morphTime);
+                } else {
+                    pa.rotBlendT = std::min(1.0f, pa.rotBlendT + effDt * pa.rotBlendSpeed);
+                }
+                changed = true;
+            }
+        }
+        if (changed) {
+            ++mo->anim.animRevision;
+        }
     }
-    for (uint32_t h : mod.controlObjectIds) {
-        if (auto* mo = FindMeshObject(h); mo && !mo->deletedInEngine && !mo->childHandles.empty()) {
+    for (RuntimeMeshObject* mo : meshesWithChildren) {
+        if (!mo->deletedInEngine && !mo->childHandles.empty()) {
             // SRC: ChromeEngine2.c:30918-30946 (FUN_1002a080: propagate animated element transforms to attached children)
             SyncMeshElementAttachedChildren(*mo);
         }
@@ -3744,7 +3893,8 @@ bool RuntimeJniBridge::InvokeMeshOnGlassBreak(uint32_t meshObjHandle, int32_t el
 
 void RuntimeJniBridge::SetupModuleEnvCallbacks(RuntimeModule& mod) {
     // SRC: ChromeEngine2.c:155750-156150 (hide element flag 0x40 + disable collision + OnGlassBreak),
-    //      156042/156471 (FUN_1002a080 element world matrix for shard transform & explosion bounds)
+    //      156042/156471 (FUN_1002a080 element world matrix for shard transform & explosion bounds),
+    //      28286 (FUN_10025d90), 108787 (ODE StaticObjects cache invalidation when element collision toggles)
     mod.brokenGlassManager.SetElementStateCallback([this](uint32_t meshObjH, int32_t elemIdx, bool hidden) {
         if (auto* mo = FindMeshObject(meshObjH)) {
             if (elemIdx >= 0 && static_cast<size_t>(elemIdx) < mo->hiddenElements.size()) {
@@ -3752,6 +3902,9 @@ void RuntimeJniBridge::SetupModuleEnvCallbacks(RuntimeModule& mod) {
             }
             if (elemIdx >= 0 && static_cast<size_t>(elemIdx) < mo->elementCollisionEnabled.size()) {
                 mo->elementCollisionEnabled[static_cast<size_t>(elemIdx)] = !hidden;
+            }
+            if (auto* ownerMod = ResolveOwnerModule(mo); ownerMod && ownerMod->odeWorld) {
+                ownerMod->odeWorld->InvalidateGeomTriCache();
             }
         }
     });

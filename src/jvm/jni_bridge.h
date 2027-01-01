@@ -63,6 +63,9 @@ struct RuntimeView {
     int32_t visionEffect = 0;
     bool portalSystemActive = false;
     bool listenerActive = false;
+    bool cameraInside = false;      // CLevelView + 0x27 (ChromeEngine2.c:23815-23828)
+    bool cameraUnderwater = false;  // CLevelView + 0x2a (ChromeEngine2.c:23833-23846)
+    bool outdoorVisible = true;     // CLevelView + 0x58 (ChromeEngine2.c:22055)
 };
 
 // Global game timer (x86 counterpart: CGameTimer, DAT_10306d64)
@@ -136,6 +139,10 @@ struct RuntimeSimPerfStats {
     double audioMs = 0.0;
     uint32_t controlObjectCount = 0;
     uint32_t activeModuleCount = 0;
+    // E11-03: Non-ODE physics throttling & active list telemetry
+    // SRC: docs/re/E11-03-geometry-fx-physics-cpu-optimization.md §4.3.3
+    uint32_t physActiveCount = 0;
+    uint32_t physStepCount = 0;
 };
 
 struct RuntimeGameState {
@@ -203,6 +210,9 @@ struct RuntimeGameObject {
     };
     CachedJniHandler cachedOnFrame{};
     CachedJniHandler cachedOnPostUpdate{};
+    // SRC: ChromeEngine2.dll:0x1005FE4B (OnPhysicsUpdate (FF)V slot 0x0b),
+    //      ChromeEngine2.c:78303-78328 (FUN_1009ffc0), 78675-78695 (FUN_100a0530), 17888/17960/55165 (OnPhysicsUpdate)
+    CachedJniHandler cachedOnPhysicsUpdate{};
     std::unordered_map<std::string, CachedJniHandler> cachedHandlers;
 
     void InvalidateStateHandlerCache() {
@@ -211,6 +221,8 @@ struct RuntimeGameObject {
         cachedOnFrame.stateResolved = false;
         cachedOnPostUpdate.stateMethodId = nullptr;
         cachedOnPostUpdate.stateResolved = false;
+        cachedOnPhysicsUpdate.stateMethodId = nullptr;
+        cachedOnPhysicsUpdate.stateResolved = false;
         for (auto& kv : cachedHandlers) {
             kv.second.stateMethodId = nullptr;
             kv.second.stateResolved = false;
@@ -326,6 +338,16 @@ struct RuntimeControlObject : RuntimeGameObject {
     float unImportanceFactor = 0.0075f;    // CControlObject +0x28c (0x3bf5c28f)
     float unImportanceThreshold = 2000.0f; // CControlObject +0x290 (0x44fa0000, cm)
     float objectSize = 100.0f;             // CControlObject +0x294 (0x42c80000, cm)
+    // Last main-camera render frame ID where this object passed frustum culling (CControlObject +0x280, FUN_10058c50)
+    // SRC: ChromeEngine2.c:55199, 55313-55317 (FUN_10058c50: *(obj+0x280) == *(mod+0x344))
+    uint32_t lastVisibleFrameId = 0xFFFFFFFFu;
+    // Monotonic world-transform revision incremented whenever world position/basis/scale changes
+    // SRC: docs/re/E11-03B-combat-cpu-fx-ode-skinning.md §3.2
+    uint32_t worldTransformRevision = 0u;
+    // Per-object animation & physics throttling timestamps for unImportance (+0x29c)
+    // SRC: ChromeEngine2.c:17815 (obj+0x1f4 lastAnimTime), 17875 (obj+0x1f8 lastPhysTime), 52652-52666 (0.5f s)
+    float lastAnimUpdateTimeSec = -1.0f;
+    float lastPhysUpdateTimeSec = -1.0f;
     bool blobFixedOrientation = false;
 
     // Non-ODE CPhysicsBullet state (EPhysics._BULLET = 5)
@@ -516,7 +538,9 @@ struct RuntimeMeshObject : RuntimeGroupObject {
     float customExtentsMin[3] = {0.0f, 0.0f, 0.0f};
     float customExtentsMax[3] = {0.0f, 0.0f, 0.0f};
     bool hasCustomExtents = false;
-    int32_t traceCollType = 0;
+    // SRC: ChromeEngine2.c:60417 (FUN_1007b1e0: param_1[0x19b] = 1 at +0x66C),
+    //      Original/ChromeEngine2.dll:0x1007A8CF, JavaChromeEngine/Enums/ECollTraceFlags.java:5-6 (_COARSE_BOX = 1)
+    int32_t traceCollType = 1;
 
     std::vector<bool> hiddenElements;
     std::vector<bool> elementCollisionEnabled;
@@ -695,6 +719,10 @@ struct RuntimeLoadedFont {
         int32_t mapR = 0;
     };
     std::array<Glyph, 256> glyphs{};
+    // Global CFontMgr refcount (+0x2578): duplicate LoadFont increments and preserves font/GPU texture;
+    // ReleaseFont decrements and frees only when refCount < 1.
+    // SRC: ChromeEngine2.c:119476-119480 (FUN_10107940), 119975-119991 (FUN_10107f10)
+    int32_t refCount = 1;
     uint32_t gpuTexHandle = 0;
     uint32_t gpuMaterialBinding = 0;
     bool loaded = false;
@@ -783,6 +811,44 @@ struct RuntimeSpriteManagerState {
     std::vector<DeferredOp> pendingOps;       // +0x0c
 };
 
+// 2D XZ spatial grid for ellipsoid-vs-ellipsoid collision candidates (CObjectContainer::QueryAabb)
+// SRC: ChromeEngine2.c:14757-14870 (FUN_10009f20), 15050-15155 (FUN_1000a610), 211413 (query mask 0x21)
+struct EllipsoidGridEntry {
+    uint32_t objectId = 0;
+    float cx = 0.0f;
+    float cy = 0.0f;
+    float cz = 0.0f;
+    float radius = 35.0f;
+    float halfH = 92.5f;
+    int32_t cellX0 = 0;
+    int32_t cellX1 = -1;
+    int32_t cellZ0 = 0;
+    int32_t cellZ1 = -1;
+    bool inLarge = false;
+};
+
+struct RuntimeEllipsoidSpatialGrid {
+    static constexpr float kCellSize = 1000.0f; // 10 m (consistent with RuntimeCollisionWorld::cell_size)
+    float minX = 0.0f;
+    float minZ = 0.0f;
+    int32_t gridW = 0;
+    int32_t gridH = 0;
+    uint32_t queryStamp = 0;
+    std::vector<EllipsoidGridEntry> entries;
+    std::vector<uint32_t> entryQueryStamp; // O(1) dedup per query (CControlObject+0x258 in FUN_1000a610)
+    std::vector<std::vector<uint32_t>> cells;
+    std::vector<uint32_t> largeEntries;
+    std::unordered_map<uint32_t, uint32_t> objectIdToEntryIndex;
+    bool valid = false;
+
+    void Clear();
+    void Rebuild(const std::vector<EllipsoidGridEntry>& activeEllipsoids);
+    void UpdatePosition(uint32_t objectId, float newCx, float newCy, float newCz);
+    void QueryAabb(float minX_, float minY_, float minZ_,
+                   float maxX_, float maxY_, float maxZ_,
+                   std::vector<uint32_t>& outIndices);
+};
+
 struct RuntimeModule : RuntimeGameObject {
     RuntimeModule() { handleType = RuntimeHandleType::Module; }
 
@@ -849,6 +915,14 @@ struct RuntimeModule : RuntimeGameObject {
     float terrainZoomFactor = 1.0f;
     // SRC: ChromeEngine2.c:35025 (FUN_10031490 CTerrain ctor: *(this + 0x4180) = 1)
     bool terrainHorizonEnabled = true;
+    // E11-03: GeoMipMap terrain height error parameter & recalc flag (Module::Terrain_RecalcErrors)
+    // SRC: ChromeEngine2.c:35026 (FUN_10031490 CTerrain ctor: *(this+0x1c) = 0x41000000 = 8.0f),
+    //      32765-32870 (FUN_1002c910), 34957-34964 (FUN_10030e40 JNI registration), 36162
+    float terrainHeightErrorParam = 8.0f;
+    bool terrainErrorsDirty = false;
+    // E11-03: 2D XZ spatial grid for ellipsoid-vs-ellipsoid collision (CObjectContainer FUN_1000a610)
+    // SRC: ChromeEngine2.c:15050-15155, 211413
+    RuntimeEllipsoidSpatialGrid ellipsoidGrid;
     int32_t nextObjectId = 1;
     int32_t nextViewId = 1;
     uint32_t activeCameraHandle = 0;
@@ -857,6 +931,15 @@ struct RuntimeModule : RuntimeGameObject {
     std::vector<uint32_t> spriteIds;
     std::vector<uint32_t> childObjectIds;
     std::vector<uint32_t> controlObjectIds;
+    // E11-03B: Compact list of non-static MeshObject handles (avoids scanning ~1350 non-mesh/static objects per frame)
+    // SRC: docs/re/E11-03B-combat-cpu-fx-ode-skinning.md §3.3
+    std::vector<uint32_t> dynamicMeshObjectIds;
+    // E11-03B: Live (non-frozen) CODEBiped ragdoll handles (0..3 active vs scanning all controlObjectIds)
+    // SRC: ChromeEngine2.c:100334-100340 (FUN_100d7f50), 200776-200885 (FUN_1018f4f0/f720), docs/re/E11-03B-combat-cpu-fx-ode-skinning.md §3.2
+    std::vector<uint32_t> activeOdeBipedHandles;
+    // Main-camera render frame counter (CModule +0x344, compared against CControlObject +0x280 in FUN_10058c50)
+    // SRC: ChromeEngine2.c:16434, 20917, 21144, 55313-55317 (FUN_10058c50)
+    uint32_t currentRenderFrameId = 0u;
     // Virtual movie-owned objects from chunk 0x167A inside 0x0020 (CMovieManager+0x370, e.g. Emiterek01..10).
     // Kept separate from childObjectIds/controlObjectIds so SaveGame/GetObjectsFromClass match original 1:1.
     // SRC: ChromeEngine2.c:227189-227193 (FUN_101bd940), 225546-225595 (FUN_101ba390 CMovieTrackObject::FindObject)
@@ -894,6 +977,9 @@ struct RuntimeModule : RuntimeGameObject {
     chrome::nav::RuntimePathMap pathMap;
     chrome::nav::RuntimeTerrainTypeMap terrainTypeMap;
     chrome::nav::RuntimePortalSystem portalSystem;
+    // CLevel + 0x102c: last environment dispatched to Module.OnCameraEnvironmentChange (0=air, 1=indoor, 2=underwater)
+    // SRC: ChromeEngine2.c:17708-17745
+    int32_t lastCameraEnvironment = 0;
     size_t staticMapMeshCount = 0;
     size_t dynamicMapObjectCount = 0;
 };
@@ -1103,6 +1189,9 @@ public:
     // Checks whether a ControlObject is reached by CLevel::Render via CControlObjectGrid or an active ancestor's RenderTree
     // SRC: ChromeEngine2.c:20452-20469 (FUN_1001abe0), 55321-55333 (FUN_10058c70), 81415-81436 (FUN_100a4db0)
     bool IsControlObjectActiveForRender(const RuntimeControlObject& co) const;
+    // Computes world-space AABB matching CControlObject::GetWorldAABB (vtable+0xD8 local extents transformed by world matrix)
+    // SRC: ChromeEngine2.dll:0x100585B0-0x100587CF (CControlObject::GetWorldAABB), 0x10081380-0x10081412 (CMeshObject::GetMeshExtents)
+    bool ComputeControlObjectWorldAabb(const RuntimeControlObject& co, float outMin[3], float outMax[3]) const;
     bool ComputeMeshElementWorldMatrix(const RuntimeMeshObject& mo, int32_t elemId, float outWorldMat[16]);
     void RefreshControlObjectWorldTransform(RuntimeControlObject& co);
     bool ActivateMeshOdeBiped(RuntimeMeshObject& mo);
@@ -1116,6 +1205,9 @@ public:
                                         const float worldScale[3],
                                         const float worldPos[3],
                                         bool syncToOde = true);
+    // SRC: ChromeEngine2.c:98974-98987 (FUN_100d6450 vtable+0x80 AttachTo(1), vtable+0x84 DetachFromParent(1))
+    void AttachControlObjectKeepWorldPos(RuntimeControlObject& parent, RuntimeControlObject& child, bool syncToOde = true);
+    void DetachControlObjectKeepWorldPos(RuntimeControlObject& child, bool syncToOde = true);
     void SyncMeshElementAttachedChildren(RuntimeMeshObject& mo);
     // SRC: ChromeEngine2.c:88670-88975 (FUN_100bc160/FUN_100bc370/FUN_100bc590), JavaChromeEngine/GameObject.java:1512-1529
     std::vector<uint32_t> CollectObjectsByClass(const std::string& className,
@@ -1165,6 +1257,8 @@ public:
     void SetControlObjectPhysicsActiveInternal(RuntimeControlObject& co, bool active);
     // SRC: ChromeEngine2.c:60371-60395 (FUN_1007b170: CMeshObject::OnInit loads MeshName before OnCreate)
     bool SyncAndLoadMeshFromJavaField(RuntimeMeshObject& mo);
+    // SRC: ChromeEngine2.c:60371-60395 (FUN_1007b170 -> FUN_1007b390 LoadMesh registers collision geometry on module)
+    void RegisterMeshCollisionInstance(RuntimeMeshObject& mo);
     // SRC: ChromeEngine2.c:60428-60501 (FUN_1007b2a0 called from CMeshObject::LoadMesh FUN_1007b390)
     void RegisterMeshBrokenGlass(RuntimeMeshObject& mo);
     void InvokeMeshAnimEndCallback(uint32_t objHandle, int32_t seqId);
@@ -1587,6 +1681,20 @@ private:
     void* gameObjectCurrentStateField_ = nullptr;
     void* gameObjectCreateStateObjMid_ = nullptr;
     void* gameObjectNewSetStateField_ = nullptr;
+    // E11-03: Base empty JNI handler methodIDs to skip unoverridden per-frame callbacks (FUN_1009ffc0 / FUN_100a0530)
+    // SRC: ChromeEngine2.c:78303-78328, 78675-78695, docs/re/E11-03-geometry-fx-physics-cpu-optimization.md §3.1
+    void* baseGameObjectOnFrameMid_ = nullptr;
+    void* baseGameObjectOnPostUpdateMid_ = nullptr;
+    void* baseControlObjectOnPhysicsUpdateMid_ = nullptr;
+    void* baseStateOnFrameMid_ = nullptr;
+    void* baseStateOnPostUpdateMid_ = nullptr;
+    void* baseStateOnPhysicsUpdateMid_ = nullptr;
+    // Reused scratch buffers for non-ODE physics & ellipsoid spatial queries (zero per-frame heap allocs)
+    // SRC: docs/re/E11-03-geometry-fx-physics-cpu-optimization.md §3.1
+    std::vector<chrome::scene::WorldTriangle> physScratchTris_;
+    std::vector<uint32_t> physScratchEllIndices_;
+    std::vector<EllipsoidGridEntry> physScratchEllBuild_;
+    std::vector<uint32_t> physActiveControlIds_;
     void* parseKeywordIdField_ = nullptr;
     void* parseKeywordCtor_ = nullptr;
     void* vectorCtor3F_ = nullptr;

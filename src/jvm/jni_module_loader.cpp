@@ -1187,10 +1187,19 @@ uint32_t RuntimeJniBridge::LoadModuleFromMap(const std::string& mapRelativePath,
                 (!mapObj.instance_name.empty() &&
                  movieReferencedObjNames.find(toLowerStr(mapObj.instance_name)) != movieReferencedObjNames.end());
             // SRC: ChromeEngine2.c:22706 (ChunkLoadGameObject calls CreateObject with param_2=0 so static MeshObject gets a JVM object),
+            //      ChromeEngine2.c:55197 (CControlObject default flags = 0x05343029, bit 0x100000 = EFlags._NOT_STATIC set by default),
+            //      ChromeEngine2.c:56149 (FUN_10059ad0: 0x000D normalizes bit 0x100000 = EFlags._NOT_STATIC via ^ 0x100000),
+            //      ChromeEngine2.c:98246/99031 (FUN_100d39e0/FUN_100d6580: 0x100000 separates MovingNonODEObjects from StaticObjects),
+            //      JavaChromeEngine/Enums/EFlags.java:107-112 (_NOT_STATIC = 0x100000),
             //      JavaChromeGame/Pawn.java:398,466 (stCollObject.Obstacle.IsInPortalObject() requires non-null Obstacle on TraceObjectsExclude),
             //      JavaChromeEngine/MeshObject.java:1329-1335 (bSG defaults false, OnCreate disables physics)
+            constexpr uint32_t kDefaultControlFlags = 0x05343029u;
+            const uint32_t effectiveFlags = mapObj.has_control_flags ? mapObj.control_flags : kDefaultControlFlags;
+            const bool hasNotStaticFlag = ((effectiveFlags & 0x00100000u) != 0u);
             const bool isStaticMapMeshObj =
                 !isMovieActor &&
+                !hasNotStaticFlag &&
+                !mapObj.has_parent_in_map &&
                 mapObj.class_name == "MeshObject" &&
                 !mapObj.mesh_name.empty() &&
                 !chrome::level::IsEditorOnlyObject(mapObj);
@@ -1209,6 +1218,8 @@ uint32_t RuntimeJniBridge::LoadModuleFromMap(const std::string& mapRelativePath,
             if (isStaticMapMeshObj) {
                 if (auto* mo = FindMeshObject(objHandle)) {
                     mo->isStaticMapMesh = true;
+                    auto& dmIds = mod->dynamicMeshObjectIds;
+                    dmIds.erase(std::remove(dmIds.begin(), dmIds.end(), objHandle), dmIds.end());
                 }
             }
 
@@ -1282,6 +1293,11 @@ uint32_t RuntimeJniBridge::LoadModuleFromMap(const std::string& mapRelativePath,
             }
 
             if (auto* mo = FindMeshObject(objHandle)) {
+                if (mapObj.has_mesh_object_mode) {
+                    // SRC: Original/ChromeEngine2.dll:0x10080049 (CMeshObject::LoadChunk 0x0E -> +0x66C traceCollType),
+                    //      ChromeEngine2.c:63347 (FUN_10080a70 SaveChunk 0x0E)
+                    mo->traceCollType = static_cast<int32_t>(mapObj.mesh_object_mode);
+                }
                 if (!mapObj.mesh_name.empty()) {
                     mo->meshPath = mapObj.mesh_name;
                     if (meshObjectMeshNameField_ != nullptr && mo->javaGlobalRef != nullptr) {
@@ -1296,6 +1312,9 @@ uint32_t RuntimeJniBridge::LoadModuleFromMap(const std::string& mapRelativePath,
                     if (assetId != 0) {
                         mo->meshAssetId = assetId;
                         if (const auto* mesh = GetCached3da(assetId)) {
+                            // SRC: Original/ChromeEngine2.dll:0x1007bf20-0x1007bf30 (CModelObject vtable+0xf0 unconditionally copies CMesh+0x264 -> +0x294 objectSize),
+                            //      ChromeEngine2.c:26883-26886 (FUN_100237b0 CMesh+0x264)
+                            mo->objectSize = mesh->mesh_size;
                             mo->hiddenElements.assign(mesh->elements.size(), false);
                             mo->elementCollisionEnabled.assign(mesh->elements.size(), true);
                             mo->elementSkins.assign(mesh->elements.size(), std::string());
@@ -1353,6 +1372,10 @@ uint32_t RuntimeJniBridge::LoadModuleFromMap(const std::string& mapRelativePath,
                 mo->mass = mapObj.control_mass;
                 mo->collFlags = mapObj.control_coll_flags;
             }
+            if (mapObj.has_mesh_object_mode) {
+                // SRC: Original/ChromeEngine2.dll:0x10080049 (CMeshObject::LoadChunk 0x0E -> +0x66C traceCollType)
+                mo->traceCollType = static_cast<int32_t>(mapObj.mesh_object_mode);
+            }
             if (mapObj.has_world_matrix) {
                 const float* m = mapObj.world_matrix;
                 mo->worldPos[0] = m[12];
@@ -1385,6 +1408,9 @@ uint32_t RuntimeJniBridge::LoadModuleFromMap(const std::string& mapRelativePath,
                 if (assetId != 0) {
                     mo->meshAssetId = assetId;
                     if (const auto* mesh = GetCached3da(assetId)) {
+                        // SRC: Original/ChromeEngine2.dll:0x1007bf20-0x1007bf30 (CModelObject vtable+0xf0 unconditionally copies CMesh+0x264 -> +0x294 objectSize),
+                        //      ChromeEngine2.c:26883-26886 (FUN_100237b0 CMesh+0x264)
+                        mo->objectSize = mesh->mesh_size;
                         mo->hiddenElements.assign(mesh->elements.size(), false);
                         mo->elementCollisionEnabled.assign(mesh->elements.size(), true);
                         mo->elementSkins.assign(mesh->elements.size(), std::string());
@@ -1477,19 +1503,32 @@ uint32_t RuntimeJniBridge::LoadModuleFromMap(const std::string& mapRelativePath,
     }
 
     // 3. Populate RuntimeCollisionWorld using RuntimeHandleTable IDs (for JVM objects) and fallback hull octrees
-    // SRC: ChromeEngine2.c:275599 (FUN_102083d0), JavaChromeGame/Levels/Triggers/Container.java:37 (ECollTraceFlags._HULL)
+    // Collect & clear any collisionInstanceId assigned to nested 0x03E9 MeshObjects during Step 2 (FUN_100a1380 -> FUN_1007b170)
+    // before clearing collisionWorld, then re-register those exact handles after .map objects so indices never alias.
+    // SRC: ChromeEngine2.c:18270-18290 (FUN_1000ea50), 18295-18406 (FUN_1000eab0),
+    //      60371-60395 (FUN_1007b170 CMeshObject::OnInit), 79493-79496 (FUN_100a1380 nested 0x03E9 OnInit),
+    //      275599 (FUN_102083d0), JavaChromeGame/Levels/Triggers/Container.java:37
+    std::vector<uint32_t> preRegisteredCollHandles;
+    for (uint32_t h : mod->controlObjectIds) {
+        if (auto* mo = FindMeshObject(h); mo && mo->collisionInstanceId != 0u) {
+            preRegisteredCollHandles.push_back(h);
+            mo->collisionInstanceId = 0u;
+        }
+    }
+    for (uint32_t vh : mod->movieVirtualObjectIds) {
+        if (auto* mo = FindMeshObject(vh)) {
+            mo->collisionInstanceId = 0u;
+        }
+    }
     mod->collisionWorld.Clear();
     std::unordered_map<uint32_t, uint32_t> assetToCollIdx;
     for (const auto& mapObj : mod->levelMap->objects) {
         if (mapObj.mesh_name.empty()) continue;
-        std::string meshLower = mapObj.mesh_name;
-        std::transform(meshLower.begin(), meshLower.end(), meshLower.begin(), [](unsigned char c) {
-            return static_cast<char>(std::tolower(c));
-        });
-        if (meshLower.find("interface") != std::string::npos ||
-            meshLower.find("niebo") != std::string::npos) {
-            continue;
-        }
+        // SRC: ChromeEngine2.c:60484-60510 (FUN_1007b390 CMeshObject::LoadMesh), 26128-26195 (FUN_10022c50 CMesh::Initialize),
+        //      14233-14365 (FUN_100093d0 CObjectContainer::Insert):
+        // All CMeshObjects with .3da collision register regardless of mesh path (no "interface"/"niebo" path exclusion;
+        // e.g. Ladder uses Data\Interface\Drabina.3da, Barrier uses Data\Interface\2Face.3da); non-colliding helpers
+        // (SoundEmitter/Flare/Sky) are excluded strictly via EFlags (_COLLISION=0x01 / _BLOCK_TRACE=0x08 / _BLOCK_MOVE=0x20).
         auto handleIt = mod->mapObjectIdToHandle.find(static_cast<int32_t>(mapObj.object_id));
         const uint32_t collObjId = (handleIt != mod->mapObjectIdToHandle.end()) ? handleIt->second : 0u;
 
@@ -1537,6 +1576,46 @@ uint32_t RuntimeJniBridge::LoadModuleFromMap(const std::string& mapRelativePath,
                     SyncControlObjectCollision(*mo);
                 }
             }
+        }
+    }
+
+    // Re-register the exact nested 0x03E9 MeshObjects whose meshes were loaded during Step 2 (CMeshObject::OnInit -> LoadMesh)
+    // SRC: ChromeEngine2.c:79493-79496 (FUN_100a1380), 60371-60395 (FUN_1007b170), 60484-60530 (FUN_1007b390),
+    //      14234-14365 (FUN_100093d0 CObjectContainer::Insert)
+    for (uint32_t h : preRegisteredCollHandles) {
+        auto* mo = FindMeshObject(h);
+        if (!mo || mo->deletedInEngine || mo->meshAssetId == 0u || mo->collisionInstanceId != 0u) {
+            continue;
+        }
+        const auto* mesh = GetCached3da(mo->meshAssetId);
+        if (!mesh || !mesh->has_collision || mesh->collision.Empty()) {
+            continue;
+        }
+        uint32_t collMeshIdx = 0;
+        auto it = assetToCollIdx.find(mo->meshAssetId);
+        if (it == assetToCollIdx.end()) {
+            chrome::level::Runtime3daCollisionData copyColl = mesh->collision;
+            collMeshIdx = mod->collisionWorld.AddCollisionMesh(std::move(copyColl));
+            assetToCollIdx[mo->meshAssetId] = collMeshIdx;
+        } else {
+            collMeshIdx = it->second;
+        }
+        const float sx = (mo->scale[0] != 0.0f) ? mo->scale[0] : 1.0f;
+        const float sy = (mo->scale[1] != 0.0f) ? mo->scale[1] : 1.0f;
+        const float sz = (mo->scale[2] != 0.0f) ? mo->scale[2] : 1.0f;
+        const float worldMat[16] = {
+            mo->basisRight[0] * sx,   mo->basisRight[1] * sx,   mo->basisRight[2] * sx,   0.0f,
+            mo->basisUp[0] * sy,      mo->basisUp[1] * sy,      mo->basisUp[2] * sy,      0.0f,
+            mo->basisForward[0] * sz, mo->basisForward[1] * sz, mo->basisForward[2] * sz, 0.0f,
+            mo->worldPos[0],          mo->worldPos[1],          mo->worldPos[2],          1.0f
+        };
+        // SRC: ChromeEngine2.c:19106, 19300-19301, 99031, 177992; JavaChromeEngine/Enums/EFlags.java:29,41,63
+        const bool blocksMove = (mo->flags & 0x0020u) != 0u;
+        const bool blocksTrace = (mo->flags & 0x0008u) != 0u;
+        const bool blocksFxParticle = (mo->flags & 0x2000u) != 0u;
+        if (mod->collisionWorld.AddInstance(mo->handleId, false, collMeshIdx, worldMat, blocksMove, blocksTrace, blocksFxParticle)) {
+            mo->collisionInstanceId = static_cast<uint32_t>(mod->collisionWorld.instances.size());
+            SyncControlObjectCollision(*mo);
         }
     }
 

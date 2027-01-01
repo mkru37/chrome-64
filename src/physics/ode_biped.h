@@ -81,6 +81,13 @@ bool LoadOdeBipedScript(const std::filesystem::path& scrPath,
                         RuntimeOdeBipedConfig& outConfig,
                         std::string& outError);
 
+// Zero-allocation pose sync output for CODEBiped (uses pre-resolved meshElementId from FUN_1018af00)
+// SRC: ChromeEngine2.c:198810-198960 (FUN_1018af00 +0x150), 200854-201020 (FUN_1018f6d0/FUN_1018f730)
+struct OdeBipedBonePoseOut {
+    int32_t meshElementId = -1;
+    std::array<float, 16> worldMat{};
+};
+
 // 11-bone ragdoll controller (x86 counterpart: CODEBiped, EPhysics._ODE_BIPED = 7)
 // SRC: JavaChromeEngine/MeshObject.java:556,669,1800,
 //      ChromeEngine2.c:63035-63075 (FUN_10080370 case 7),
@@ -113,6 +120,14 @@ public:
     // Copies body poses to bone world matrices; freezes & releases ODE resources when all bodies auto-disable
     // SRC: ChromeEngine2.c:200920-201020 (FUN_1018f6d0 / FUN_1018f730)
     void UpdatePoseSync(std::unordered_map<std::string, std::array<float, 16>>& outBoneWorldMatrices);
+
+    // Resolves a bone's meshElementId once at creation/restore time (avoids per-frame name lookups)
+    // SRC: ChromeEngine2.c:198810-198960 (FUN_1018af00 +0x150)
+    void SetBoneMeshElementId(const std::string& boneName, int32_t meshElementId);
+
+    // Zero-allocation pose sync using pre-resolved meshElementId; returns false immediately if already frozen.
+    // SRC: ChromeEngine2.c:100334-100340 (FUN_100d7f50), 100635-100650 (FUN_100d87d0), 200776-201020 (FUN_1018f4f0/f6d0/f730)
+    bool UpdatePoseSyncDirect(std::vector<OdeBipedBonePoseOut>& outPoses);
 
     // Applies directional/radial death impact impulse to ragdoll bodies (PhysicsDirExplosion / PhysicsExplosion)
     // SRC: ChromeEngine2.c:62780-62825 (FUN_1007fdd0 / FUN_1007fe90), 201276-201296, JavaChromeGame/Physics.java:79-135

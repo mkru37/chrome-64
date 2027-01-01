@@ -22,16 +22,37 @@ struct RuntimePortalLink {
 };
 
 // Portal sector backed by CGroupObject (0x4003) or synthetic outer sector
-// SRC: ChromeEngine2.c:18425-18500 (CLevel::LinkPortalHierarchy), 58410-58520 (FUN_10078100)
+// SRC: ChromeEngine2.c:18425-18500 (CLevel::LinkPortalHierarchy), 22015-22026 (FUN_1001cda0), 58410-58520 (FUN_10078100)
 struct RuntimePortalSector {
     int32_t groupUniqueId = -1;
     uint32_t groupHandleId = 0;
-    bool hasBounds = false;        // chunk 0x003A
+    bool hasBounds = false;        // chunk 0x003A (non-degenerate local-space AABB)
     float boundsMin[3] = {0.0f, 0.0f, 0.0f};
     float boundsMax[3] = {0.0f, 0.0f, 0.0f};
+    // Column-major world matrix and its inverse (FUN_1002a0f0) for world->local containment test
+    // SRC: ChromeEngine2.c:22015-22026 (FUN_1001cda0)
+    float worldMatrix[16] = {
+        1.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, 1.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 1.0f, 0.0f,
+        0.0f, 0.0f, 0.0f, 1.0f,
+    };
+    float invWorldMatrix[16] = {
+        1.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, 1.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 1.0f, 0.0f,
+        0.0f, 0.0f, 0.0f, 1.0f,
+    };
     bool isOuterSector = false;    // +0x2fd (m_pOuterPortalGroup)
     uint32_t portalFlags = 0u;     // 0x80 (_PORTAL_OBJECT) | 0x400
     std::vector<int32_t> portalHandleIds;
+};
+
+// Result of CLevel::UpdatePortalVisibility (FUN_1001cda0) + CGroupObject::TraversePortals (vtable+0x6c)
+// SRC: ChromeEngine2.c:21963-22055 (FUN_1001cda0), 58080-58320 (CGroupObject::vtable+0x6c)
+struct PortalCameraVisibility {
+    bool cameraInside = false;   // CLevelView + 0x27 (FUN_1001f5c0 / FUN_1001f5d0)
+    bool outdoorVisible = true;  // CLevelView + 0x58 (FUN_1001cda0 return value)
 };
 
 // Visibility portal graph for indoor base sectors (CLevel::LinkPortalHierarchy + CGroupObject/CPortal)
@@ -81,7 +102,17 @@ public:
     int32_t CheckPortalSystemActive(const float camPos[3], bool currentlyActive) const;
 
     // Returns sector uniqueId containing point, or kOuterSectorUniqueId (-1) if outside all indoor sectors
+    // SRC: ChromeEngine2.c:22015-22026 (FUN_1001cda0 local-space chunk 0x003A containment via invWorldMatrix)
     int32_t FindSectorContainingPoint(const float pos[3]) const;
+
+    // Collects all indoor sectors whose local-space 0x003A AABB strictly contains world-space pos
+    // SRC: ChromeEngine2.c:22015-22048 (FUN_1001cda0)
+    std::vector<int32_t> FindSectorsContainingPoint(const float pos[3]) const;
+
+    // Evaluates whether camera is inside an indoor portal sector and whether the outer sector (-1)
+    // is reachable through open portals (CLevelView+0x27 cameraInside, CLevelView+0x58 outdoorVisible).
+    // SRC: ChromeEngine2.c:21963-22055 (FUN_1001cda0), 58080-58320 (CGroupObject::vtable+0x6c)
+    PortalCameraVisibility EvaluateCameraVisibility(const float camPos[3]) const;
 
     const RuntimePortalLink* FindPortal(int32_t portalHandle) const;
     const RuntimePortalSector* FindSector(int32_t groupUniqueId) const;
@@ -92,7 +123,8 @@ public:
 
 private:
     static bool CaseInsensitiveEquals(const std::string& a, const std::string& b);
-    static bool PointInsideAabb(const float p[3], const float bmin[3], const float bmax[3]);
+    static bool PointInsideSector(const float worldPos[3], const RuntimePortalSector& sec);
+    static void InvertAffineColMajor4x4(const float m[16], float out[16]);
 
     int32_t nextPortalHandle_ = 1;
     std::unordered_map<int32_t, RuntimePortalSector> sectors_;

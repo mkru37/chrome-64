@@ -503,7 +503,10 @@ struct RuntimeMapObject {
     std::string skin_name;      // Sub-chunk 0x005F (CMeshObject skin variant)
     uint32_t base_type = 0;
     uint32_t object_id = 0;
-    uint32_t mesh_object_mode = 0; // Sub-chunk 0x000E
+    // SRC: Original/ChromeEngine2.dll:0x10080049 (CMeshObject::LoadChunk 0x0E -> +0x66C traceCollType),
+    //      ChromeEngine2.c:63347 (FUN_10080a70 SaveChunk 0x0E)
+    bool has_mesh_object_mode = false;
+    uint32_t mesh_object_mode = 0; // Sub-chunk 0x000E (ECollTraceFlags 1..6)
     bool has_control_flags = false;
     uint32_t control_flags = 0;    // Sub-chunk 0x000D (DiskControlObjectFlags::flags)
     int32_t control_physics_type = 0; // Sub-chunk 0x000D (+0x04 physicsType, FUN_10059ad0:56146-56160)

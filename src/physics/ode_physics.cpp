@@ -409,6 +409,8 @@ bool RuntimeOdeGravityWalk::Init(const float worldPosChrome[3],
     world_.SetGeomBody(playerGeomHandle_, playerBodyHandle_);
 
     SetControlMode(static_cast<int32_t>(OdeControlMode::CenterBody), playerBodyHandle_);
+    // SRC: ChromeEngine2.dll:0x100F54FD-0x100F5527 (sync gravityMode with co->mass != 0.0f)
+    world_.SetBodyGravityMode(playerBodyHandle_, coMass_ != 0.0f);
     SetWorldPosChrome(worldPosChrome);
     return true;
 }
@@ -465,6 +467,15 @@ void RuntimeOdeGravityWalk::SetEllipsoidChrome(float radiusChrome, float heightC
         world_.SetEllipsoidGeomParams(playerGeomHandle_, capsuleRadiusChrome_, capsuleHeightChrome_);
     }
     SetWorldPosChrome(curPos);
+}
+
+void RuntimeOdeGravityWalk::SetControlObjectMass(float mass) {
+    // SRC: ChromeEngine2.dll:0x100F54FD-0x100F5527 (CODEGravityWalk::Update calls dBodySetGravityMode(playerBody, co->mass != 0.0f)),
+    //      ChromeEngine2.c:114596-114626 (FUN_100f9fd0 gravity scaling when gravityMode == 1)
+    coMass_ = mass;
+    if (playerBodyHandle_ > 0) {
+        world_.SetBodyGravityMode(playerBodyHandle_, coMass_ != 0.0f);
+    }
 }
 
 void RuntimeOdeGravityWalk::SetControlObjectPhysicsActive(bool active) {
@@ -527,12 +538,13 @@ void RuntimeOdeGravityWalk::GetWorldPosChrome(float outPosChrome[3]) const {
 }
 
 void RuntimeOdeGravityWalk::SetDesiredVelocityChrome(const float velChrome[3], float walkAccelChrome) {
+    // SRC: ChromeEngine2.dll:0x100F5D25-0x100F5D5A (CODEGravityWalk::Update wakes body if ANY vel x/y/z != 0)
     desiredVelChrome_[0] = velChrome[0];
     desiredVelChrome_[1] = velChrome[1];
     desiredVelChrome_[2] = velChrome[2];
     walkAccelChrome_ = walkAccelChrome;
     if (disabledUntilInputImpulse_ &&
-        (velChrome[0] * velChrome[0] + velChrome[2] * velChrome[2] > 1.0f)) {
+        (velChrome[0] * velChrome[0] + velChrome[1] * velChrome[1] + velChrome[2] * velChrome[2] > 1.0f)) {
         EnableAfterInputImpulse();
     }
 }
@@ -630,11 +642,30 @@ void RuntimeOdeGravityWalk::RecordContactFeedbackForce(const float forceOde[3]) 
 }
 
 void RuntimeOdeGravityWalk::UpdateGroundDetection(float dtSec, int32_t contactJointCount) {
-    // SRC: ChromeEngine2.c:106980-107058 (FUN_100e0f80, FUN_100e0fd0)
+    // SRC: ChromeEngine2.c:106980-107058 (FUN_100e0f80, FUN_100e0fd0),
+    //      ChromeEngine2.dll:0x100F5E4E-0x100F5E7D (blockMoveTimer only increments when dBodyGetGravityMode != 0)
     if (forceAirFlag_) {
         forceAirFlag_ = false;
         airTime_ = 1.2f;
         onGround_ = false;
+        return;
+    }
+
+    const bool gravMode = (playerBodyHandle_ > 0) ? world_.GetBodyGravityMode(playerBodyHandle_) : true;
+    if (!gravMode) {
+        blockMoveTimer_ = 0.0f;
+        moveBlockedBySlope_ = false;
+        if (contactJointCount > 0) {
+            airTime_ = 0.0f;
+            onGround_ = true;
+            jumpingInAir_ = false;
+        } else {
+            airTime_ += dtSec;
+            if (airTime_ > 0.2f) {
+                airTime_ = dtSec + 0.2f;
+                onGround_ = false;
+            }
+        }
         return;
     }
 

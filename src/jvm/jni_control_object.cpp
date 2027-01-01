@@ -160,7 +160,20 @@ void UpdateWorldTransformRecursive(RuntimeJniBridge& b,
         std::memcpy(co.scale, co.localScale, sizeof(co.scale));
     }
 
+    ++co.worldTransformRevision;
     b.SyncControlObjectCollision(co);
+    // Keep active substep ellipsoid spatial grid synchronized across SetPosition / SetPositionWorld / Move / parent moves
+    // SRC: ChromeEngine2.c:15050-15155 (FUN_1000a610 CObjectContainer 2D grid)
+    if (auto* mod = b.ResolveOwnerModule(&co); mod && mod->ellipsoidGrid.valid) {
+        float yOff = 92.5f;
+        if (co.handleType == RuntimeHandleType::MeshObject) {
+            const auto& mo = static_cast<const RuntimeMeshObject&>(co);
+            if (mo.ellipsoid[0] > 0.0f && mo.ellipsoid[1] > 0.0f) {
+                yOff = mo.ellipsoid[2];
+            }
+        }
+        mod->ellipsoidGrid.UpdatePosition(co.handleId, co.worldPos[0], co.worldPos[1] + yOff, co.worldPos[2]);
+    }
 
     for (uint32_t childH : co.childHandles) {
         if (auto* child = b.FindControlObject(childH)) {
@@ -296,7 +309,7 @@ void RotateVecAroundAxis(float v[3], const float axis[3], float cosA, float sinA
     std::memcpy(v, out, sizeof(out));
 }
 
-void DetachChildInternal(RuntimeJniBridge& b, RuntimeControlObject& parent, RuntimeControlObject& child, bool keepWorldPos) {
+void DetachChildInternal(RuntimeJniBridge& b, RuntimeControlObject& parent, RuntimeControlObject& child, bool keepWorldPos, bool syncToOde = true) {
     auto& ch = parent.childHandles;
     ch.erase(std::remove(ch.begin(), ch.end(), child.handleId), ch.end());
     if (child.parentHandle == parent.handleId) {
@@ -317,7 +330,7 @@ void DetachChildInternal(RuntimeJniBridge& b, RuntimeControlObject& parent, Runt
                 std::memcpy(child.basisForward, child.localBasisForward, sizeof(child.basisForward));
             }
         }
-        UpdateWorldTransformRecursive(b, child);
+        UpdateWorldTransformRecursive(b, child, 0, syncToOde);
     }
 }
 
@@ -372,7 +385,20 @@ void SetFlagRecursive(RuntimeJniBridge& b, RuntimeControlObject& co, uint32_t fl
     // SRC: ChromeEngine2.c:57411-57423 (FUN_1005fa10: internal hierarchy flag propagation for 0x20000/0x800000)
     if (depth > 64) return;
     co.flags |= flag;
+    ++co.worldTransformRevision;
     b.SyncControlObjectCollision(co);
+    // Keep active substep ellipsoid spatial grid synchronized across SetPosition / SetPositionWorld / Move / parent moves
+    // SRC: ChromeEngine2.c:15050-15155 (FUN_1000a610 CObjectContainer 2D grid)
+    if (auto* mod = b.ResolveOwnerModule(&co); mod && mod->ellipsoidGrid.valid) {
+        float yOff = 92.5f;
+        if (co.handleType == RuntimeHandleType::MeshObject) {
+            const auto& mo = static_cast<const RuntimeMeshObject&>(co);
+            if (mo.ellipsoid[0] > 0.0f && mo.ellipsoid[1] > 0.0f) {
+                yOff = mo.ellipsoid[2];
+            }
+        }
+        mod->ellipsoidGrid.UpdatePosition(co.handleId, co.worldPos[0], co.worldPos[1] + yOff, co.worldPos[2]);
+    }
     for (uint32_t childH : co.childHandles) {
         if (auto* child = b.FindControlObject(childH); child && !child->deletedInEngine) {
             SetFlagRecursive(b, *child, flag, depth + 1);
@@ -388,7 +414,20 @@ void ClearFlagRecursive(RuntimeJniBridge& b, RuntimeControlObject& co, uint32_t 
         effMask &= ~0x00800000u;
     }
     co.flags &= ~effMask;
+    ++co.worldTransformRevision;
     b.SyncControlObjectCollision(co);
+    // Keep active substep ellipsoid spatial grid synchronized across SetPosition / SetPositionWorld / Move / parent moves
+    // SRC: ChromeEngine2.c:15050-15155 (FUN_1000a610 CObjectContainer 2D grid)
+    if (auto* mod = b.ResolveOwnerModule(&co); mod && mod->ellipsoidGrid.valid) {
+        float yOff = 92.5f;
+        if (co.handleType == RuntimeHandleType::MeshObject) {
+            const auto& mo = static_cast<const RuntimeMeshObject&>(co);
+            if (mo.ellipsoid[0] > 0.0f && mo.ellipsoid[1] > 0.0f) {
+                yOff = mo.ellipsoid[2];
+            }
+        }
+        mod->ellipsoidGrid.UpdatePosition(co.handleId, co.worldPos[0], co.worldPos[1] + yOff, co.worldPos[2]);
+    }
     for (uint32_t childH : co.childHandles) {
         if (auto* child = b.FindControlObject(childH); child && !child->deletedInEngine) {
             ClearFlagRecursive(b, *child, flag, depth + 1);
@@ -396,15 +435,24 @@ void ClearFlagRecursive(RuntimeJniBridge& b, RuntimeControlObject& co, uint32_t 
     }
 }
 
-void AttachChildInternal(RuntimeJniBridge& b, RuntimeControlObject& parent, RuntimeControlObject& child, bool keepWorldPos) {
+void AttachChildInternal(RuntimeJniBridge& b, RuntimeControlObject& parent, RuntimeControlObject& child, bool keepWorldPos, bool syncToOde = true) {
     // SRC: ChromeEngine2.c:30885-30946 (FUN_10029ff0/FUN_1002a080: propagate rotation & scale from parent to child),
     //      ChromeEngine2.c:57446-57461 (FUN_1005fab0: propagate 0x20000 if parent&0x20080, 0x800000 if parent&0x800800)
     if (parent.handleId == child.handleId) {
         return;
     }
+    // Prevent parent-child cycles (child cannot be attached to one of its own descendants)
+    uint32_t walk = parent.parentHandle;
+    for (int guard = 0; walk != 0u && guard < 64; ++guard) {
+        if (walk == child.handleId) {
+            return;
+        }
+        const auto* anc = b.FindControlObject(walk);
+        walk = anc ? anc->parentHandle : 0u;
+    }
     if (child.parentHandle != 0 && child.parentHandle != parent.handleId) {
         if (auto* oldParent = b.FindControlObject(child.parentHandle)) {
-            DetachChildInternal(b, *oldParent, child, keepWorldPos);
+            DetachChildInternal(b, *oldParent, child, keepWorldPos, syncToOde);
         }
     }
     child.parentHandle = parent.handleId;
@@ -438,7 +486,7 @@ void AttachChildInternal(RuntimeJniBridge& b, RuntimeControlObject& parent, Runt
     if ((parent.flags & 0x800800u) != 0u) {
         SetFlagRecursive(b, child, 0x800000u);
     }
-    UpdateWorldTransformRecursive(b, child);
+    UpdateWorldTransformRecursive(b, child, 0, syncToOde);
 }
 
 RuntimeControlObject* ResolveThisCO(jobject thiz, RuntimeJniBridge*& outBridge) {
@@ -2221,8 +2269,12 @@ void RuntimeJniBridge::SyncControlObjectCollision(RuntimeControlObject& co) {
     auto* mod = ResolveOwnerModule(&co);
     if (!mod) return;
     const size_t idx = static_cast<size_t>(mo->collisionInstanceId - 1u);
-    if (idx >= mod->collisionWorld.instances.size()) return;
+    // Each CControlObject updates strictly its own spatial entry; never ignore OOB or overwrite another object's instance
+    // SRC: ChromeEngine2.c:56371-56400 (FUN_1005a1e0), 14234-14365 (FUN_100093d0), 14369-14427 (FUN_10009630)
+    CHROME_VERIFY(idx < mod->collisionWorld.instances.size(),
+                  "SyncControlObjectCollision: out-of-bounds collisionInstanceId");
     auto& inst = mod->collisionWorld.instances[idx];
+    CHROME_VERIFY(inst.object_id == co.handleId, "SyncControlObjectCollision: collisionInstanceId owner mismatch");
     inst.enabled = co.activeOnModule && !co.deletedInEngine && ((co.flags & 0x0001u) != 0u);
     inst.blocks_trace = ((co.flags & 0x0008u) != 0u);
     inst.blocks_move = ((co.flags & 0x0020u) != 0u);
@@ -2369,7 +2421,8 @@ bool RuntimeJniBridge::MoveControlObjectByEllipsoid(RuntimeControlObject& co,
             std::max(ePos[2], ePos[2] + vel[2]) + padZ
         };
 
-        std::vector<chrome::scene::WorldTriangle> tris;
+        auto& tris = physScratchTris_;
+        tris.clear();
 
         // 1a. Collect terrain triangles into the sweep buffer (FUN_100324b0:35589-35635)
         if (wantTerrain) {
@@ -2467,7 +2520,8 @@ bool RuntimeJniBridge::MoveControlObjectByEllipsoid(RuntimeControlObject& co,
         }
 
         // 1c. Gather ellipsoid-vs-ellipsoid candidates (active visible _BLOCK_MOVE CMeshObjects without mesh/octree collision)
-        // SRC: ChromeEngine2.c:210982-211112 (FUN_101a0f80), 211413 (spatial query mask 0x21 = _BLOCK_MOVE|_VISIBLE),
+        // SRC: ChromeEngine2.c:15050-15155 (FUN_1000a610 CObjectContainer::QueryAabb),
+        //      210982-211112 (FUN_101a0f80), 211413 (spatial query mask 0x21 = _BLOCK_MOVE|_VISIBLE),
         //      211455 (IsOfType(0x4001) == CMeshObject, ChromeEngine2.c:60207), 211457 (collType 1/2 -> mesh triangles)
         struct EllipsoidCandidate {
             uint32_t objectId = 0;
@@ -2477,36 +2531,53 @@ bool RuntimeJniBridge::MoveControlObjectByEllipsoid(RuntimeControlObject& co,
         };
         std::vector<EllipsoidCandidate> ellCandidates;
         if (wantObjects) {
-            for (uint32_t otherH : mod->controlObjectIds) {
-                if (otherH == selfHandle) continue;
-                if (ignoreParents && ignoredParents.count(otherH) != 0u) continue;
-                auto* other = FindControlObject(otherH);
-                if (!other || other->deletedInEngine || !other->activeOnModule) continue;
-                if ((other->flags & 0x0021u) != 0x0021u) continue; // EFlags._BLOCK_MOVE (0x20) | _VISIBLE (0x01)
-                const auto* omo = FindMeshObject(otherH);
-                if (!omo) continue; // Only CMeshObject (0x4001) participates in ellipsoid-vs-ellipsoid collision
-                const uint32_t otherCollType = other->collFlags & 0x000Fu;
-                if (otherCollType == 1u || otherCollType == 2u) continue; // Mesh/octree handled via triangles
-                if (omo->collisionInstanceId != 0u) continue; // Already represented by octree/anim_mesh in collisionWorld
-                if (!CanControlObjectsInteract(co, *other)) continue;
+            if (mod->ellipsoidGrid.valid) {
+                mod->ellipsoidGrid.QueryAabb(aabbMin.x, aabbMin.y, aabbMin.z,
+                                             aabbMax.x, aabbMax.y, aabbMax.z,
+                                             physScratchEllIndices_);
+                for (uint32_t entryIdx : physScratchEllIndices_) {
+                    if (entryIdx >= mod->ellipsoidGrid.entries.size()) continue;
+                    const auto& ge = mod->ellipsoidGrid.entries[entryIdx];
+                    if (ge.objectId == selfHandle) continue;
+                    if (ignoreParents && ignoredParents.count(ge.objectId) != 0u) continue;
+                    auto* other = FindControlObject(ge.objectId);
+                    if (!other || other->deletedInEngine || !other->activeOnModule) continue;
+                    if ((other->flags & 0x0021u) != 0x0021u) continue;
+                    if (!CanControlObjectsInteract(co, *other)) continue;
+                    ellCandidates.push_back({ge.objectId, ge.cx, ge.cy, ge.cz, ge.radius, ge.halfH});
+                }
+            } else {
+                for (uint32_t otherH : mod->controlObjectIds) {
+                    if (otherH == selfHandle) continue;
+                    if (ignoreParents && ignoredParents.count(otherH) != 0u) continue;
+                    auto* other = FindControlObject(otherH);
+                    if (!other || other->deletedInEngine || !other->activeOnModule) continue;
+                    if ((other->flags & 0x0021u) != 0x0021u) continue; // EFlags._BLOCK_MOVE (0x20) | _VISIBLE (0x01)
+                    const auto* omo = FindMeshObject(otherH);
+                    if (!omo) continue; // Only CMeshObject (0x4001) participates in ellipsoid-vs-ellipsoid collision
+                    const uint32_t otherCollType = other->collFlags & 0x000Fu;
+                    if (otherCollType == 1u || otherCollType == 2u) continue; // Mesh/octree handled via triangles
+                    if (omo->collisionInstanceId != 0u) continue; // Already represented by octree/anim_mesh in collisionWorld
+                    if (!CanControlObjectsInteract(co, *other)) continue;
 
-                float oRad = 35.0f;
-                float oHalfH = 92.5f;
-                float oYPos = 92.5f;
-                if (omo->ellipsoid[0] > 0.0f && omo->ellipsoid[1] > 0.0f) {
-                    oRad = omo->ellipsoid[0];
-                    oHalfH = omo->ellipsoid[1] * 0.5f;
-                    oYPos = omo->ellipsoid[2];
+                    float oRad = 35.0f;
+                    float oHalfH = 92.5f;
+                    float oYPos = 92.5f;
+                    if (omo->ellipsoid[0] > 0.0f && omo->ellipsoid[1] > 0.0f) {
+                        oRad = omo->ellipsoid[0];
+                        oHalfH = omo->ellipsoid[1] * 0.5f;
+                        oYPos = omo->ellipsoid[2];
+                    }
+                    const float ocx = other->worldPos[0];
+                    const float ocy = other->worldPos[1] + oYPos;
+                    const float ocz = other->worldPos[2];
+                    if (ocx + oRad < aabbMin.x || ocx - oRad > aabbMax.x ||
+                        ocy + oHalfH < aabbMin.y || ocy - oHalfH > aabbMax.y ||
+                        ocz + oRad < aabbMin.z || ocz - oRad > aabbMax.z) {
+                        continue;
+                    }
+                    ellCandidates.push_back({otherH, ocx, ocy, ocz, oRad, oHalfH});
                 }
-                const float ocx = other->worldPos[0];
-                const float ocy = other->worldPos[1] + oYPos;
-                const float ocz = other->worldPos[2];
-                if (ocx + oRad < aabbMin.x || ocx - oRad > aabbMax.x ||
-                    ocy + oHalfH < aabbMin.y || ocy - oHalfH > aabbMax.y ||
-                    ocz + oRad < aabbMin.z || ocz - oRad > aabbMax.z) {
-                    continue;
-                }
-                ellCandidates.push_back({otherH, ocx, ocy, ocz, oRad, oHalfH});
             }
         }
 
@@ -3550,39 +3621,288 @@ void RuntimeJniBridge::StepControlObjectPhysics(RuntimeModule& mod, RuntimeContr
     }
 
 post_physics_cb:
-    // SRC: ChromeEngine2.c:17888, 17960 (FUN_1000d930 -> FUN_100a0530: ALWAYS invoke OnUpdatePhysics(simTime) when physicsActive || (flags & 0x80000))
+    // SRC: ChromeEngine2.dll:0x1005FE4B (OnPhysicsUpdate (FF)V slot 0x0b), 0x1000E1A6-0x1000E1CA & 0x1000E41F-0x1000E445
+    //      (CModule::Simulate pushes fAbsoulteTime=simTime, fSimInterval=subDt into FUN_100a0530),
+    //      ChromeEngine2.c:17888, 17960, 55165, 78303-78328 (FUN_1009ffc0 cached jmethodID), 78675-78695 (FUN_100a0530),
+    //      JavaChromeEngine/ControlObject.java:1230, JavaChromeGame/Player/Player.java:4463-4478
     if (auto* coPost = FindControlObject(coH);
         coPost && !coPost->deletedInEngine && env_ != nullptr && coPost->javaGlobalRef != nullptr) {
         JNIEnv* env = static_cast<JNIEnv*>(env_);
-        jobject target = coPost->currentStateGlobalRef ? static_cast<jobject>(coPost->currentStateGlobalRef)
-                                                       : static_cast<jobject>(coPost->javaGlobalRef);
-        auto resolveAndCall = [&](jobject objRef) -> bool {
-            jclass cls = env->GetObjectClass(objRef);
-            if (!cls) return false;
-            jmethodID mid = env->GetMethodID(cls, "OnUpdatePhysics", "(F)V");
-            env->DeleteLocalRef(cls);
-            if (env->ExceptionCheck() == JNI_TRUE) {
-                env->ExceptionClear();
-                return false;
+        auto& slot = coPost->cachedOnPhysicsUpdate;
+        bool invoked = false;
+        if (coPost->currentStateGlobalRef != nullptr) {
+            jobject stateObj = static_cast<jobject>(coPost->currentStateGlobalRef);
+            if (!slot.stateResolved) {
+                jclass stateCls = env->GetObjectClass(stateObj);
+                jmethodID mid = nullptr;
+                if (stateCls != nullptr) {
+                    mid = env->GetMethodID(stateCls, "OnPhysicsUpdate", "(FF)V");
+                    env->DeleteLocalRef(stateCls);
+                    if (env->ExceptionCheck() == JNI_TRUE) {
+                        env->ExceptionClear();
+                        mid = nullptr;
+                    }
+                }
+                if (baseStateOnPhysicsUpdateMid_ != nullptr &&
+                    static_cast<void*>(mid) == baseStateOnPhysicsUpdateMid_) {
+                    mid = nullptr;
+                }
+                slot.stateMethodId = mid;
+                slot.stateResolved = true;
             }
-            if (!mid) return false;
-            env->CallVoidMethod(objRef, mid, static_cast<jfloat>(physicsTimeArg));
-            if (env->ExceptionCheck() == JNI_TRUE) {
-                RecordException("OnUpdatePhysics");
+            if (slot.stateMethodId != nullptr) {
+                env->CallVoidMethod(stateObj, static_cast<jmethodID>(slot.stateMethodId),
+                                    static_cast<jfloat>(physicsTimeArg),
+                                    static_cast<jfloat>(dtSec));
+                if (env->ExceptionCheck() == JNI_TRUE) {
+                    RecordException("OnPhysicsUpdate");
+                }
+                invoked = true;
             }
-            return true;
-        };
-        if (!resolveAndCall(target) && target != static_cast<jobject>(coPost->javaGlobalRef)) {
-            resolveAndCall(static_cast<jobject>(coPost->javaGlobalRef));
+        }
+        if (!invoked) {
+            jobject objRef = static_cast<jobject>(coPost->javaGlobalRef);
+            if (!slot.objResolved) {
+                jclass objCls = env->GetObjectClass(objRef);
+                jmethodID mid = nullptr;
+                if (objCls != nullptr) {
+                    mid = env->GetMethodID(objCls, "OnPhysicsUpdate", "(FF)V");
+                    env->DeleteLocalRef(objCls);
+                    if (env->ExceptionCheck() == JNI_TRUE) {
+                        env->ExceptionClear();
+                        mid = nullptr;
+                    }
+                }
+                if (baseControlObjectOnPhysicsUpdateMid_ != nullptr &&
+                    static_cast<void*>(mid) == baseControlObjectOnPhysicsUpdateMid_) {
+                    mid = nullptr;
+                }
+                slot.objMethodId = mid;
+                slot.objResolved = true;
+            }
+            if (slot.objMethodId != nullptr) {
+                env->CallVoidMethod(objRef, static_cast<jmethodID>(slot.objMethodId),
+                                    static_cast<jfloat>(physicsTimeArg),
+                                    static_cast<jfloat>(dtSec));
+                if (env->ExceptionCheck() == JNI_TRUE) {
+                    RecordException("OnPhysicsUpdate");
+                }
+            }
+        }
+    }
+}
+
+void RuntimeEllipsoidSpatialGrid::Clear() {
+    entries.clear();
+    entryQueryStamp.clear();
+    for (auto& c : cells) {
+        c.clear();
+    }
+    largeEntries.clear();
+    objectIdToEntryIndex.clear();
+    gridW = 0;
+    gridH = 0;
+    queryStamp = 0;
+    valid = false;
+}
+
+void RuntimeEllipsoidSpatialGrid::Rebuild(const std::vector<EllipsoidGridEntry>& activeEllipsoids) {
+    // SRC: ChromeEngine2.c:14757-14870 (FUN_10009f20), 15050-15155 (FUN_1000a610 CObjectContainer 2D XZ grid)
+    entries = activeEllipsoids;
+    entryQueryStamp.assign(entries.size(), 0u);
+    largeEntries.clear();
+    objectIdToEntryIndex.clear();
+    objectIdToEntryIndex.reserve(entries.size() * 2u + 1u);
+    queryStamp = 0u;
+
+    if (entries.empty()) {
+        gridW = 0;
+        gridH = 0;
+        valid = true;
+        return;
+    }
+
+    float bMinX = 1e30f, bMaxX = -1e30f;
+    float bMinZ = 1e30f, bMaxZ = -1e30f;
+    for (const auto& e : entries) {
+        bMinX = std::min(bMinX, e.cx - e.radius);
+        bMaxX = std::max(bMaxX, e.cx + e.radius);
+        bMinZ = std::min(bMinZ, e.cz - e.radius);
+        bMaxZ = std::max(bMaxZ, e.cz + e.radius);
+    }
+    minX = bMinX - kCellSize;
+    minZ = bMinZ - kCellSize;
+    const float spanX = std::max(kCellSize, (bMaxX + kCellSize) - minX);
+    const float spanZ = std::max(kCellSize, (bMaxZ + kCellSize) - minZ);
+    gridW = std::clamp(static_cast<int32_t>(std::ceil(spanX / kCellSize)), 1, 256);
+    gridH = std::clamp(static_cast<int32_t>(std::ceil(spanZ / kCellSize)), 1, 256);
+    const size_t totalCells = static_cast<size_t>(gridW) * static_cast<size_t>(gridH);
+    if (cells.size() < totalCells) {
+        cells.resize(totalCells);
+    }
+    for (size_t i = 0; i < totalCells; ++i) {
+        cells[i].clear();
+    }
+
+    const float invCell = 1.0f / kCellSize;
+    for (uint32_t i = 0; i < static_cast<uint32_t>(entries.size()); ++i) {
+        auto& e = entries[i];
+        objectIdToEntryIndex[e.objectId] = i;
+        const int32_t cx0 = static_cast<int32_t>(std::floor((e.cx - e.radius - minX) * invCell));
+        const int32_t cx1 = static_cast<int32_t>(std::floor((e.cx + e.radius - minX) * invCell));
+        const int32_t cz0 = static_cast<int32_t>(std::floor((e.cz - e.radius - minZ) * invCell));
+        const int32_t cz1 = static_cast<int32_t>(std::floor((e.cz + e.radius - minZ) * invCell));
+        if (cx0 < 0 || cx1 >= gridW || cz0 < 0 || cz1 >= gridH ||
+            (cx1 - cx0 + 1) * (cz1 - cz0 + 1) > 16) {
+            e.inLarge = true;
+            e.cellX0 = cx0; e.cellX1 = cx1; e.cellZ0 = cz0; e.cellZ1 = cz1;
+            largeEntries.push_back(i);
+            continue;
+        }
+        e.inLarge = false;
+        e.cellX0 = cx0; e.cellX1 = cx1; e.cellZ0 = cz0; e.cellZ1 = cz1;
+        for (int32_t cz = cz0; cz <= cz1; ++cz) {
+            const size_t rowBase = static_cast<size_t>(cz) * static_cast<size_t>(gridW);
+            for (int32_t cx = cx0; cx <= cx1; ++cx) {
+                cells[rowBase + static_cast<size_t>(cx)].push_back(i);
+            }
+        }
+    }
+    valid = true;
+}
+
+void RuntimeEllipsoidSpatialGrid::UpdatePosition(uint32_t objectId, float newCx, float newCy, float newCz) {
+    if (!valid || entries.empty()) return;
+    auto it = objectIdToEntryIndex.find(objectId);
+    if (it == objectIdToEntryIndex.end()) return;
+    const uint32_t idx = it->second;
+    if (idx >= entries.size()) return;
+    auto& e = entries[idx];
+    e.cx = newCx;
+    e.cy = newCy;
+    e.cz = newCz;
+    if (e.inLarge || gridW <= 0 || gridH <= 0) return;
+
+    const float invCell = 1.0f / kCellSize;
+    const int32_t cx0 = static_cast<int32_t>(std::floor((e.cx - e.radius - minX) * invCell));
+    const int32_t cx1 = static_cast<int32_t>(std::floor((e.cx + e.radius - minX) * invCell));
+    const int32_t cz0 = static_cast<int32_t>(std::floor((e.cz - e.radius - minZ) * invCell));
+    const int32_t cz1 = static_cast<int32_t>(std::floor((e.cz + e.radius - minZ) * invCell));
+    if (cx0 < e.cellX0 || cx1 > e.cellX1 || cz0 < e.cellZ0 || cz1 > e.cellZ1) {
+        // Object crossed cell boundary mid-substep: promote to largeEntries (O(1), deduplicated by queryStamp)
+        e.inLarge = true;
+        largeEntries.push_back(idx);
+    }
+}
+
+void RuntimeEllipsoidSpatialGrid::QueryAabb(float minX_, float minY_, float minZ_,
+                                            float maxX_, float maxY_, float maxZ_,
+                                            std::vector<uint32_t>& outIndices) {
+    // SRC: ChromeEngine2.c:15050-15155 (FUN_1000a610: stamp-based O(1) dedup via queryStamp)
+    outIndices.clear();
+    if (!valid || entries.empty()) return;
+
+    ++queryStamp;
+    if (queryStamp == 0u) {
+        std::fill(entryQueryStamp.begin(), entryQueryStamp.end(), 0u);
+        queryStamp = 1u;
+    }
+
+    auto tryEmit = [&](uint32_t idx) {
+        if (entryQueryStamp[idx] == queryStamp) return;
+        entryQueryStamp[idx] = queryStamp;
+        const auto& e = entries[idx];
+        if (e.cx + e.radius < minX_ || e.cx - e.radius > maxX_ ||
+            e.cy + e.halfH  < minY_ || e.cy - e.halfH  > maxY_ ||
+            e.cz + e.radius < minZ_ || e.cz - e.radius > maxZ_) {
+            return;
+        }
+        outIndices.push_back(idx);
+    };
+
+    for (uint32_t idx : largeEntries) {
+        tryEmit(idx);
+    }
+
+    if (gridW <= 0 || gridH <= 0) return;
+
+    const float invCell = 1.0f / kCellSize;
+    int32_t cx0 = static_cast<int32_t>(std::floor((minX_ - minX) * invCell));
+    int32_t cx1 = static_cast<int32_t>(std::floor((maxX_ - minX) * invCell));
+    int32_t cz0 = static_cast<int32_t>(std::floor((minZ_ - minZ) * invCell));
+    int32_t cz1 = static_cast<int32_t>(std::floor((maxZ_ - minZ) * invCell));
+    if (cx1 < 0 || cx0 >= gridW || cz1 < 0 || cz0 >= gridH) {
+        return;
+    }
+    cx0 = std::clamp(cx0, 0, gridW - 1);
+    cx1 = std::clamp(cx1, 0, gridW - 1);
+    cz0 = std::clamp(cz0, 0, gridH - 1);
+    cz1 = std::clamp(cz1, 0, gridH - 1);
+
+    for (int32_t cz = cz0; cz <= cz1; ++cz) {
+        const size_t rowBase = static_cast<size_t>(cz) * static_cast<size_t>(gridW);
+        for (int32_t cx = cx0; cx <= cx1; ++cx) {
+            const auto& bucket = cells[rowBase + static_cast<size_t>(cx)];
+            for (uint32_t idx : bucket) {
+                tryEmit(idx);
+            }
         }
     }
 }
 
 void RuntimeJniBridge::UpdateControlObjectPhysics(RuntimeModule& mod, float dtSec, float simTime) {
-    // SRC: ChromeEngine2.c:17883-17888, 17958-17961 (CModule::Simulate -> CPhysics::Update(subDt) + OnUpdatePhysics(simTime))
+    // SRC: ChromeEngine2.c:17873-17896, 17954-17969 (CModule::Simulate -> unImportance physics throttling + CPhysics::Update + OnUpdatePhysics),
+    //      52656/52666 (s_l_max_phys_update_interval = 0x3f000000 = 0.5f s),
+    //      15050-15155 (FUN_1000a610 CObjectContainer 2D XZ spatial grid for ellipsoid collisions)
     if (dtSec <= 0.0f) return;
-    const std::vector<uint32_t> coIds = mod.controlObjectIds;
-    for (uint32_t coH : coIds) {
+    static constexpr float kMaxPhysUpdateIntervalSec = 0.5f; // ChromeEngine2.c:52656, 52666
+
+    physActiveControlIds_.clear();
+    physScratchEllBuild_.clear();
+    for (uint32_t coH : mod.controlObjectIds) {
+        auto* co = FindControlObject(coH);
+        if (!co || co->deletedInEngine || !co->activeOnModule) {
+            continue;
+        }
+        const bool skipBuiltinPhysics = (co->flags & 0x80000u) != 0u;
+        if (co->physicsActive || skipBuiltinPhysics) {
+            physActiveControlIds_.push_back(coH);
+        }
+        // Collect ellipsoid-vs-ellipsoid broadphase candidates once per sub-step (mask 0x21, CMeshObject without octree/mesh coll)
+        // SRC: ChromeEngine2.c:211413, 211455-211457
+        if ((co->flags & 0x0021u) == 0x0021u) {
+            const uint32_t collType = co->collFlags & 0x000Fu;
+            if (collType != 1u && collType != 2u && co->handleType == RuntimeHandleType::MeshObject) {
+                const auto* omo = static_cast<const RuntimeMeshObject*>(co);
+                if (omo->collisionInstanceId == 0u) {
+                    float oRad = 35.0f;
+                    float oHalfH = 92.5f;
+                    float oYPos = 92.5f;
+                    if (omo->ellipsoid[0] > 0.0f && omo->ellipsoid[1] > 0.0f) {
+                        oRad = omo->ellipsoid[0];
+                        oHalfH = omo->ellipsoid[1] * 0.5f;
+                        oYPos = omo->ellipsoid[2];
+                    }
+                    EllipsoidGridEntry ge{};
+                    ge.objectId = coH;
+                    ge.cx = co->worldPos[0];
+                    ge.cy = co->worldPos[1] + oYPos;
+                    ge.cz = co->worldPos[2];
+                    ge.radius = oRad;
+                    ge.halfH = oHalfH;
+                    physScratchEllBuild_.push_back(ge);
+                }
+            }
+        }
+    }
+
+    mod.ellipsoidGrid.Rebuild(physScratchEllBuild_);
+    gameState_.lastSimPerf.physActiveCount = static_cast<uint32_t>(physActiveControlIds_.size());
+
+    // Copy active IDs locally in case a Java callback inside StepControlObjectPhysics spawns/destroys objects
+    // or invokes nested physics helpers.
+    const std::vector<uint32_t> activeIds = physActiveControlIds_;
+    for (uint32_t coH : activeIds) {
         auto* co = FindControlObject(coH);
         if (!co || co->deletedInEngine || !co->activeOnModule) {
             continue;
@@ -3591,8 +3911,32 @@ void RuntimeJniBridge::UpdateControlObjectPhysics(RuntimeModule& mod, float dtSe
         if (!co->physicsActive && !skipBuiltinPhysics) {
             continue;
         }
-        StepControlObjectPhysics(mod, *co, dtSec, simTime);
+
+        if (co->lastPhysUpdateTimeSec < 0.0f || simTime < co->lastPhysUpdateTimeSec) {
+            co->lastPhysUpdateTimeSec = simTime - dtSec;
+        }
+        const float elapsed = simTime - co->lastPhysUpdateTimeSec;
+
+        // SRC: ChromeEngine2.c:17873-17896, 17954-17969 (unImportance throttling; ODE ptype 9/8 kept at full step rate)
+        if (co->unImportance > 0.0f && co->physicsType != 9 && co->physicsType != 8) {
+            if (elapsed > 2.0f * kMaxPhysUpdateIntervalSec) {
+                co->lastPhysUpdateTimeSec = simTime;
+                continue;
+            }
+            if (co->unImportance * kMaxPhysUpdateIntervalSec >= elapsed) {
+                continue;
+            }
+            co->lastPhysUpdateTimeSec = simTime;
+            ++gameState_.lastSimPerf.physStepCount;
+            StepControlObjectPhysics(mod, *co, elapsed, simTime);
+        } else {
+            co->lastPhysUpdateTimeSec = simTime;
+            ++gameState_.lastSimPerf.physStepCount;
+            StepControlObjectPhysics(mod, *co, dtSec, simTime);
+        }
     }
+
+    mod.ellipsoidGrid.valid = false;
 }
 
 void RuntimeJniBridge::DispatchControlObjectCollisionHandler(RuntimeControlObject& co,
@@ -3766,6 +4110,27 @@ void RuntimeJniBridge::SetControlObjectWorldTransform(RuntimeControlObject& co,
     }
 
     UpdateWorldTransformRecursive(*this, co, 0, syncToOde);
+}
+
+void RuntimeJniBridge::AttachControlObjectKeepWorldPos(RuntimeControlObject& parent,
+                                                       RuntimeControlObject& child,
+                                                       bool syncToOde) {
+    // SRC: ChromeEngine2.c:98974-98978 (FUN_100d6450 vtable+0x80 AttachTo(keepWorldPos=1))
+    AttachChildInternal(*this, parent, child, true, syncToOde);
+}
+
+void RuntimeJniBridge::DetachControlObjectKeepWorldPos(RuntimeControlObject& child, bool syncToOde) {
+    // SRC: ChromeEngine2.c:98984-98987 (FUN_100d6450 vtable+0x84 DetachFromParent(keepWorldPos=1))
+    if (child.parentHandle == 0u) {
+        return;
+    }
+    if (auto* parent = FindControlObject(child.parentHandle)) {
+        DetachChildInternal(*this, *parent, child, true, syncToOde);
+    } else {
+        child.parentHandle = 0u;
+        child.attachedToParentElement = -1;
+        child.attachedToElementName.clear();
+    }
 }
 
 void RuntimeJniBridge::SyncMeshElementAttachedChildren(RuntimeMeshObject& mo) {

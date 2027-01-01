@@ -270,8 +270,8 @@ void RuntimeJniBridge::SimulateModule(RuntimeModule& mod) {
     const auto tPre0 = std::chrono::steady_clock::now();
     const bool isMovieFrozen = UpdateModulePreFrameWorld3D(mod, modDt);
 
-    // 1c. Recompute dynamic unImportance [0..1] for active ControlObjects (FUN_1005b0e0 / FUN_1005b120)
-    // SRC: ChromeEngine2.c:57005-57068 (min threshold 2000.0f cm at +0x290, writes +0x29c)
+    // 1c. Recompute dynamic unImportance [0..1] for active ControlObjects with frustum check (FUN_1005b0e0 / FUN_1005b120)
+    // SRC: ChromeEngine2.c:57005-57072 (FUN_1005b120: threshold 2000 cm +0x290, frustum FUN_102030a0 != 2 -> 1.0f if outside)
     {
         const RuntimeCamera* activeCam = FindCamera(mod.activeCameraHandle);
         if (!activeCam) {
@@ -280,6 +280,58 @@ void RuntimeJniBridge::SimulateModule(RuntimeModule& mod) {
                     activeCam = FindCamera(v.cameraId);
                     if (activeCam) break;
                 }
+            }
+        }
+        float camLook[3] = {0.0f, 0.0f, -1.0f};
+        float camRight[3] = {1.0f, 0.0f, 0.0f};
+        float camUp[3] = {0.0f, 1.0f, 0.0f};
+        float camInvProj00 = 0.7673f;
+        float camInvF = 0.5755f;
+        // Precompute 5 outward-pointing camera frustum plane normals (near, left, right, bottom, top)
+        // matching CCamera frustum test FUN_102030a0 called from CControlObject::UpdateUnImportance (FUN_1005b120).
+        // SRC: ChromeEngine2.c:55460-55515 (FUN_10058e50), 57025-57072 (FUN_1005b120), 272599-272645 (FUN_102030a0)
+        float frustumPlanes[5][3]{};
+        if (activeCam) {
+            const float fovRad = std::clamp(activeCam->fovDeg, 10.0f, 160.0f) * (3.14159265358979323846f / 180.0f);
+            const float aspect = (gameState_.screenHeight > 0)
+                                     ? (static_cast<float>(gameState_.screenWidth) / static_cast<float>(gameState_.screenHeight))
+                                     : (4.0f / 3.0f);
+            const float f43 = 1.0f / std::tan(fovRad * 0.5f);
+            const float proj00 = f43 * (4.0f / 3.0f) / std::max(0.1f, aspect);
+            const float proj11 = f43 * (4.0f / 3.0f);
+            camInvProj00 = (proj00 > 1e-4f) ? (1.0f / proj00) : 1.0f;
+            camInvF = (proj11 > 1e-4f) ? (1.0f / proj11) : 1.0f;
+            // Camera looks along -forward (FUN_10203290)
+            const float fl = std::sqrt(activeCam->forward[0] * activeCam->forward[0] +
+                                       activeCam->forward[1] * activeCam->forward[1] +
+                                       activeCam->forward[2] * activeCam->forward[2]);
+            if (fl > 1e-6f) {
+                camLook[0] = -activeCam->forward[0] / fl;
+                camLook[1] = -activeCam->forward[1] / fl;
+                camLook[2] = -activeCam->forward[2] / fl;
+            }
+            const float rl = std::sqrt(activeCam->right[0] * activeCam->right[0] +
+                                       activeCam->right[1] * activeCam->right[1] +
+                                       activeCam->right[2] * activeCam->right[2]);
+            if (rl > 1e-6f) {
+                camRight[0] = activeCam->right[0] / rl;
+                camRight[1] = activeCam->right[1] / rl;
+                camRight[2] = activeCam->right[2] / rl;
+            }
+            const float ul = std::sqrt(activeCam->up[0] * activeCam->up[0] +
+                                       activeCam->up[1] * activeCam->up[1] +
+                                       activeCam->up[2] * activeCam->up[2]);
+            if (ul > 1e-6f) {
+                camUp[0] = activeCam->up[0] / ul;
+                camUp[1] = activeCam->up[1] / ul;
+                camUp[2] = activeCam->up[2] / ul;
+            }
+            for (int ax = 0; ax < 3; ++ax) {
+                frustumPlanes[0][ax] = -camLook[ax];                                 // Near: -zCam > r => outside
+                frustumPlanes[1][ax] =  camRight[ax] - camInvProj00 * camLook[ax];   // Right: +xCam - zCam*invProj00 > r
+                frustumPlanes[2][ax] = -camRight[ax] - camInvProj00 * camLook[ax];   // Left:  -xCam - zCam*invProj00 > r
+                frustumPlanes[3][ax] =  camUp[ax]    - camInvF      * camLook[ax];   // Top:   +yCam - zCam*invF > r
+                frustumPlanes[4][ax] = -camUp[ax]    - camInvF      * camLook[ax];   // Bottom:-yCam - zCam*invF > r
             }
         }
         for (uint32_t coHandle : mod.controlObjectIds) {
@@ -293,16 +345,74 @@ void RuntimeJniBridge::SimulateModule(RuntimeModule& mod) {
             const float dy = co->worldPos[1] - activeCam->pos[1];
             const float dz = co->worldPos[2] - activeCam->pos[2];
             const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
-            // SRC: ChromeEngine2.c:57044-57063 (FUN_1005b120: fVar2 = levelFactor * objFactor;
-            //      if (dist <= threshold || fVar2 <= 0) 0 else 1 - fVar3 / ((dist - threshold) * fVar2 + fVar3))
+            // SRC: ChromeEngine2.c:55460-55515 (FUN_10058e50 GetWorldAABB), 57042-57072 (FUN_1005b120:
+            //      if dist > threshold and FUN_102030a0(camFrustum, worldAabb) == 2 (outside) -> 1.0f;
+            //      else if dist <= threshold || fVar2 <= 0 -> 0.0f; else 1 - fVar3 / ((dist - threshold) * fVar2 + fVar3))
             const float fVar2 = mod.levelUnImportanceFactor * co->unImportanceFactor;
             if (dist <= co->unImportanceThreshold || fVar2 <= 0.0f) {
                 co->unImportance = 0.0f;
             } else {
-                const float camScale = (activeCam->farZoom > 0.01f) ? activeCam->farZoom : 1.0f;
-                const float fVar3 = camScale * co->objectSize;
-                const float denom = (dist - co->unImportanceThreshold) * fVar2 + fVar3;
-                co->unImportance = (denom > 1e-6f) ? std::clamp(1.0f - fVar3 / denom, 0.0f, 1.0f) : 1.0f;
+                // Compute world-space AABB matching FUN_10058e50 (ChromeEngine2.c:55460-55515);
+                // fallback for non-mesh ControlObjects uses co->objectSize (+0x294, default 100.0f, ChromeEngine2.c:55259).
+                float wc[3] = {co->worldPos[0], co->worldPos[1], co->worldPos[2]};
+                float wh[3] = {co->objectSize, co->objectSize, co->objectSize};
+                if (co->handleType == RuntimeHandleType::MeshObject) {
+                    const auto* mo = static_cast<const RuntimeMeshObject*>(co);
+                    const float* lMin = nullptr;
+                    const float* lMax = nullptr;
+                    if (mo->hasCustomExtents) {
+                        lMin = mo->customExtentsMin;
+                        lMax = mo->customExtentsMax;
+                    } else if (const auto* mesh = GetCached3da(mo->meshAssetId); mesh && mesh->has_local_aabb) {
+                        lMin = mesh->local_aabb_min;
+                        lMax = mesh->local_aabb_max;
+                    }
+                    if (lMin != nullptr && lMax != nullptr) {
+                        const float lc[3] = {
+                            0.5f * (lMin[0] + lMax[0]),
+                            0.5f * (lMin[1] + lMax[1]),
+                            0.5f * (lMin[2] + lMax[2])
+                        };
+                        const float lh[3] = {
+                            0.5f * (lMax[0] - lMin[0]),
+                            0.5f * (lMax[1] - lMin[1]),
+                            0.5f * (lMax[2] - lMin[2])
+                        };
+                        const float sx = (mo->scale[0] != 0.0f) ? mo->scale[0] : 1.0f;
+                        const float sy = (mo->scale[1] != 0.0f) ? mo->scale[1] : 1.0f;
+                        const float sz = (mo->scale[2] != 0.0f) ? mo->scale[2] : 1.0f;
+                        const float m00 = mo->basisRight[0] * sx,   m10 = mo->basisRight[1] * sx,   m20 = mo->basisRight[2] * sx;
+                        const float m01 = mo->basisUp[0] * sy,      m11 = mo->basisUp[1] * sy,      m21 = mo->basisUp[2] * sy;
+                        const float m02 = mo->basisForward[0] * sz, m12 = mo->basisForward[1] * sz, m22 = mo->basisForward[2] * sz;
+                        wc[0] = lc[0] * m00 + lc[1] * m01 + lc[2] * m02 + mo->worldPos[0];
+                        wc[1] = lc[0] * m10 + lc[1] * m11 + lc[2] * m12 + mo->worldPos[1];
+                        wc[2] = lc[0] * m20 + lc[1] * m21 + lc[2] * m22 + mo->worldPos[2];
+                        wh[0] = std::fabs(m00) * lh[0] + std::fabs(m01) * lh[1] + std::fabs(m02) * lh[2];
+                        wh[1] = std::fabs(m10) * lh[0] + std::fabs(m11) * lh[1] + std::fabs(m12) * lh[2];
+                        wh[2] = std::fabs(m20) * lh[0] + std::fabs(m21) * lh[1] + std::fabs(m22) * lh[2];
+                    }
+                }
+                const float relX = wc[0] - activeCam->pos[0];
+                const float relY = wc[1] - activeCam->pos[1];
+                const float relZ = wc[2] - activeCam->pos[2];
+                bool inFrustum = true;
+                for (int pi = 0; pi < 5; ++pi) {
+                    const float* pn = frustumPlanes[pi];
+                    const float s = relX * pn[0] + relY * pn[1] + relZ * pn[2];
+                    const float r = std::fabs(wh[0] * pn[0]) + std::fabs(wh[1] * pn[1]) + std::fabs(wh[2] * pn[2]);
+                    if (s > r) {
+                        inFrustum = false;
+                        break;
+                    }
+                }
+                if (!inFrustum) {
+                    co->unImportance = 1.0f;
+                } else {
+                    const float camScale = (activeCam->farZoom > 0.01f) ? activeCam->farZoom : 1.0f;
+                    const float fVar3 = camScale * co->objectSize;
+                    const float denom = (dist - co->unImportanceThreshold) * fVar2 + fVar3;
+                    co->unImportance = (denom > 1e-6f) ? std::clamp(1.0f - fVar3 / denom, 0.0f, 1.0f) : 1.0f;
+                }
             }
         }
     }
@@ -389,6 +499,20 @@ void RuntimeJniBridge::SimulateModule(RuntimeModule& mod) {
                            return o == nullptr || o->deletedInEngine;
                        }),
         modNow->controlObjectIds.end());
+    modNow->dynamicMeshObjectIds.erase(
+        std::remove_if(modNow->dynamicMeshObjectIds.begin(), modNow->dynamicMeshObjectIds.end(),
+                       [this](uint32_t h) {
+                           auto* mo = FindMeshObject(h);
+                           return mo == nullptr || mo->deletedInEngine || mo->isStaticMapMesh;
+                       }),
+        modNow->dynamicMeshObjectIds.end());
+    modNow->activeOdeBipedHandles.erase(
+        std::remove_if(modNow->activeOdeBipedHandles.begin(), modNow->activeOdeBipedHandles.end(),
+                       [this](uint32_t h) {
+                           auto* mo = FindMeshObject(h);
+                           return mo == nullptr || mo->deletedInEngine;
+                       }),
+        modNow->activeOdeBipedHandles.end());
     modNow->childObjectIds.erase(
         std::remove_if(modNow->childObjectIds.begin(), modNow->childObjectIds.end(),
                        [this](uint32_t h) {
@@ -653,10 +777,16 @@ bool RuntimeJniBridge::InvokeHandler(uint32_t objectHandle, const char* methodNa
     }
 
     RuntimeGameObject::CachedJniHandler* slot = nullptr;
+    void* baseEmptyObjMid = nullptr;
+    void* baseEmptyStateMid = nullptr;
     if (std::strcmp(methodName, "OnFrame") == 0) {
         slot = &obj->cachedOnFrame;
+        baseEmptyObjMid = baseGameObjectOnFrameMid_;
+        baseEmptyStateMid = baseStateOnFrameMid_;
     } else if (std::strcmp(methodName, "OnPostUpdate") == 0) {
         slot = &obj->cachedOnPostUpdate;
+        baseEmptyObjMid = baseGameObjectOnPostUpdateMid_;
+        baseEmptyStateMid = baseStateOnPostUpdateMid_;
     } else {
         slot = &obj->cachedHandlers[methodName];
     }
@@ -676,6 +806,11 @@ bool RuntimeJniBridge::InvokeHandler(uint32_t objectHandle, const char* methodNa
                     env->ExceptionClear();
                     mid = nullptr;
                 }
+            }
+            // Skip unoverridden empty base State method (HotSpot returns identical jmethodID when not overridden)
+            // SRC: ChromeEngine2.c:78303-78328 (FUN_1009ffc0), docs/re/E11-03-geometry-fx-physics-cpu-optimization.md §4.1
+            if (baseEmptyStateMid != nullptr && static_cast<void*>(mid) == baseEmptyStateMid) {
+                mid = nullptr;
             }
             slot->stateMethodId = mid;
             slot->stateResolved = true;
@@ -702,6 +837,11 @@ bool RuntimeJniBridge::InvokeHandler(uint32_t objectHandle, const char* methodNa
                 env->ExceptionClear();
                 mid = nullptr;
             }
+        }
+        // Skip unoverridden empty base GameObject.OnFrame/OnPostUpdate (0 JNI calls for ~85-95% of scene objects)
+        // SRC: ChromeEngine2.c:78303-78328 (FUN_1009ffc0), 78675-78695 (FUN_100a0530), docs/re/E11-03-geometry-fx-physics-cpu-optimization.md §4.1
+        if (baseEmptyObjMid != nullptr && static_cast<void*>(mid) == baseEmptyObjMid) {
+            mid = nullptr;
         }
         slot->objMethodId = mid;
         slot->objResolved = true;

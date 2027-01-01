@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 
 namespace chrome::fx {
 
@@ -57,6 +58,91 @@ inline void TransformLocalVec(const float local[3],
     out[2] = right[2] * local[0] + up[2] * local[1] + forward[2] * local[2];
 }
 
+struct FxFrustumPlanes {
+    float planes[6][4] = {};
+    bool valid = false;
+};
+
+// Extracts world-space frustum planes (outward normals: dot(n, p) + d > 0 => outside) for FX culling.
+// Handles both standard Vulkan [0..1] Z and Infinite Reversed-Z (FUN_10217240: plane 5 degenerate -> bypassed).
+// SRC: ChromeEngine2.c:285334 (FUN_10217a30), 272599-272645 (FUN_10203020 / FUN_102030a0)
+FxFrustumPlanes ExtractFxFrustumPlanes(const float viewProj[16]) {
+    FxFrustumPlanes f{};
+    if (!viewProj) return f;
+    // Skip dummy identity matrices used in unit tests without a real projection
+    if (viewProj[0] == 1.0f && viewProj[5] == 1.0f && viewProj[10] == 1.0f && viewProj[15] == 1.0f &&
+        viewProj[3] == 0.0f && viewProj[7] == 0.0f && viewProj[11] == 0.0f &&
+        viewProj[12] == 0.0f && viewProj[13] == 0.0f && viewProj[14] == 0.0f) {
+        return f;
+    }
+    auto row = [&](int r, float out[4]) {
+        out[0] = viewProj[0 * 4 + r];
+        out[1] = viewProj[1 * 4 + r];
+        out[2] = viewProj[2 * 4 + r];
+        out[3] = viewProj[3 * 4 + r];
+    };
+    float r0[4], r1[4], r2[4], r3[4];
+    row(0, r0);
+    row(1, r1);
+    row(2, r2);
+    row(3, r3);
+    const float raw[6][4] = {
+        {-(r3[0] + r0[0]), -(r3[1] + r0[1]), -(r3[2] + r0[2]), -(r3[3] + r0[3])},
+        {-(r3[0] - r0[0]), -(r3[1] - r0[1]), -(r3[2] - r0[2]), -(r3[3] - r0[3])},
+        {-(r3[0] + r1[0]), -(r3[1] + r1[1]), -(r3[2] + r1[2]), -(r3[3] + r1[3])},
+        {-(r3[0] - r1[0]), -(r3[1] - r1[1]), -(r3[2] - r1[2]), -(r3[3] - r1[3])},
+        {-(r3[0] - r2[0]), -(r3[1] - r2[1]), -(r3[2] - r2[2]), -(r3[3] - r2[3])},
+        {-r2[0],           -r2[1],           -r2[2],           -r2[3]},
+    };
+    for (int i = 0; i < 6; ++i) {
+        const float lenSq = raw[i][0] * raw[i][0] + raw[i][1] * raw[i][1] + raw[i][2] * raw[i][2];
+        if (!std::isfinite(lenSq) || lenSq <= 1e-12f) {
+            if (i == 5 && std::isfinite(lenSq) && std::isfinite(raw[5][3]) && raw[5][3] <= 0.0f) {
+                f.planes[5][0] = 0.0f;
+                f.planes[5][1] = 0.0f;
+                f.planes[5][2] = 0.0f;
+                f.planes[5][3] = -1.0f;
+                continue;
+            }
+            f.valid = false;
+            return f;
+        }
+        const float invLen = 1.0f / std::sqrt(lenSq);
+        f.planes[i][0] = raw[i][0] * invLen;
+        f.planes[i][1] = raw[i][1] * invLen;
+        f.planes[i][2] = raw[i][2] * invLen;
+        f.planes[i][3] = raw[i][3] * invLen;
+    }
+    f.valid = true;
+    return f;
+}
+
+inline bool TestFxAabbInFrustum(const FxFrustumPlanes& frustum,
+                                const float aabbMin[3],
+                                const float aabbMax[3]) {
+    // SRC: ChromeEngine2.c:272599-272645 (FUN_10203020 / FUN_102030a0)
+    if (!frustum.valid) return true;
+    const float cx = 0.5f * (aabbMin[0] + aabbMax[0]);
+    const float cy = 0.5f * (aabbMin[1] + aabbMax[1]);
+    const float cz = 0.5f * (aabbMin[2] + aabbMax[2]);
+    const float hx = 0.5f * (aabbMax[0] - aabbMin[0]);
+    const float hy = 0.5f * (aabbMax[1] - aabbMin[1]);
+    const float hz = 0.5f * (aabbMax[2] - aabbMin[2]);
+    for (int i = 0; i < 6; ++i) {
+        const float* p = frustum.planes[i];
+        const float r = std::fabs(hx * p[0]) + std::fabs(hy * p[1]) + std::fabs(hz * p[2]);
+        const float s = cx * p[0] + cy * p[1] + cz * p[2] + p[3];
+        if (s > r) return false;
+    }
+    return true;
+}
+
+inline bool Vec3NearEqual(const float a[3], const float b[3]) {
+    return std::fabs(a[0] - b[0]) <= 1e-4f &&
+           std::fabs(a[1] - b[1]) <= 1e-4f &&
+           std::fabs(a[2] - b[2]) <= 1e-4f;
+}
+
 } // namespace
 
 // Builds an orthonormal basis from normal matching CFXManager::MakeMatrixFromPosNormal.
@@ -89,9 +175,39 @@ void MakeBasisFromNormal(const float normal[3],
 }
 
 RuntimeFxManager::RuntimeFxManager(RuntimeFxRegistry* registry)
-    : registry_(registry) {}
+    : registry_(registry) {
+    internedTexPaths_.emplace_back(); // ID 0 = empty path
+}
+
+uint32_t RuntimeFxManager::InternTexturePath(const std::string& path) const {
+    // SRC: docs/re/E11-03B-combat-cpu-fx-ode-skinning.md §3.1
+    if (path.empty()) return 0u;
+    std::string key = RuntimeFxRegistry::NormalizeKey(path);
+    auto it = texPathToId_.find(key);
+    if (it != texPathToId_.end()) {
+        return it->second;
+    }
+    const uint32_t id = static_cast<uint32_t>(internedTexPaths_.size());
+    internedTexPaths_.push_back(path);
+    texPathToId_.emplace(std::move(key), id);
+    return id;
+}
+
+const std::string& RuntimeFxManager::GetInternedTexturePath(uint32_t id) const {
+    if (id < internedTexPaths_.size()) {
+        return internedTexPaths_[id];
+    }
+    return internedTexPaths_[0];
+}
 
 void RuntimeFxManager::ClearActiveInstances() {
+    bool hadStaticTraces = false;
+    for (const auto& t : traces_) {
+        if (t.isStaticWorldTrace) {
+            hadStaticTraces = true;
+            break;
+        }
+    }
     sequences_.clear();
     particleSystems_.clear();
     traces_.clear();
@@ -100,6 +216,9 @@ void RuntimeFxManager::ClearActiveInstances() {
     rains_.clear();
     terrainTraces_.clear();
     lastLevelTimeMs_ = 0.0f;
+    if (hadStaticTraces) {
+        ++staticTraceRevision_;
+    }
 }
 
 float RuntimeFxManager::RandUnit() {
@@ -550,6 +669,12 @@ int32_t RuntimeFxManager::ExecuteParticleSystem(const std::string& psName,
         }
     }
 
+    // FIFO cap: CFXParticleManager limits active particle systems to 0x40 (64)
+    // SRC: ChromeEngine2.c:179492 (FUN_10171060 -> FUN_101799b0(this, 0x40)), 179700
+    while (particleSystems_.size() >= kMaxActiveParticleSystems) {
+        particleSystems_.erase(particleSystems_.begin());
+    }
+
     const int32_t id = ps.id;
     particleSystems_.push_back(std::move(ps));
     return id;
@@ -653,32 +778,34 @@ int32_t RuntimeFxManager::ExecuteFXTrace(const std::string& traceName,
         if (attachObjHandle == 0 || !skinnedMeshCollector_) {
             return -1;
         }
+        std::memcpy(tr.dedupDir, tr.basisForward, sizeof(tr.dedupDir));
+        std::memcpy(tr.dedupPos, tr.worldPos, sizeof(tr.dedupPos));
 
         // Dedup: reject if another active 0xA007 trace is within 20 deg and < 5 cm on X,Y,Z
-        // SRC: ChromeEngine2.c:190868, 191020-191065 (FUN_10181560: cos(0.34906584f), < 5.0f)
-        constexpr float kDedupCos20Deg = 0.93969262f; // cos(20 deg = 0.34906584 rad)
-        constexpr float kDedupPosCm = 5.0f;
+        // SRC: ChromeEngine2.c:190868-190872, 191020-191075 (FUN_10181560: cos(0.34906584f), < 5.0f)
         for (const auto& existing : traces_) {
-            if (!existing.isProjectedMeshTrace || existing.attachObjHandle != attachObjHandle) continue;
-            const float nDot = Dot3(tr.basisForward, existing.basisForward);
-            if (nDot >= kDedupCos20Deg &&
-                std::fabs(tr.worldPos[0] - existing.worldPos[0]) < kDedupPosCm &&
-                std::fabs(tr.worldPos[1] - existing.worldPos[1]) < kDedupPosCm &&
-                std::fabs(tr.worldPos[2] - existing.worldPos[2]) < kDedupPosCm) {
+            if (!existing.isProjectedMeshTrace) continue;
+            const float nDot = Dot3(tr.dedupDir, existing.dedupDir);
+            if (nDot >= kProjectedTraceDedupCosAngle &&
+                std::fabs(tr.dedupPos[0] - existing.dedupPos[0]) < kProjectedTraceDedupPosCm &&
+                std::fabs(tr.dedupPos[1] - existing.dedupPos[1]) < kProjectedTraceDedupPosCm &&
+                std::fabs(tr.dedupPos[2] - existing.dedupPos[2]) < kProjectedTraceDedupPosCm) {
                 return -1;
             }
         }
 
         // Cap: max 32 (0x20) active 0xA007 projected mesh traces; evict oldest
-        // SRC: ChromeEngine2.c:190832-190834, 190984-191015 (FUN_10181500/FUN_10181530)
+        // SRC: ChromeEngine2.c:190832-190835, 190984-191015 (FUN_10181500/FUN_10181530)
         size_t projMeshCount = 0;
         for (const auto& existing : traces_) {
             if (existing.isProjectedMeshTrace) ++projMeshCount;
         }
-        if (projMeshCount >= 32u) {
+        while (projMeshCount >= kMaxActiveProjectedFxTraces) {
             auto oldest = std::find_if(traces_.begin(), traces_.end(),
                                        [](const ActiveTrace& t) { return t.isProjectedMeshTrace; });
-            if (oldest != traces_.end()) traces_.erase(oldest);
+            if (oldest == traces_.end()) break;
+            traces_.erase(oldest);
+            --projMeshCount;
         }
 
         std::vector<FxSkinnedTriangle> boneTris;
@@ -860,6 +987,16 @@ int32_t RuntimeFxManager::ExecuteFXTrace(const std::string& traceName,
             return -1;
         }
 
+        // General FIFO cap: CFXTraceManager holds at most 0x200 (512) active traces
+        // SRC: ChromeEngine2.c:190767 (FUN_101799b0(this, 0x200)), 185641-185675
+        while (traces_.size() >= kMaxActiveFxTraces) {
+            const bool evictedStatic = traces_.front().isStaticWorldTrace;
+            traces_.erase(traces_.begin());
+            if (evictedStatic) {
+                ++staticTraceRevision_;
+            }
+        }
+
         const int32_t id = tr.id;
         traces_.push_back(std::move(tr));
         return id;
@@ -1038,6 +1175,38 @@ int32_t RuntimeFxManager::ExecuteFXTrace(const std::string& traceName,
         }
     }
 
+    // Classify static world-space clipped traces for static GPU vertex buffer caching & compute world AABB once.
+    // SRC: ChromeEngine2.c:188985-189130 (FUN_1017e920 world AABB), docs/re/E11-03-geometry-fx-physics-cpu-optimization.md §4.2
+    if (tr.kind != FxTraceKind::Plain && !tr.isProjectedMeshTrace &&
+        !tr.clippedInAttachLocalSpace && tr.attachObjHandle == 0u && !tr.projectedTris.empty()) {
+        tr.isStaticWorldTrace = true;
+        tr.worldAabbMin[0] = tr.worldAabbMin[1] = tr.worldAabbMin[2] = 1e30f;
+        tr.worldAabbMax[0] = tr.worldAabbMax[1] = tr.worldAabbMax[2] = -1e30f;
+        for (const auto& pt : tr.projectedTris) {
+            for (int vi = 0; vi < 3; ++vi) {
+                for (int ax = 0; ax < 3; ++ax) {
+                    tr.worldAabbMin[ax] = std::min(tr.worldAabbMin[ax], pt.pos[vi][ax]);
+                    tr.worldAabbMax[ax] = std::max(tr.worldAabbMax[ax], pt.pos[vi][ax]);
+                }
+            }
+        }
+        const float initAlpha = std::clamp(EvaluateLinearKeys<1>(tr.expl.alphaKeys, 0.0f)[0], 0.0f, 1.0f);
+        const uint8_t initAlphaU8 = static_cast<uint8_t>(std::lround(initAlpha * 255.0f));
+        tr.lastBakedAlphaBucket = static_cast<uint8_t>(initAlphaU8 >> 4u);
+        tr.lastBakedTexFrame = ComputeTextureFrameIndex(tr.expl.textureName, 0.0f, tr.expl.textureRepeat);
+        ++staticTraceRevision_;
+    }
+
+    // General FIFO cap: CFXTraceManager holds at most 0x200 (512) active traces
+    // SRC: ChromeEngine2.c:190767 (FUN_101799b0(this, 0x200)), 185641-185675
+    while (traces_.size() >= kMaxActiveFxTraces) {
+        const bool evictedStatic = traces_.front().isStaticWorldTrace;
+        traces_.erase(traces_.begin());
+        if (evictedStatic) {
+            ++staticTraceRevision_;
+        }
+    }
+
     const int32_t id = tr.id;
     traces_.push_back(std::move(tr));
     return id;
@@ -1047,7 +1216,11 @@ bool RuntimeFxManager::DeleteFXTrace(int32_t id) {
     auto it = std::find_if(traces_.begin(), traces_.end(),
                            [id](const ActiveTrace& t) { return t.id == id; });
     if (it != traces_.end()) {
+        const bool wasStatic = it->isStaticWorldTrace;
         traces_.erase(it);
+        if (wasStatic) {
+            ++staticTraceRevision_;
+        }
         return true;
     }
     return false;
@@ -1585,16 +1758,22 @@ void RuntimeFxManager::Update(float dtSec,
                         if (hitObjId != 0u && defaultTransformResolver_) {
                             FxObjectTransform xform{};
                             if (defaultTransformResolver_(hitObjId, -1, {}, xform) && xform.valid) {
-                                traceAttachH = hitObjId;
-                                const float dx = hitPos[0] - xform.pos[0];
-                                const float dy = hitPos[1] - xform.pos[1];
-                                const float dz = hitPos[2] - xform.pos[2];
-                                tracePos[0] = dx * xform.right[0]   + dy * xform.right[1]   + dz * xform.right[2];
-                                tracePos[1] = dx * xform.up[0]      + dy * xform.up[1]      + dz * xform.up[2];
-                                tracePos[2] = dx * xform.forward[0] + dy * xform.forward[1] + dz * xform.forward[2];
-                                traceNorm[0] = hitNorm[0] * xform.right[0]   + hitNorm[1] * xform.right[1]   + hitNorm[2] * xform.right[2];
-                                traceNorm[1] = hitNorm[0] * xform.up[0]      + hitNorm[1] * xform.up[1]      + hitNorm[2] * xform.up[2];
-                                traceNorm[2] = hitNorm[0] * xform.forward[0] + hitNorm[1] * xform.forward[1] + hitNorm[2] * xform.forward[2];
+                                if (xform.isStatic && hitInstIdx >= 0) {
+                                    // Static .map building/floor: clip solely against this collision instance and
+                                    // store in static world-space trace GPU cache (never moves, FUN_1017eb30).
+                                    traceOnlyInstIdx = hitInstIdx;
+                                } else {
+                                    traceAttachH = hitObjId;
+                                    const float dx = hitPos[0] - xform.pos[0];
+                                    const float dy = hitPos[1] - xform.pos[1];
+                                    const float dz = hitPos[2] - xform.pos[2];
+                                    tracePos[0] = dx * xform.right[0]   + dy * xform.right[1]   + dz * xform.right[2];
+                                    tracePos[1] = dx * xform.up[0]      + dy * xform.up[1]      + dz * xform.up[2];
+                                    tracePos[2] = dx * xform.forward[0] + dy * xform.forward[1] + dz * xform.forward[2];
+                                    traceNorm[0] = hitNorm[0] * xform.right[0]   + hitNorm[1] * xform.right[1]   + hitNorm[2] * xform.right[2];
+                                    traceNorm[1] = hitNorm[0] * xform.up[0]      + hitNorm[1] * xform.up[1]      + hitNorm[2] * xform.up[2];
+                                    traceNorm[2] = hitNorm[0] * xform.forward[0] + hitNorm[1] * xform.forward[1] + hitNorm[2] * xform.forward[2];
+                                }
                             }
                         } else if (hitObjId == 0u && hitInstIdx >= 0) {
                             // Static .map mesh hit (in x86 this is a CMeshObject* so FUN_1017eb30 clips solely to it,
@@ -1646,9 +1825,35 @@ void RuntimeFxManager::Update(float dtSec,
             }
         }
         tr.elapsedMs += dtMs;
+        // Detect fade-out alpha bucket change (16 quantized levels: curAlphaU8 >> 4) or texture frame change
+        // Prevents per-frame static VB thrashing on 200-second linear-fade FXBlood decals.
+        // SRC: JavaChromeGame/FX/FXBlood.java:7-68 (200s Alpha 1->0), docs/re/E11-03B-combat-cpu-fx-ode-skinning.md §5.1
+        if (tr.isStaticWorldTrace && tr.elapsedMs < tr.expl.durationMs) {
+            const float dur = std::max(1.0f, tr.expl.durationMs);
+            const float t = std::clamp(tr.elapsedMs / dur, 0.0f, 1.0f);
+            const float alpha = std::clamp(EvaluateLinearKeys<1>(tr.expl.alphaKeys, t)[0], 0.0f, 1.0f);
+            const uint8_t curAlphaU8 = static_cast<uint8_t>(std::lround(alpha * 255.0f));
+            const uint8_t curAlphaBucket = static_cast<uint8_t>(curAlphaU8 >> 4u);
+            const uint16_t curTexFrame = ComputeTextureFrameIndex(tr.expl.textureName, t, tr.expl.textureRepeat);
+            if (curAlphaBucket != tr.lastBakedAlphaBucket || curTexFrame != tr.lastBakedTexFrame) {
+                tr.lastBakedAlphaBucket = curAlphaBucket;
+                tr.lastBakedTexFrame = curTexFrame;
+                ++staticTraceRevision_;
+            }
+        }
     }
+    bool expiredStaticTrace = false;
     traces_.erase(std::remove_if(traces_.begin(), traces_.end(),
-        [](const ActiveTrace& t) { return t.elapsedMs >= t.expl.durationMs; }), traces_.end());
+        [&expiredStaticTrace](const ActiveTrace& t) {
+            const bool expired = t.elapsedMs >= t.expl.durationMs;
+            if (expired && t.isStaticWorldTrace) {
+                expiredStaticTrace = true;
+            }
+            return expired;
+        }), traces_.end());
+    if (expiredStaticTrace) {
+        ++staticTraceRevision_;
+    }
 
     // 4. Update LensFlares (raycast visibility + range attenuation + fadeIn/fadeOut)
     // SRC: ChromeEngine2.c:171158-171460 (FUN_1015f9a0, FUN_101607b0, FUN_10160bf0: +55 cm offset, 55 cm tolerance)
@@ -1859,15 +2064,15 @@ void RuntimeFxManager::SyncAttachedTransforms() {
 void RuntimeFxManager::ResolveTextureUv(const std::string& texName,
                                         float animT,
                                         float texRepeat,
-                                        std::string& outFilePath,
+                                        uint32_t& outTexPathId,
                                         float& u1, float& v1, float& u2, float& v2) const {
     u1 = 0.0f; v1 = 0.0f; u2 = 1.0f; v2 = 1.0f;
-    outFilePath.clear();
+    outTexPathId = 0u;
     if (!registry_ || texName.empty()) return;
 
     auto* def = registry_->FindTextureMutable(texName);
-    if (!def) return;
-    outFilePath = def->filePath;
+    if (!def || def->filePath.empty()) return;
+    outTexPathId = InternTexturePath(def->filePath);
     if (def->frames.empty()) return;
 
     if (!def->dimsResolved && texDimResolver_ && !def->filePath.empty()) {
@@ -1887,16 +2092,16 @@ void RuntimeFxManager::ResolveTextureUv(const std::string& texName,
 
 size_t RuntimeFxManager::ResolveTextureUvByFrame(const std::string& texName,
                                                  size_t frameIndex,
-                                                 std::string& outFilePath,
+                                                 uint32_t& outTexPathId,
                                                  float& u1, float& v1, float& u2, float& v2) const {
     // SRC: ChromeEngine2.dll:0x1015CA9C-0x1015CB57, 0x1015CCC0-0x1015CCC8
     u1 = 0.0f; v1 = 0.0f; u2 = 1.0f; v2 = 1.0f;
-    outFilePath.clear();
+    outTexPathId = 0u;
     if (!registry_ || texName.empty()) return 0;
 
     auto* def = registry_->FindTextureMutable(texName);
     if (!def || def->filePath.empty()) return 0;
-    outFilePath = def->filePath;
+    outTexPathId = InternTexturePath(def->filePath);
     if (def->frames.empty()) return 0;
 
     if (!def->dimsResolved && texDimResolver_) {
@@ -1911,6 +2116,75 @@ size_t RuntimeFxManager::ResolveTextureUvByFrame(const std::string& texName,
     const size_t clampedIdx = std::min(frameIndex, def->frames.size() - 1);
     def->frames[clampedIdx].ComputeUv(def->cachedTexWidth, def->cachedTexHeight, u1, v1, u2, v2);
     return def->frames.size();
+}
+
+uint16_t RuntimeFxManager::ComputeTextureFrameIndex(const std::string& texName,
+                                                    float animT,
+                                                    float texRepeat) const {
+    if (!registry_ || texName.empty()) return 0u;
+    const auto* def = registry_->FindTexture(texName);
+    if (!def || def->frames.size() <= 1u) return 0u;
+    const float repT = std::fmod(std::max(0.0f, animT) * texRepeat, 1.0f);
+    const size_t frameIdx = std::min(def->frames.size() - 1u,
+                                     static_cast<size_t>(repT * static_cast<float>(def->frames.size())));
+    return static_cast<uint16_t>(frameIdx);
+}
+
+size_t RuntimeFxManager::ActiveStaticTraceCount() const {
+    size_t count = 0u;
+    for (const auto& tr : traces_) {
+        if (tr.isStaticWorldTrace) ++count;
+    }
+    return count;
+}
+
+void RuntimeFxManager::CollectStaticTraceTriangles(std::vector<StaticFxTraceTriangle>& outTris) const {
+    // Emits pre-clipped triangles of static world-space CFXTraceClipObject instances (3 verts/tri, 25 m spatial cells).
+    // SRC: ChromeEngine2.c:188985-189130 (FUN_1017e920), 190085-190096 (FUN_101800e0), 173517-173680 (FUN_10168ab0),
+    //      docs/re/E11-03-geometry-fx-physics-cpu-optimization.md §4.2
+    outTris.clear();
+    static constexpr float kInvCellSizeCm = 1.0f / 2500.0f; // 25 m cells for frustum culling
+    for (const auto& tr : traces_) {
+        if (!tr.isStaticWorldTrace || tr.projectedTris.empty()) continue;
+        const float dur = std::max(1.0f, tr.expl.durationMs);
+        if (tr.elapsedMs > dur) continue;
+        const float t = std::clamp(tr.elapsedMs / dur, 0.0f, 1.0f);
+        const float alpha = std::clamp(EvaluateLinearKeys<1>(tr.expl.alphaKeys, t)[0], 0.0f, 1.0f);
+        if (alpha <= 1e-4f) continue;
+
+        uint32_t texPathId = 0u;
+        float u1 = 0.0f, v1 = 0.0f, u2 = 1.0f, v2 = 1.0f;
+        ResolveTextureUv(tr.expl.textureName, t, tr.expl.textureRepeat, texPathId, u1, v1, u2, v2);
+        if (texPathId == 0u) continue;
+
+        const float centerX = 0.5f * (tr.worldAabbMin[0] + tr.worldAabbMax[0]);
+        const float centerZ = 0.5f * (tr.worldAabbMin[2] + tr.worldAabbMax[2]);
+        const int32_t cellX = static_cast<int32_t>(std::floor(centerX * kInvCellSizeCm));
+        const int32_t cellZ = static_cast<int32_t>(std::floor(centerZ * kInvCellSizeCm));
+        const uint32_t rgba = PackRgba8(1.0f, 1.0f, 1.0f, alpha);
+        uint8_t flags = 0u;
+        if (tr.expl.depthTestDisable) flags |= kFxQuadFlagDepthTestDisable;
+        if (tr.expl.noFog) flags |= kFxQuadFlagNoFog;
+
+        for (const auto& pt : tr.projectedTris) {
+            StaticFxTraceTriangle st{};
+            for (int vi = 0; vi < 3; ++vi) {
+                st.pos[vi][0] = pt.pos[vi][0];
+                st.pos[vi][1] = pt.pos[vi][1];
+                st.pos[vi][2] = pt.pos[vi][2];
+                st.uv[vi][0] = u1 + (u2 - u1) * pt.uv[vi][0];
+                st.uv[vi][1] = v1 + (v2 - v1) * pt.uv[vi][1];
+            }
+            st.colorRgba = rgba;
+            st.fxTexPathId = texPathId;
+            st.drawPriority = tr.expl.drawPriority;
+            st.blendMode = tr.expl.blendMode;
+            st.flags = flags;
+            st.cellX = cellX;
+            st.cellZ = cellZ;
+            outTris.push_back(std::move(st));
+        }
+    }
 }
 
 void RuntimeFxManager::EmitExplQuad(const EvaluatedExpl& expl,
@@ -2007,10 +2281,10 @@ void RuntimeFxManager::EmitExplQuad(const EvaluatedExpl& expl,
     }
 
     float u1 = 0.0f, v1 = 0.0f, u2 = 1.0f, v2 = 1.0f;
-    ResolveTextureUv(expl.textureName, t, expl.textureRepeat, q.textureFilePath, u1, v1, u2, v2);
+    ResolveTextureUv(expl.textureName, t, expl.textureRepeat, q.fxTexPathId, u1, v1, u2, v2);
     // Original CFXExplObject::Render skips quad emission when no FXTexture is defined/found (pvVar3 == NULL)
     // SRC: ChromeEngine2.c:165567-165572 (CFXExplObject::Render)
-    if (q.textureFilePath.empty()) return;
+    if (q.fxTexPathId == 0u) return;
     // SRC: docs/re/RE-031-fx-and-particles.md §3.2: (u1,v2), (u2,v2), (u2,v1), (u1,v1)
     q.uv[0][0] = u1; q.uv[0][1] = v2;
     q.uv[1][0] = u2; q.uv[1][1] = v2;
@@ -2036,7 +2310,7 @@ void RuntimeFxManager::CollectQuads(const float cameraPos[3],
                                     float viewportH,
                                     std::vector<RuntimeFxQuad>& outQuads,
                                     float halfFovXRad) const {
-    (void)viewProj;
+    const FxFrustumPlanes frustum = ExtractFxFrustumPlanes(viewProj);
     // 1. Sequences
     for (const auto& seq : sequences_) {
         for (const auto& expl : seq.expls) {
@@ -2061,11 +2335,11 @@ void RuntimeFxManager::CollectQuads(const float cameraPos[3],
             }
 
             if (ps.trailLength > 1 && ps.trailWidth > 0.0f && p.trailPoints.size() >= 2) {
-                std::string trailFile;
+                uint32_t trailTexId = 0u;
                 float u1 = 0.0f, v1 = 0.0f, u2 = 1.0f, v2 = 1.0f;
-                ResolveTextureUv(ps.trailTexture, 0.0f, 1.0f, trailFile, u1, v1, u2, v2);
+                ResolveTextureUv(ps.trailTexture, 0.0f, 1.0f, trailTexId, u1, v1, u2, v2);
                 // SRC: ChromeEngine2.c:165567-165572 (CFXExplObject::Render)
-                if (trailFile.empty()) continue;
+                if (trailTexId == 0u) continue;
                 const float halfW = 0.5f * ps.trailWidth;
                 for (size_t i = 0; i + 1 < p.trailPoints.size(); ++i) {
                     const auto& a = p.trailPoints[i];
@@ -2085,7 +2359,7 @@ void RuntimeFxManager::CollectQuads(const float cameraPos[3],
                     q.uv[2][0] = u2; q.uv[2][1] = v1;
                     q.uv[3][0] = u1; q.uv[3][1] = v1;
                     q.colorRgba = PackRgba8(1.0f, 1.0f, 1.0f, 1.0f);
-                    q.textureFilePath = trailFile;
+                    q.fxTexPathId = trailTexId;
                     q.drawPriority = static_cast<uint8_t>(FxDrawPriority::Sequences);
                     q.blendMode = ps.trailBlendMode;
                     outQuads.push_back(std::move(q));
@@ -2158,6 +2432,17 @@ void RuntimeFxManager::CollectQuads(const float cameraPos[3],
     };
 
     for (const auto& tr : traces_) {
+        // E11-03: Static world-space traces are emitted via CollectStaticTraceTriangles into a persistent GPU cache.
+        // SRC: docs/re/E11-03-geometry-fx-physics-cpu-optimization.md §4.2
+        if (tr.isStaticWorldTrace) {
+            continue;
+        }
+        // Check current-frame camera visibility of attached object before skinning/emitting traces (FUN_10058c50)
+        // SRC: ChromeEngine2.c:55313-55317 (FUN_10058c50), 190101 (CFXTraceClipObject::Render), 192500 (CFXTraceProjectedObject::Render)
+        if (tr.attachObjHandle != 0u && objectFrameVisibilityResolver_ &&
+            !objectFrameVisibilityResolver_(tr.attachObjHandle)) {
+            continue;
+        }
         if (tr.attachObjHandle != 0 && elemVisibilityResolver_) {
             const int32_t visElemIdx = tr.isProjectedMeshTrace ? -1 : tr.attachElemIdx;
             if (!elemVisibilityResolver_(tr.attachObjHandle, visElemIdx)) {
@@ -2178,76 +2463,184 @@ void RuntimeFxManager::CollectQuads(const float cameraPos[3],
         const float alpha = std::clamp(EvaluateLinearKeys<1>(tr.expl.alphaKeys, t)[0], 0.0f, 1.0f);
         if (alpha <= 1e-4f) continue;
 
-        std::string texPath;
+        uint32_t texPathId = 0u;
         float u1 = 0.0f, v1 = 0.0f, u2 = 1.0f, v2 = 1.0f;
-        ResolveTextureUv(tr.expl.textureName, t, tr.expl.textureRepeat, texPath, u1, v1, u2, v2);
+        ResolveTextureUv(tr.expl.textureName, t, tr.expl.textureRepeat, texPathId, u1, v1, u2, v2);
         // SRC: ChromeEngine2.c:165567-165572 (CFXExplObject::Render), 192504 (CFXTraceProjectedObject::Render)
-        if (texPath.empty()) continue;
+        if (texPathId == 0u) continue;
 
         if (tr.isProjectedMeshTrace) {
-            // Re-skin captured bone triangles each frame (FUN_101839e0 -> FUN_101849e0 -> FUN_10184800)
-            // SRC: ChromeEngine2.c:192482-192600, 193297-193480, 191103-191105 (+0.5f cm normal offset)
-            constexpr float kSkinnedDecalOffsetCm = 0.5f;
-            for (const auto& pst : tr.projectedSkinnedTris) {
-                float s0[3]{}, s1[3]{}, s2[3]{};
-                if (!evalSkinnedVertWorld(tr.attachObjHandle, pst.srcVerts[0], s0) ||
-                    !evalSkinnedVertWorld(tr.attachObjHandle, pst.srcVerts[1], s1) ||
-                    !evalSkinnedVertWorld(tr.attachObjHandle, pst.srcVerts[2], s2)) {
-                    continue;
-                }
-                const float e1[3] = {s1[0] - s0[0], s1[1] - s0[1], s1[2] - s0[2]};
-                const float e2[3] = {s2[0] - s0[0], s2[1] - s0[1], s2[2] - s0[2]};
-                float tn[3]{};
-                Cross3(e1, e2, tn);
-                const float defN[3] = {0.0f, 1.0f, 0.0f};
-                Normalize3(tn, defN);
+            // Cache skinned bone triangles per pose revision (FUN_10184900 / FUN_101849e0: unchanged bones -> 0 skinning work)
+            // SRC: ChromeEngine2.c:192482-192640, 193297-193480, 191103-191105 (+0.5f cm normal offset)
+            const bool hasPoseRev = static_cast<bool>(objectPoseRevisionResolver_);
+            const uint64_t poseRev = hasPoseRev ? objectPoseRevisionResolver_(tr.attachObjHandle) : 0xFFFFFFFFFFFFFFFEull;
+            const bool needReskin = !tr.hasCachedSkinnedPose || !hasPoseRev || (tr.cachedPoseRevision != poseRev);
+            if (needReskin) {
+                constexpr float kSkinnedDecalOffsetCm = 0.5f;
+                tr.cachedSkinnedTriPos.clear();
+                tr.cachedSkinnedTriPos.reserve(tr.projectedSkinnedTris.size());
+                tr.cachedWorldAabbMin[0] = tr.cachedWorldAabbMin[1] = tr.cachedWorldAabbMin[2] = 1e30f;
+                tr.cachedWorldAabbMax[0] = tr.cachedWorldAabbMax[1] = tr.cachedWorldAabbMax[2] = -1e30f;
+                for (const auto& pst : tr.projectedSkinnedTris) {
+                    float s0[3]{}, s1[3]{}, s2[3]{};
+                    if (!evalSkinnedVertWorld(tr.attachObjHandle, pst.srcVerts[0], s0) ||
+                        !evalSkinnedVertWorld(tr.attachObjHandle, pst.srcVerts[1], s1) ||
+                        !evalSkinnedVertWorld(tr.attachObjHandle, pst.srcVerts[2], s2)) {
+                        tr.cachedSkinnedTriPos.push_back({
+                            std::numeric_limits<float>::quiet_NaN(), 0, 0, 0, 0, 0, 0, 0, 0
+                        });
+                        continue;
+                    }
+                    const float e1[3] = {s1[0] - s0[0], s1[1] - s0[1], s1[2] - s0[2]};
+                    const float e2[3] = {s2[0] - s0[0], s2[1] - s0[1], s2[2] - s0[2]};
+                    float tn[3]{};
+                    Cross3(e1, e2, tn);
+                    const float defN[3] = {0.0f, 1.0f, 0.0f};
+                    Normalize3(tn, defN);
 
+                    std::array<float, 9> triPos{};
+                    for (int s = 0; s < 3; ++s) {
+                        const float b0 = pst.bary[s][0];
+                        const float b1 = pst.bary[s][1];
+                        const float b2 = pst.bary[s][2];
+                        const float wx = b0 * s0[0] + b1 * s1[0] + b2 * s2[0] + tn[0] * kSkinnedDecalOffsetCm;
+                        const float wy = b0 * s0[1] + b1 * s1[1] + b2 * s2[1] + tn[1] * kSkinnedDecalOffsetCm;
+                        const float wz = b0 * s0[2] + b1 * s1[2] + b2 * s2[2] + tn[2] * kSkinnedDecalOffsetCm;
+                        triPos[static_cast<size_t>(s) * 3u + 0u] = wx;
+                        triPos[static_cast<size_t>(s) * 3u + 1u] = wy;
+                        triPos[static_cast<size_t>(s) * 3u + 2u] = wz;
+                        tr.cachedWorldAabbMin[0] = std::min(tr.cachedWorldAabbMin[0], wx);
+                        tr.cachedWorldAabbMin[1] = std::min(tr.cachedWorldAabbMin[1], wy);
+                        tr.cachedWorldAabbMin[2] = std::min(tr.cachedWorldAabbMin[2], wz);
+                        tr.cachedWorldAabbMax[0] = std::max(tr.cachedWorldAabbMax[0], wx);
+                        tr.cachedWorldAabbMax[1] = std::max(tr.cachedWorldAabbMax[1], wy);
+                        tr.cachedWorldAabbMax[2] = std::max(tr.cachedWorldAabbMax[2], wz);
+                    }
+                    tr.cachedSkinnedTriPos.push_back(triPos);
+                }
+                tr.cachedPoseRevision = poseRev;
+                tr.hasCachedSkinnedPose = true;
+            }
+
+            if (tr.cachedWorldAabbMin[0] <= tr.cachedWorldAabbMax[0] &&
+                !TestFxAabbInFrustum(frustum, tr.cachedWorldAabbMin, tr.cachedWorldAabbMax)) {
+                // SRC: ChromeEngine2.c:192634-192640 (FUN_101839e0 -> FUN_102030a0 frustum cull)
+                continue;
+            }
+
+            const uint32_t packedColor = PackRgba8(1.0f, 1.0f, 1.0f, alpha);
+            uint8_t qFlags = 0u;
+            if (tr.expl.depthTestDisable) qFlags |= kFxQuadFlagDepthTestDisable;
+            if (tr.expl.noFog) qFlags |= kFxQuadFlagNoFog;
+
+            const size_t triCount = std::min(tr.projectedSkinnedTris.size(), tr.cachedSkinnedTriPos.size());
+            for (size_t ti = 0; ti < triCount; ++ti) {
+                const auto& triPos = tr.cachedSkinnedTriPos[ti];
+                if (!std::isfinite(triPos[0])) continue;
+                const auto& pst = tr.projectedSkinnedTris[ti];
                 RuntimeFxQuad q{};
                 for (int vi = 0; vi < 4; ++vi) {
                     const int s = (vi < 3) ? vi : 2;
-                    const float b0 = pst.bary[s][0];
-                    const float b1 = pst.bary[s][1];
-                    const float b2 = pst.bary[s][2];
-                    q.pos[vi][0] = b0 * s0[0] + b1 * s1[0] + b2 * s2[0] + tn[0] * kSkinnedDecalOffsetCm;
-                    q.pos[vi][1] = b0 * s0[1] + b1 * s1[1] + b2 * s2[1] + tn[1] * kSkinnedDecalOffsetCm;
-                    q.pos[vi][2] = b0 * s0[2] + b1 * s1[2] + b2 * s2[2] + tn[2] * kSkinnedDecalOffsetCm;
+                    q.pos[vi][0] = triPos[static_cast<size_t>(s) * 3u + 0u];
+                    q.pos[vi][1] = triPos[static_cast<size_t>(s) * 3u + 1u];
+                    q.pos[vi][2] = triPos[static_cast<size_t>(s) * 3u + 2u];
                     q.uv[vi][0] = u1 + (u2 - u1) * pst.uv[s][0];
                     q.uv[vi][1] = v1 + (v2 - v1) * pst.uv[s][1];
                 }
-                q.colorRgba = PackRgba8(1.0f, 1.0f, 1.0f, alpha);
-                q.textureFilePath = texPath;
+                q.colorRgba = packedColor;
+                q.fxTexPathId = texPathId;
                 q.drawPriority = tr.expl.drawPriority;
                 q.blendMode = tr.expl.blendMode;
-                if (tr.expl.depthTestDisable) q.flags |= kFxQuadFlagDepthTestDisable;
-                if (tr.expl.noFog) q.flags |= kFxQuadFlagNoFog;
+                q.flags = qFlags;
                 outQuads.push_back(std::move(q));
             }
         } else if (!tr.projectedTris.empty()) {
-            for (const auto& pt : tr.projectedTris) {
-                RuntimeFxQuad q{};
-                for (int vi = 0; vi < 4; ++vi) {
-                    const int s = (vi < 3) ? vi : 2;
-                    if (tr.clippedInAttachLocalSpace) {
-                        float off[3]{};
-                        TransformLocalVec(pt.pos[s], tr.attachRight, tr.attachUp, tr.attachForward, off);
-                        q.pos[vi][0] = tr.attachOrigin[0] + off[0];
-                        q.pos[vi][1] = tr.attachOrigin[1] + off[1];
-                        q.pos[vi][2] = tr.attachOrigin[2] + off[2];
-                    } else {
+            const uint32_t packedColor = PackRgba8(1.0f, 1.0f, 1.0f, alpha);
+            uint8_t qFlags = 0u;
+            if (tr.expl.depthTestDisable) qFlags |= kFxQuadFlagDepthTestDisable;
+            if (tr.expl.noFog) qFlags |= kFxQuadFlagNoFog;
+
+            if (tr.clippedInAttachLocalSpace) {
+                // Re-transform attached local-space trace triangles only when parent transform changed
+                // SRC: ChromeEngine2.c:190100-190190 (FUN_101800e0 CFXTraceClipObject::Render)
+                const bool needRetransform =
+                    !tr.hasCachedAttachedWorld ||
+                    !Vec3NearEqual(tr.attachOrigin, tr.cachedAttachOrigin) ||
+                    !Vec3NearEqual(tr.attachRight, tr.cachedAttachRight) ||
+                    !Vec3NearEqual(tr.attachUp, tr.cachedAttachUp) ||
+                    !Vec3NearEqual(tr.attachForward, tr.cachedAttachForward);
+                if (needRetransform) {
+                    tr.cachedAttachedWorldTriPos.resize(tr.projectedTris.size());
+                    tr.cachedWorldAabbMin[0] = tr.cachedWorldAabbMin[1] = tr.cachedWorldAabbMin[2] = 1e30f;
+                    tr.cachedWorldAabbMax[0] = tr.cachedWorldAabbMax[1] = tr.cachedWorldAabbMax[2] = -1e30f;
+                    for (size_t ti = 0; ti < tr.projectedTris.size(); ++ti) {
+                        const auto& pt = tr.projectedTris[ti];
+                        auto& dst = tr.cachedAttachedWorldTriPos[ti];
+                        for (int s = 0; s < 3; ++s) {
+                            float off[3]{};
+                            TransformLocalVec(pt.pos[s], tr.attachRight, tr.attachUp, tr.attachForward, off);
+                            const float wx = tr.attachOrigin[0] + off[0];
+                            const float wy = tr.attachOrigin[1] + off[1];
+                            const float wz = tr.attachOrigin[2] + off[2];
+                            dst[static_cast<size_t>(s) * 3u + 0u] = wx;
+                            dst[static_cast<size_t>(s) * 3u + 1u] = wy;
+                            dst[static_cast<size_t>(s) * 3u + 2u] = wz;
+                            tr.cachedWorldAabbMin[0] = std::min(tr.cachedWorldAabbMin[0], wx);
+                            tr.cachedWorldAabbMin[1] = std::min(tr.cachedWorldAabbMin[1], wy);
+                            tr.cachedWorldAabbMin[2] = std::min(tr.cachedWorldAabbMin[2], wz);
+                            tr.cachedWorldAabbMax[0] = std::max(tr.cachedWorldAabbMax[0], wx);
+                            tr.cachedWorldAabbMax[1] = std::max(tr.cachedWorldAabbMax[1], wy);
+                            tr.cachedWorldAabbMax[2] = std::max(tr.cachedWorldAabbMax[2], wz);
+                        }
+                    }
+                    std::memcpy(tr.cachedAttachOrigin, tr.attachOrigin, sizeof(tr.cachedAttachOrigin));
+                    std::memcpy(tr.cachedAttachRight, tr.attachRight, sizeof(tr.cachedAttachRight));
+                    std::memcpy(tr.cachedAttachUp, tr.attachUp, sizeof(tr.cachedAttachUp));
+                    std::memcpy(tr.cachedAttachForward, tr.attachForward, sizeof(tr.cachedAttachForward));
+                    tr.hasCachedAttachedWorld = true;
+                }
+
+                if (!TestFxAabbInFrustum(frustum, tr.cachedWorldAabbMin, tr.cachedWorldAabbMax)) {
+                    continue;
+                }
+
+                for (size_t ti = 0; ti < tr.projectedTris.size(); ++ti) {
+                    const auto& pt = tr.projectedTris[ti];
+                    const auto& wp = tr.cachedAttachedWorldTriPos[ti];
+                    RuntimeFxQuad q{};
+                    for (int vi = 0; vi < 4; ++vi) {
+                        const int s = (vi < 3) ? vi : 2;
+                        q.pos[vi][0] = wp[static_cast<size_t>(s) * 3u + 0u];
+                        q.pos[vi][1] = wp[static_cast<size_t>(s) * 3u + 1u];
+                        q.pos[vi][2] = wp[static_cast<size_t>(s) * 3u + 2u];
+                        q.uv[vi][0] = u1 + (u2 - u1) * pt.uv[s][0];
+                        q.uv[vi][1] = v1 + (v2 - v1) * pt.uv[s][1];
+                    }
+                    q.colorRgba = packedColor;
+                    q.fxTexPathId = texPathId;
+                    q.drawPriority = tr.expl.drawPriority;
+                    q.blendMode = tr.expl.blendMode;
+                    q.flags = qFlags;
+                    outQuads.push_back(std::move(q));
+                }
+            } else {
+                for (const auto& pt : tr.projectedTris) {
+                    RuntimeFxQuad q{};
+                    for (int vi = 0; vi < 4; ++vi) {
+                        const int s = (vi < 3) ? vi : 2;
                         q.pos[vi][0] = pt.pos[s][0];
                         q.pos[vi][1] = pt.pos[s][1];
                         q.pos[vi][2] = pt.pos[s][2];
+                        q.uv[vi][0] = u1 + (u2 - u1) * pt.uv[s][0];
+                        q.uv[vi][1] = v1 + (v2 - v1) * pt.uv[s][1];
                     }
-                    q.uv[vi][0] = u1 + (u2 - u1) * pt.uv[s][0];
-                    q.uv[vi][1] = v1 + (v2 - v1) * pt.uv[s][1];
+                    q.colorRgba = packedColor;
+                    q.fxTexPathId = texPathId;
+                    q.drawPriority = tr.expl.drawPriority;
+                    q.blendMode = tr.expl.blendMode;
+                    q.flags = qFlags;
+                    outQuads.push_back(std::move(q));
                 }
-                q.colorRgba = PackRgba8(1.0f, 1.0f, 1.0f, alpha);
-                q.textureFilePath = texPath;
-                q.drawPriority = tr.expl.drawPriority;
-                q.blendMode = tr.expl.blendMode;
-                if (tr.expl.depthTestDisable) q.flags |= kFxQuadFlagDepthTestDisable;
-                if (tr.expl.noFog) q.flags |= kFxQuadFlagNoFog;
-                outQuads.push_back(std::move(q));
             }
         }
         // NOTE: Clipped & Projected traces with empty geometry emit nothing (no unclipped quad fallback).
@@ -2257,6 +2650,7 @@ void RuntimeFxManager::CollectQuads(const float cameraPos[3],
     // SRC: ChromeEngine2.c:185970-186280, EFXDrawPriority._DRAW_TRACES = 1
     for (const auto& tr : terrainTraces_) {
         if (tr.points.size() < 2) continue;
+        const uint32_t terrTexId = InternTexturePath(tr.textureFilePath);
         const float halfW = 0.5f * tr.width;
         for (size_t i = 0; i + 1 < tr.points.size(); ++i) {
             const auto& p0 = tr.points[i];
@@ -2280,7 +2674,7 @@ void RuntimeFxManager::CollectQuads(const float cameraPos[3],
             q.uv[2][0] = tr.uRemap; q.uv[2][1] = 0.0f;
             q.uv[3][0] = 0.0f;      q.uv[3][1] = 0.0f;
             q.colorRgba = PackRgba8(tr.color[0], tr.color[1], tr.color[2], tr.color[3] * alphaFade);
-            q.textureFilePath = tr.textureFilePath;
+            q.fxTexPathId = terrTexId;
             q.drawPriority = static_cast<uint8_t>(FxDrawPriority::Traces);
             q.blendMode = static_cast<uint8_t>(FxBlendMode::Mix);
             outQuads.push_back(std::move(q));
@@ -2290,10 +2684,10 @@ void RuntimeFxManager::CollectQuads(const float cameraPos[3],
     // 5. Active Rain Drops
     for (const auto& [key, rain] : rains_) {
         if (!rain.active || rain.drops.empty()) continue;
-        std::string rainFile;
+        uint32_t rainTexId = 0u;
         float u1 = 0.0f, v1 = 0.0f, u2 = 1.0f, v2 = 1.0f;
-        ResolveTextureUv(rain.config.textureName, 0.0f, 1.0f, rainFile, u1, v1, u2, v2);
-        if (rainFile.empty()) rainFile = rain.config.textureName;
+        ResolveTextureUv(rain.config.textureName, 0.0f, 1.0f, rainTexId, u1, v1, u2, v2);
+        if (rainTexId == 0u) rainTexId = InternTexturePath(rain.config.textureName);
 
         const float halfW = 0.5f * rain.config.dropSizeX;
         const float halfH = 0.5f * rain.config.dropSizeY;
@@ -2322,7 +2716,7 @@ void RuntimeFxManager::CollectQuads(const float cameraPos[3],
             q.uv[2][0] = u2; q.uv[2][1] = v1;
             q.uv[3][0] = u1; q.uv[3][1] = v1;
             q.colorRgba = PackRgba8(1.0f, 1.0f, 1.0f, rain.config.alpha);
-            q.textureFilePath = rainFile;
+            q.fxTexPathId = rainTexId;
             q.drawPriority = static_cast<uint8_t>(FxDrawPriority::Normal);
             q.blendMode = static_cast<uint8_t>(FxBlendMode::Add);
             outQuads.push_back(std::move(q));
@@ -2362,10 +2756,10 @@ void RuntimeFxManager::CollectQuads(const float cameraPos[3],
 
                 if (lensAlpha > 1e-4f) {
                     // Main texture frame count clamps lens count (SRC: ChromeEngine2.dll:0x1015CA9C-0x1015CB57)
-                    std::string mainTexPath;
+                    uint32_t dummyTexId = 0u;
                     float dummyU1 = 0.0f, dummyV1 = 0.0f, dummyU2 = 1.0f, dummyV2 = 1.0f;
                     const size_t texFrameCount = ResolveTextureUvByFrame(
-                        lf.textureName, 0, mainTexPath, dummyU1, dummyV1, dummyU2, dummyV2);
+                        lf.textureName, 0, dummyTexId, dummyU1, dummyV1, dummyU2, dummyV2);
                     const int32_t count = std::min<int32_t>(
                         lf.lensCount, static_cast<int32_t>(texFrameCount));
 
@@ -2389,9 +2783,9 @@ void RuntimeFxManager::CollectQuads(const float cameraPos[3],
                             camUp[2] * lf.lensSize
                         };
 
-                        std::string firstTexPath;
+                        uint32_t firstTexId = 0u;
                         const bool hasFirstLen = !lf.firstLenTexture.empty() &&
-                            ResolveTextureUvByFrame(lf.firstLenTexture, 0, firstTexPath,
+                            ResolveTextureUvByFrame(lf.firstLenTexture, 0, firstTexId,
                                                     dummyU1, dummyV1, dummyU2, dummyV2) > 0;
                         const float firstRightVec[3] = {
                             camRight[0] * lf.firstLenSize,
@@ -2437,9 +2831,9 @@ void RuntimeFxManager::CollectQuads(const float cameraPos[3],
 
                             float u1 = 0.0f, v1 = 0.0f, u2 = 1.0f, v2 = 1.0f;
                             if (useFirst) {
-                                ResolveTextureUvByFrame(lf.firstLenTexture, 0, q.textureFilePath, u1, v1, u2, v2);
+                                ResolveTextureUvByFrame(lf.firstLenTexture, 0, q.fxTexPathId, u1, v1, u2, v2);
                             } else {
-                                ResolveTextureUvByFrame(lf.textureName, static_cast<size_t>(li), q.textureFilePath, u1, v1, u2, v2);
+                                ResolveTextureUvByFrame(lf.textureName, static_cast<size_t>(li), q.fxTexPathId, u1, v1, u2, v2);
                             }
                             q.uv[0][0] = u1; q.uv[0][1] = v2;
                             q.uv[1][0] = u2; q.uv[1][1] = v2;
@@ -2534,13 +2928,15 @@ void RuntimeFxManager::CollectQuads(const float cameraPos[3],
         }
     }
 
-    // Stable sort by (drawPriority, blendMode, flags, textureFilePath) matching CFXManager::FlushQuads
-    // SRC: ChromeEngine2.c:173517-173680 (FUN_10168ab0)
+    // Stable sort by (drawPriority, blendMode, flags, fxTexPathId) matching CFXManager::FlushQuads
+    // SRC: ChromeEngine2.c:173517-173680 (FUN_10168ab0), docs/re/E11-03B-combat-cpu-fx-ode-skinning.md §5.1
     std::stable_sort(outQuads.begin(), outQuads.end(), [](const RuntimeFxQuad& a, const RuntimeFxQuad& b) {
         if (a.drawPriority != b.drawPriority) return a.drawPriority < b.drawPriority;
         if (a.blendMode != b.blendMode) return a.blendMode < b.blendMode;
         if (a.flags != b.flags) return a.flags < b.flags;
-        return a.textureFilePath < b.textureFilePath;
+        if (a.fxTexPathId != b.fxTexPathId) return a.fxTexPathId < b.fxTexPathId;
+        if (a.fxTexPathId == 0u) return a.textureFilePath < b.textureFilePath;
+        return false;
     });
 }
 

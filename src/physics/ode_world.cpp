@@ -933,6 +933,11 @@ void RuntimeOdeWorld::DestroyPhysicsForObject(uint32_t controlObjectHandle) {
 
 void RuntimeOdeWorld::SetCollisionWorld(const chrome::scene::RuntimeCollisionWorld* world) {
     collisionWorld_ = world;
+    InvalidateGeomTriCache();
+}
+
+void RuntimeOdeWorld::InvalidateGeomTriCache() {
+    // SRC: ChromeEngine2.c:28286 (FUN_10025d90), 108787 (StaticObjects), 156106 (FUN_1013d940), Data/Physics/ODEWorld.scr:37-42
     if (impl_) {
         impl_->geomTriCache.clear();
     }
@@ -2515,6 +2520,33 @@ void RuntimeOdeWorld::Step(float dtSec) {
         phys->PreStep(dtSec);
     }
 
+    // Fast exit from collision & LCP solver when zero ODE bodies are enabled (e.g. all ragdolls frozen)
+    // SRC: ChromeEngine2.c:107356-107432 (FUN_100e1730), docs/re/E11-03B-combat-cpu-fx-ode-skinning.md §5.2
+    bool anyBodyEnabled = false;
+    for (const auto& [bh, b] : bodies_) {
+        if (b && b->odeBody && dBodyIsEnabled(static_cast<dBodyID>(b->odeBody))) {
+            anyBodyEnabled = true;
+            break;
+        }
+    }
+    if (!anyBodyEnabled) {
+        for (auto& [objH, phys] : physicsObjects_) {
+            if (!phys || phys->IsFrozen()) continue;
+            RuntimeOdeObjectSync sync{};
+            sync.controlObjectHandle = objH;
+            phys->PostUpdate(dtSec, sync);
+            if (syncCallback_) {
+                syncCallback_(sync);
+            }
+        }
+        for (RuntimeOdePhysics* auxPhys : auxPhysics_) {
+            if (!auxPhys || auxPhys->IsFrozen()) continue;
+            RuntimeOdeObjectSync dummySync{};
+            auxPhys->PostUpdate(dtSec, dummySync);
+        }
+        return;
+    }
+
     // 2a. ODE-vs-ODE space collision (Sphere, Box, Capsule, Plane, Ray, GeomTransform, custom Ellipsoid)
     impl_->stepFeedbacks.clear();
     impl_->gwFeedbackLinks.clear();
@@ -2530,7 +2562,22 @@ void RuntimeOdeWorld::Step(float dtSec) {
     }
 
     // 2b. World geometry collisions: Terrain (.height), StaticObjects (.3da), CTrees, Moving NonODEObjects
-    // SRC: ChromeEngine2.c:108397 (Terrain), 108787 (Static), 111250 (Trees), 111374 (MovingNonODEObjects)
+    // SRC: ChromeEngine2.c:108397 (Terrain), 108787 (Static), 111250 (Trees), 111374 (MovingNonODEObjects),
+    //      98395-98462 (FUN_100d39e0 MovingNonODE max depth), 98620-98695 (FUN_100d4220 Static max depth),
+    //      107015-107058 (FUN_100e0fd0), 109899-109908 (FUN_100ea8d0), 110190-110200 (FUN_100eae10)
+    struct StepAutoAttachInfo {
+        bool hadStaticNonOde = false;
+        uint32_t bestStaticObjHandle = 0;
+        float bestStaticDepth = -1.0f;
+        float bestStaticNormalY = -1.0f;
+        bool hadMovingNonOde = false;
+        uint32_t bestMovingObjHandle = 0;
+        float bestMovingDepth = -1.0f;
+        float bestMovingNormalY = -1.0f;
+        bool hadAnyContactJoint = false;
+    };
+    std::unordered_map<uint32_t, StepAutoAttachInfo> stepAutoAttach;
+
     for (const auto& [gh, g] : geoms_) {
         if (!g || !g->enabled || !g->odeGeom || g->bodyHandle == 0) continue;
         if (g->geomClass == OdeGeomClass::Plane || g->geomClass == OdeGeomClass::Ray) continue;
@@ -2539,6 +2586,7 @@ void RuntimeOdeWorld::Step(float dtSec) {
 
         dBodyID odeB = static_cast<dBodyID>(body->odeBody);
         const RuntimeOdePhysics* owner = g->ownerPhysics;
+        const uint32_t ownerObjHandle = owner ? owner->OwnerControlObjectHandle() : 0u;
         auto* gw = (owner && owner->IsGravityWalk()) ? static_cast<RuntimeOdeGravityWalk*>(const_cast<RuntimeOdePhysics*>(owner)) : nullptr;
 
         float gPos[3], gRot[9];
@@ -2599,55 +2647,94 @@ void RuntimeOdeWorld::Step(float dtSec) {
             return effRadius;
         };
 
-        // Terrain (.height) collision
+        // Terrain (.height) collision — 3D AABB cell overlap + single-sided surface check so underground
+        // rooms/bunkers below the heightmap never collide with surface terrain above them.
+        // SRC: ChromeEngine2.c:35512-35655 (FUN_100324b0 CTerrain::CollectTrianglesInBox: root & patch 3D AABB Y-check),
+        //      ChromeEngine2.c:108397-108435 (FUN_100e2bf0), 108472-108785 (FUN_100e2d10/FUN_100e7cd0),
+        //      ChromeEngine2.c:110016-110075 (FUN_100eae10 single-sided signedDist >= 0 when param_8 == 0)
         if (terrainSampler_ && terrainSampler_->IsValid()) {
             RuntimeOdeContactSurface surf{};
             float fdir1[3]{};
             bool useFDir1 = false;
             if (ResolveContactSurface(owner, nullptr, OdeCollisionGeomClass::Terrain, surf, fdir1, useFDir1)) {
-                const float wx = gPos[0] * kOdeToChromeScale;
-                const float wz = gPos[2] * kOdeToChromeScale;
-                const float thChrome = terrainSampler_->SampleHeight(wx, wz);
-                const float stepCm = 40.0f;
-                const float hL = terrainSampler_->SampleHeight(wx - stepCm, wz);
-                const float hR = terrainSampler_->SampleHeight(wx + stepCm, wz);
-                const float hD = terrainSampler_->SampleHeight(wx, wz - stepCm);
-                const float hU = terrainSampler_->SampleHeight(wx, wz + stepCm);
-                float n[3] = {hL - hR, 2.0f * stepCm, hD - hU};
-                if (!Vec3Normalize(n)) {
-                    n[0] = 0.0f; n[1] = 1.0f; n[2] = 0.0f;
-                }
-
-                const float supportY = computeSupportOde(n);
-                const float terrainYOde = thChrome * kChromeToOdeScale;
-                const float pen = (terrainYOde + supportY) - gPos[1];
-                if (pen > 0.0f) {
-                    dContact c{};
-                    // EnableMassPoint (+0x225): collapse contact position to geom center so player does not roll down slopes
-                    // SRC: ChromeEngine2.dll:0x100DF38C-0x100DF3E8 (NearCallback / FUN_100e07a0),
-                    //      ChromeEngine2.c:105557-105566 (FUN_100def50 EnableMassPoint +0x225),
-                    //      Data/Physics/ODEGravityWalk.scr:43 (EnableMassPoint(1))
-                    if (owner && owner->IsMassPoint()) {
-                        const dReal* gp = dGeomGetPosition(static_cast<dGeomID>(g->odeGeom));
-                        c.geom.pos[0] = gp[0];
-                        c.geom.pos[1] = gp[1];
-                        c.geom.pos[2] = gp[2];
-                    } else {
-                        c.geom.pos[0] = gPos[0];
-                        c.geom.pos[1] = terrainYOde;
-                        c.geom.pos[2] = gPos[2];
+                float gMinCm[3], gMaxCm[3];
+                ComputeGeomAabbChrome(*g, gMinCm, gMaxCm);
+                const auto& ts = *terrainSampler_;
+                const bool inTerrainXz =
+                    (gMaxCm[0] >= 0.0f && gMinCm[0] <= ts.size_x &&
+                     gMaxCm[2] >= 0.0f && gMinCm[2] <= ts.size_z);
+                bool overlapsTerrainY = false;
+                if (inTerrainXz && ts.size_x > 0.0f && ts.size_z > 0.0f) {
+                    const float cellX = ts.size_x / static_cast<float>(ts.width - 1u);
+                    const float cellZ = ts.size_z / static_cast<float>(ts.height - 1u);
+                    if (cellX > 0.0f && cellZ > 0.0f) {
+                        const int32_t maxVx = static_cast<int32_t>(ts.width) - 1;
+                        const int32_t maxVz = static_cast<int32_t>(ts.height) - 1;
+                        const int32_t vx0 = std::clamp(static_cast<int32_t>(std::floor(gMinCm[0] / cellX)), 0, maxVx);
+                        const int32_t vx1 = std::clamp(static_cast<int32_t>(std::ceil(gMaxCm[0] / cellX)), 0, maxVx);
+                        const int32_t vz0 = std::clamp(static_cast<int32_t>(std::floor(gMinCm[2] / cellZ)), 0, maxVz);
+                        const int32_t vz1 = std::clamp(static_cast<int32_t>(std::ceil(gMaxCm[2] / cellZ)), 0, maxVz);
+                        float cellMinY = 1e30f;
+                        float cellMaxY = -1e30f;
+                        for (int32_t vz = vz0; vz <= vz1; ++vz) {
+                            const size_t row = static_cast<size_t>(vz) * ts.width;
+                            for (int32_t vx = vx0; vx <= vx1; ++vx) {
+                                const float hy = ts.heights[row + static_cast<size_t>(vx)] * ts.height_scale;
+                                if (hy < cellMinY) cellMinY = hy;
+                                if (hy > cellMaxY) cellMaxY = hy;
+                            }
+                        }
+                        overlapsTerrainY = (gMaxCm[1] >= cellMinY && gMinCm[1] <= cellMaxY);
                     }
-                    c.geom.normal[0] = n[0];
-                    c.geom.normal[1] = n[1];
-                    c.geom.normal[2] = n[2];
-                    c.geom.depth = pen;
-                    c.geom.g1 = static_cast<dGeomID>(g->odeGeom);
-                    c.geom.g2 = nullptr;
-                    FillOdeSurfaceParameters(surf, fdir1, useFDir1, c);
-                    impl_->AddContactJointWithFeedback(*this, odeB, nullptr, gw, nullptr, c);
-                    if (gw) gw->RecordContactNormal(n);
-                    const float hitOde[3] = {gPos[0], terrainYOde, gPos[2]};
-                    NotifyCollision(owner, g->handle, 0u, 0, OdeCollisionGeomClass::Terrain, hitOde);
+                }
+                if (overlapsTerrainY) {
+                    const float wx = gPos[0] * kOdeToChromeScale;
+                    const float wz = gPos[2] * kOdeToChromeScale;
+                    const float thChrome = ts.SampleHeight(wx, wz);
+                    const float stepCm = 40.0f;
+                    const float hL = ts.SampleHeight(wx - stepCm, wz);
+                    const float hR = ts.SampleHeight(wx + stepCm, wz);
+                    const float hD = ts.SampleHeight(wx, wz - stepCm);
+                    const float hU = ts.SampleHeight(wx, wz + stepCm);
+                    float n[3] = {hL - hR, 2.0f * stepCm, hD - hU};
+                    if (!Vec3Normalize(n)) {
+                        n[0] = 0.0f; n[1] = 1.0f; n[2] = 0.0f;
+                    }
+
+                    const float supportY = computeSupportOde(n);
+                    const float terrainYOde = thChrome * kChromeToOdeScale;
+                    const float pen = (terrainYOde + supportY) - gPos[1];
+                    // Ellipsoid uses strict single-sided front-face test (signedDist >= 0 -> pen <= supportY, FUN_100eae10);
+                    // Box/Sphere/CCylinder require 3D volume overlap with terrain surface (pen <= 2*supportY, FUN_100e2d10).
+                    const float maxPen = (effClass == OdeGeomClass::Ellipsoid) ? supportY : (2.0f * supportY);
+                    if (pen > 0.0f && pen <= maxPen) {
+                        dContact c{};
+                        // EnableMassPoint (+0x225): collapse contact position to geom center so player does not roll down slopes
+                        // SRC: ChromeEngine2.dll:0x100DF38C-0x100DF3E8 (NearCallback / FUN_100e07a0),
+                        //      ChromeEngine2.c:105557-105566 (FUN_100def50 EnableMassPoint +0x225),
+                        //      Data/Physics/ODEGravityWalk.scr:43 (EnableMassPoint(1))
+                        if (owner && owner->IsMassPoint()) {
+                            const dReal* gp = dGeomGetPosition(static_cast<dGeomID>(g->odeGeom));
+                            c.geom.pos[0] = gp[0];
+                            c.geom.pos[1] = gp[1];
+                            c.geom.pos[2] = gp[2];
+                        } else {
+                            c.geom.pos[0] = gPos[0];
+                            c.geom.pos[1] = terrainYOde;
+                            c.geom.pos[2] = gPos[2];
+                        }
+                        c.geom.normal[0] = n[0];
+                        c.geom.normal[1] = n[1];
+                        c.geom.normal[2] = n[2];
+                        c.geom.depth = pen;
+                        c.geom.g1 = static_cast<dGeomID>(g->odeGeom);
+                        c.geom.g2 = nullptr;
+                        FillOdeSurfaceParameters(surf, fdir1, useFDir1, c);
+                        impl_->AddContactJointWithFeedback(*this, odeB, nullptr, gw, nullptr, c);
+                        if (gw) gw->RecordContactNormal(n);
+                        const float hitOde[3] = {gPos[0], terrainYOde, gPos[2]};
+                        NotifyCollision(owner, g->handle, 0u, 0, OdeCollisionGeomClass::Terrain, hitOde);
+                    }
                 }
             }
         }
@@ -2667,7 +2754,6 @@ void RuntimeOdeWorld::Step(float dtSec) {
                 // SRC: Data/Physics/ODEWorld.scr:37-42 (StaticObjectsDistance(60)),
                 //      ChromeEngine2.c:98257-98272 (FUN_100e2740 exclude self),
                 //      98840-98905 (FUN_100d6250/d6290), 28178-28600 (FUN_10025d90 anim_meshes), 111374 (MovingNonODEObjects)
-                const uint32_t ownerObjHandle = owner ? owner->OwnerControlObjectHandle() : 0u;
                 auto& cacheEntry = impl_->geomTriCache[gh];
                 const bool insideCache =
                     cacheEntry.valid &&
@@ -2691,14 +2777,18 @@ void RuntimeOdeWorld::Step(float dtSec) {
                     cacheEntry.cachedStep = stepCount_;
                     cacheEntry.valid = true;
                     cacheEntry.tris.clear();
+                    ++geomTriCacheRebuildCount_;
                     const chrome::scene::Vec3 cMinV{cacheEntry.minCm[0], cacheEntry.minCm[1], cacheEntry.minCm[2]};
                     const chrome::scene::Vec3 cMaxV{cacheEntry.maxCm[0], cacheEntry.maxCm[1], cacheEntry.maxCm[2]};
                     collisionWorld_->CollectTrianglesInAabb(cMinV, cMaxV, cacheEntry.tris, ownerObjHandle, true, true, elemMatProvider_);
-                    // Refresh periodically only if cache contains dynamic/animated non-ODE objects (doors/lifts)
+                    // Refresh periodically ONLY if cache contains moving/animated NonODEObjects (doors/lifts),
+                    // never for static .map buildings/floors (StaticObjectsDistance(60) cache).
+                    // SRC: ChromeEngine2.c:108787 (StaticObjects), 111374 (MovingNonODEObjects), Data/Physics/ODEWorld.scr:37-42
                     cacheEntry.hasAnimObjects = false;
                     if (elemMatProvider_) {
                         for (const auto& t : cacheEntry.tris) {
-                            if (t.object_id != 0u) {
+                            if (t.object_id != 0u &&
+                                (!movingNonOdePredicate_ || movingNonOdePredicate_(t.object_id))) {
                                 cacheEntry.hasAnimObjects = true;
                                 break;
                             }
@@ -2958,6 +3048,30 @@ void RuntimeOdeWorld::Step(float dtSec) {
                     FillOdeSurfaceParameters(surf, fdir1, useFDir1, c);
                     impl_->AddContactJointWithFeedback(*this, odeB, nullptr, gw, nullptr, c);
                     if (gw) gw->RecordContactNormal(pc.normal);
+                    if (ownerObjHandle != 0u) {
+                        // Track deepest Static & Moving NonODE contacts separately for OBJCOL_FLAG_AUTOATTACH
+                        // SRC: ChromeEngine2.c:98395-98462 (FUN_100d39e0 MovingNonODE max depth at +0x20),
+                        //      98620-98695 (FUN_100d4220 StaticObjects max depth at +0x20),
+                        //      109899-109908 (FUN_100ea8d0), 110190-110200 (FUN_100eae10)
+                        auto& aa = stepAutoAttach[ownerObjHandle];
+                        const bool isMovingNonOde =
+                            (pc.objectId != 0u && movingNonOdePredicate_ && movingNonOdePredicate_(pc.objectId));
+                        if (isMovingNonOde) {
+                            aa.hadMovingNonOde = true;
+                            if (pc.depthOde > aa.bestMovingDepth) {
+                                aa.bestMovingDepth = pc.depthOde;
+                                aa.bestMovingObjHandle = pc.objectId;
+                                aa.bestMovingNormalY = pc.normal[1];
+                            }
+                        } else {
+                            aa.hadStaticNonOde = true;
+                            if (pc.objectId != 0u && pc.depthOde > aa.bestStaticDepth) {
+                                aa.bestStaticDepth = pc.depthOde;
+                                aa.bestStaticObjHandle = pc.objectId;
+                                aa.bestStaticNormalY = pc.normal[1];
+                            }
+                        }
+                    }
                     emittedList[emitted++] = pc;
                     ++emittedPerObject[pc.objectId];
 
@@ -2975,6 +3089,9 @@ void RuntimeOdeWorld::Step(float dtSec) {
         if (!phys || phys->IsFrozen() || !phys->IsGravityWalk()) continue;
         auto* gw = static_cast<RuntimeOdeGravityWalk*>(phys.get());
         const int32_t numContacts = GetBodyNumContactJoints(gw->PlayerBodyHandle());
+        if (numContacts > 0) {
+            stepAutoAttach[objH].hadAnyContactJoint = true;
+        }
         gw->UpdateGroundDetection(dtSec, numContacts);
     }
 
@@ -3036,6 +3153,15 @@ void RuntimeOdeWorld::Step(float dtSec) {
         if (!phys || phys->IsFrozen()) continue;
         RuntimeOdeObjectSync sync{};
         sync.controlObjectHandle = objH;
+        if (auto it = stepAutoAttach.find(objH); it != stepAutoAttach.end()) {
+            sync.hadStaticNonOdeContact = it->second.hadStaticNonOde;
+            sync.bestStaticNonOdeObjectHandle = it->second.bestStaticObjHandle;
+            sync.bestStaticNonOdeNormalY = it->second.bestStaticNormalY;
+            sync.hadMovingNonOdeContact = it->second.hadMovingNonOde;
+            sync.bestMovingNonOdeObjectHandle = it->second.bestMovingObjHandle;
+            sync.bestMovingNonOdeNormalY = it->second.bestMovingNormalY;
+            sync.hadAnyContactJoint = it->second.hadAnyContactJoint;
+        }
         phys->PostUpdate(dtSec, sync);
         if (syncCallback_) {
             syncCallback_(sync);

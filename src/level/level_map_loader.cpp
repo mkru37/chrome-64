@@ -1322,7 +1322,11 @@ bool ParseObjectChunk(const uint8_t* data,
             }
             break;
         case 0x000E:
-            sub.Read(outObj.mesh_object_mode);
+            // SRC: Original/ChromeEngine2.dll:0x10080049 (CMeshObject::LoadChunk 0x0E -> +0x66C traceCollType),
+            //      ChromeEngine2.c:63347 (FUN_10080a70 SaveChunk 0x0E)
+            if (sub.Read(outObj.mesh_object_mode)) {
+                outObj.has_mesh_object_mode = true;
+            }
             break;
         case 0x0015: {
             // SRC: ChromeEngine2.c:56162-56210 (CControlObject::LoadChunk reads child object_id list at +0x2d4)

@@ -167,6 +167,14 @@ void JvmVulkanSceneManager::DestroyModuleScene(uint32_t moduleHandle,
         scene.fxQuadMeshHandle = 0;
         scene.fxQuadCapacity = 0;
     }
+    if (scene.staticFxTraceMeshHandle != 0) {
+        vkRenderer.ReleaseMesh(scene.staticFxTraceMeshHandle);
+        scene.staticFxTraceMeshHandle = 0;
+        scene.staticFxTraceTriCapacity = 0;
+        scene.cachedStaticFxTraceRevision = 0;
+        scene.cachedStaticFxTraceDrawItems.clear();
+        scene.cachedStaticFxTraceTriCount = 0;
+    }
     for (uint32_t h : scene.grassMeshHandles) {
         if (h != 0) vkRenderer.ReleaseMesh(h);
     }
@@ -224,7 +232,49 @@ void JvmVulkanSceneManager::DestroyAll(chrome::renderer::RuntimeVulkanRenderer& 
     for (uint32_t h : handles) {
         DestroyModuleScene(h, vkRenderer);
     }
+    // Release process-global bitmap font GPU resources on full shutdown.
+    // SRC: ChromeEngine2.c:120052-120063 (FUN_10108050 ReleaseFontsTextures)
+    for (const auto& [fontId, res] : globalFontGpuResources_) {
+        if (res.vkMatBinding != 0u) {
+            vkRenderer.ReleaseMaterialBinding(res.vkMatBinding);
+        }
+        if (res.vkTexHandle != 0u) {
+            vkRenderer.ReleaseTexture(res.vkTexHandle);
+        }
+    }
+    globalFontGpuResources_.clear();
     materialCache_.clear();
+}
+
+void JvmVulkanSceneManager::SyncGlobalFontGpuResources(const chrome::jvm::RuntimeJniBridge& bridge,
+                                                       chrome::renderer::RuntimeVulkanRenderer& vkRenderer) {
+    // Reconcile process-global font GPU textures with RuntimeJniBridge::loadedFonts_.
+    // Frees Vulkan bindings/textures when ReleaseFont (refCount < 1), ReleaseFontTexture, or
+    // ReleaseFontsTextures cleared a font entry or its gpuMaterialBinding, while preserving all
+    // live font textures across DestroyModuleScene() transitions.
+    // SRC: ChromeEngine2.c:119943-120063 (FUN_10107f10/FUN_10107fd0/FUN_10108050),
+    //      120114-120118 (FUN_10108110 global CFontMgr DAT_10431a30 -> global CTextureMgr DAT_104bb0a0)
+    for (auto it = globalFontGpuResources_.begin(); it != globalFontGpuResources_.end();) {
+        const auto* font = bridge.FindLoadedFont(it->first);
+        const bool keep =
+            font != nullptr &&
+            font->loaded &&
+            font->gpuMaterialBinding != 0u &&
+            font->gpuMaterialBinding == it->second.vkMatBinding &&
+            font->resolvedDatPath == it->second.resolvedDatPath &&
+            vkRenderer.IsMaterialBindingValid(it->second.vkMatBinding);
+        if (!keep) {
+            if (it->second.vkMatBinding != 0u) {
+                vkRenderer.ReleaseMaterialBinding(it->second.vkMatBinding);
+            }
+            if (it->second.vkTexHandle != 0u) {
+                vkRenderer.ReleaseTexture(it->second.vkTexHandle);
+            }
+            it = globalFontGpuResources_.erase(it);
+        } else {
+            ++it;
+        }
+    }
 }
 
 uint32_t JvmVulkanSceneManager::UploadImageFileToVulkan(RuntimeModuleGpuScene& scene,
@@ -556,11 +606,20 @@ void JvmVulkanSceneManager::EnsureStaticSceneUploaded(RuntimeModuleGpuScene& sce
                 if (vkRenderer.CreateMaterialBinding(colorTex, detailTex, shadowTex, binding, err)) {
                     scene.ownedMaterialBindings.push_back(binding);
                 }
-                // Emit 16x16 terrain sectors with per-sector AABBs for frustum culling (RE-007 / QA-052)
-                // SRC: ChromeEngine2.c:187262-187272 (FUN_102030a0 sector frustum test)
+                // Emit 16x16 terrain sectors with GeoMipMap LOD metadata & per-sector AABBs (RE-007 / QA-052 / E11-03)
+                // SRC: ChromeEngine2.c:32042-32870 (CMipMapTerrainBlock), 35261-35470 (FUN_10031db0), 187262-187272 (FUN_102030a0)
+                scene.terrainSectors = terrainGeo.sectors;
+                std::memcpy(scene.terrainLodPatterns, terrainGeo.lod_patterns, sizeof(scene.terrainLodPatterns));
+                scene.terrainSectorsX = terrainGeo.sectors_x;
+                scene.terrainSectorsZ = terrainGeo.sectors_z;
+                scene.terrainStaticDrawIndices.clear();
                 if (!terrainGeo.sectors.empty()) {
+                    scene.terrainStaticDrawIndices.reserve(terrainGeo.sectors.size());
                     for (const auto& sec : terrainGeo.sectors) {
-                        if (sec.index_count == 0) continue;
+                        if (sec.index_count == 0) {
+                            scene.terrainStaticDrawIndices.push_back(SIZE_MAX);
+                            continue;
+                        }
                         chrome::renderer::VulkanDrawItem item{};
                         item.mesh_handle = meshH;
                         item.material_binding = binding;
@@ -569,9 +628,11 @@ void JvmVulkanSceneManager::EnsureStaticSceneUploaded(RuntimeModuleGpuScene& sce
                         item.use_lightmap = (shadowTex != 0);
                         item.first_index = sec.first_index;
                         item.index_count = sec.index_count;
+                        item.vertex_offset = sec.base_vertex;
                         item.has_custom_bounds = true;
                         std::memcpy(item.custom_aabb_min, sec.aabb_min, sizeof(item.custom_aabb_min));
                         std::memcpy(item.custom_aabb_max, sec.aabb_max, sizeof(item.custom_aabb_max));
+                        scene.terrainStaticDrawIndices.push_back(scene.staticDrawItems.size());
                         scene.staticDrawItems.push_back(item);
                     }
                 } else {
@@ -748,8 +809,10 @@ void JvmVulkanSceneManager::EnsureStaticSceneUploaded(RuntimeModuleGpuScene& sce
     }
 
     // 4. Static .map objects without JVM instances (FUN_1009f420)
-    // Non-lightmapped static meshes share GPU VB/IB by .3da path (CFile3DAMgr::LoadFile, FUN_1021c730)
-    // SRC: ChromeEngine2.c:289222-289310 (FUN_1021c730)
+    // E11-03: Large non-lightmapped static meshes (>= 600 cm, non-animated materials) are spatially batched
+    // into 60x60 m cells; small/lightmapped/animated meshes keep individual/shared GPU draws.
+    // SRC: ChromeEngine2.c:289222-289310 (FUN_1021c730), 20209-20246 (FUN_1001a8e0 r_dist_cull),
+    //      docs/re/E11-03-geometry-fx-physics-cpu-optimization.md §4.3.2
     struct StagedStaticDraw {
         chrome::renderer::VulkanDrawItem item;
         std::string materialName;
@@ -761,9 +824,117 @@ void JvmVulkanSceneManager::EnsureStaticSceneUploaded(RuntimeModuleGpuScene& sce
         std::string materialName;
         float objectLocalMaxExtent = 0.0f; // SRC: ChromeEngine2.c:20222-20228 (FUN_1001a8e0 whole-object extent)
     };
+    struct CachedCpuNoLmap3da {
+        std::vector<chrome::renderer::BuiltSubmesh> subs;
+        float objectLocalMaxExtent = 0.0f;
+    };
+    struct SpatialBatchChunk {
+        std::vector<chrome::renderer::GpuVertex3D> verts;
+        std::vector<uint32_t> indices;
+        float aabbMin[3] = {1e30f, 1e30f, 1e30f};
+        float aabbMax[3] = {-1e30f, -1e30f, -1e30f};
+        float maxObjExtent = 0.0f;
+    };
+    struct SpatialCellKey {
+        int32_t cx = 0;
+        int32_t cz = 0;
+        bool operator==(const SpatialCellKey& o) const { return cx == o.cx && cz == o.cz; }
+    };
+    struct SpatialCellKeyHash {
+        size_t operator()(const SpatialCellKey& k) const {
+            return (static_cast<size_t>(static_cast<uint32_t>(k.cx)) * 73856093u) ^
+                   (static_cast<size_t>(static_cast<uint32_t>(k.cz)) * 19349663u);
+        }
+    };
+    struct ResolvedMatEntry {
+        uint32_t binding = 0;
+        chrome::renderer::RuntimeMaterialDesc desc{};
+    };
+
     std::vector<StagedStaticDraw> stagedDraws;
     std::unordered_map<std::string, chrome::level::Runtime3daMesh> local3daCache;
     std::unordered_map<std::string, std::vector<SharedStaticNoLmapSub>> staticNoLmapGpuCache;
+    std::unordered_map<std::string, CachedCpuNoLmap3da> staticNoLmapCpuCache;
+    std::unordered_map<std::string, ResolvedMatEntry> noLmapMatResolveCache;
+
+    auto resolveNoLmapMat = [&](const std::string& matName) -> const ResolvedMatEntry& {
+        const std::string k = ToLowerAscii(matName);
+        if (auto it = noLmapMatResolveCache.find(k); it != noLmapMatResolveCache.end()) {
+            return it->second;
+        }
+        ResolvedMatEntry entry{};
+        entry.binding = ResolveOrUploadMaterialBinding(
+            scene, matName, 0u, dataDir, levelName, vkRenderer, entry.desc);
+        return noLmapMatResolveCache.emplace(k, std::move(entry)).first->second;
+    };
+
+    auto configureItemFromMatDesc = [&](chrome::renderer::VulkanDrawItem& item,
+                                        const chrome::renderer::RuntimeMaterialDesc& matDesc,
+                                        bool hasLmap,
+                                        uint32_t lmapTex,
+                                        bool skipTfactorRgbMul = false) {
+        // SRC: ChromeEngine2.c:293427-293544 (FUN_10225c20 s_NoLightmaps), 291864-292045 (auto-lightmap pass)
+        const bool useLmap = hasLmap && !matDesc.no_lightmaps && (lmapTex != 0u);
+        item.use_lightmap = useLmap;
+        item.light_type_mask = matDesc.light_type_mask;
+        item.use_detail = !matDesc.detail_tex.empty();
+        item.detail_additive = !matDesc.detail_tex.empty() && matDesc.detail_additive;
+        item.detail_op = matDesc.detail_op;
+        item.detail_mul_with_si = matDesc.detail_mul_with_si;
+        item.tmu0_uses_uv1 = matDesc.tmu0_uses_uv1;
+        item.detail_uses_uv0 = matDesc.detail_uses_uv0;
+        item.disable_hdr_additive_boost = matDesc.disable_hdr_additive_boost;
+        PopulateAnimatedMaterialBindings(
+            scene, matDesc.diffuse_anim_frames, matDesc.diffuse_anim_fps, matDesc.diffuse_repeat_wrap,
+            matDesc.detail_tex, matDesc.detail_repeat_wrap, matDesc.env_tex,
+            (!matDesc.no_lightmaps) ? lmapTex : 0u,
+            dataDir, levelName, vkRenderer, item);
+        item.has_tex_mod = matDesc.tex_mod.AnyActive();
+        item.tex_mod_on_detail = matDesc.tex_mod_on_detail;
+        item.tex_mod = matDesc.tex_mod;
+        item.has_detail_tex_mod = matDesc.detail_tex_mod.AnyActive();
+        item.detail_tex_mod = matDesc.detail_tex_mod;
+        item.tfactor_colorgen_rgb = matDesc.tfactor_colorgen_rgb;
+        // SRC: ChromeEngine2.c:322255-322265 (D3DRS_LIGHTING), 322368-322372 (SetMaterial only when Lighting() is set)
+        item.emissive_strength = (matDesc.has_emissive && matDesc.has_lighting)
+                                     ? std::max({matDesc.emissive_color[0], matDesc.emissive_color[1], matDesc.emissive_color[2]})
+                                     : 0.0f;
+        // SRC: ChromeEngine2.c:294222-294241 (SpecularColor/SpecularPow), Data/materials/Templates/SpecularMask.psh:14
+        item.specular_strength = (matDesc.has_specular && matDesc.has_lighting)
+                                     ? std::max({matDesc.specular_color[0], matDesc.specular_color[1], matDesc.specular_color[2]})
+                                     : 0.0f;
+        item.specular_power = matDesc.specular_power;
+        item.has_specular_mask = matDesc.has_specular_mask;
+        item.env_reflect_strength = (matDesc.detail_tex.empty() && !matDesc.env_tex.empty()) ? matDesc.ref_strength : 0.0f;
+        item.tmu0_env_texgen = matDesc.tmu0_env_texgen;
+        item.tmu0_planar_texgen = matDesc.tmu0_planar_texgen;
+        item.detail_planar_texgen = matDesc.detail_planar_texgen;
+        // SRC: ChromeEngine2.c:294243-294262 (TFactor), 295499-295600 (ColorOp/AlphaOp), 322346-322361 (FUN_10244ff0)
+        if (!skipTfactorRgbMul && (matDesc.uses_tfactor_color || matDesc.detail_op == chrome::renderer::DetailColorOp::PostLightmapMulAdd)) {
+            item.tint_rgba[0] *= matDesc.tfactor[0];
+            item.tint_rgba[1] *= matDesc.tfactor[1];
+            item.tint_rgba[2] *= matDesc.tfactor[2];
+        }
+        if (matDesc.uses_tfactor_alpha) {
+            item.tint_rgba[3] *= matDesc.tfactor[3];
+        }
+        item.unlit = matDesc.unlit && !useLmap;
+        item.cull_mode = matDesc.cull_mode;
+        item.alpha_op = matDesc.state.alpha_op;
+        item.alpha_ref = matDesc.state.alpha_ref;
+        item.blend_mode = matDesc.state.blend;
+        item.fog_mode = matDesc.state.fog;
+        item.sort_bucket = matDesc.state.bucket;
+        item.depth_test = matDesc.state.depth_test;
+        item.depth_write = matDesc.state.depth_write;
+        item.depth_bias = matDesc.state.depth_bias;
+    };
+
+    static constexpr float kSpatialBatchCellCm = 6000.0f; // 60 m x 60 m cells (E11-03 §4.3.2)
+    static constexpr size_t kMaxBatchVertsPerChunk = 65000u;
+    std::unordered_map<SpatialCellKey,
+                       std::unordered_map<std::string, std::vector<SpatialBatchChunk>>,
+                       SpatialCellKeyHash> largeStaticCellBatches;
 
     size_t uploadedStaticObjects = 0;
     for (const auto& mapObj : mod.levelMap->objects) {
@@ -805,25 +976,110 @@ void JvmVulkanSceneManager::EnsureStaticSceneUploaded(RuntimeModuleGpuScene& sce
             return std::max({sx, sy, sz, 1.0f});
         };
 
+        const float worldScale = computeMatrixMaxScale(mapObj.world_matrix);
+
         if (lmapPtr == nullptr) {
-            auto gpuIt = staticNoLmapGpuCache.find(meshKey);
-            if (gpuIt != staticNoLmapGpuCache.end()) {
-                const float worldScale = computeMatrixMaxScale(mapObj.world_matrix);
-                for (const auto& cachedSub : gpuIt->second) {
-                    StagedStaticDraw sd{};
-                    sd.item.mesh_handle = cachedSub.meshHandle;
-                    std::memcpy(sd.item.model, mapObj.world_matrix, sizeof(sd.item.model));
-                    sd.item.allow_dist_cull = true; // SRC: ChromeEngine2.c:20209-20246 (FUN_1001a8e0)
-                    sd.item.cull_object_max_extent = cachedSub.objectLocalMaxExtent * worldScale;
-                    sd.materialName = cachedSub.materialName;
-                    sd.hasLightmap = false;
-                    sd.lightmapBank = 0;
-                    stagedDraws.push_back(std::move(sd));
+            auto cpuIt = staticNoLmapCpuCache.find(meshKey);
+            if (cpuIt == staticNoLmapCpuCache.end()) {
+                auto meshIt = local3daCache.find(meshKey);
+                if (meshIt == local3daCache.end()) {
+                    std::filesystem::path p = gameDir / mapObj.mesh_name;
+                    if (!std::filesystem::exists(p)) p = dataDir / mapObj.mesh_name;
+                    if (!std::filesystem::exists(p)) continue;
+                    chrome::level::Runtime3daMesh m;
+                    std::string err;
+                    if (!chrome::level::Load3daFile(p, m, err)) continue;
+                    meshIt = local3daCache.emplace(meshKey, std::move(m)).first;
+                }
+                CachedCpuNoLmap3da cachedCpu{};
+                std::string err;
+                if (!chrome::renderer::Build3daSubmeshes(meshIt->second, nullptr, nullptr, cachedCpu.subs, err, true)) {
+                    continue;
+                }
+                float objMin[3] = {1e30f, 1e30f, 1e30f};
+                float objMax[3] = {-1e30f, -1e30f, -1e30f};
+                bool hasObjVerts = false;
+                for (const auto& sub : cachedCpu.subs) {
+                    for (const auto& v : sub.vertices) {
+                        objMin[0] = std::min(objMin[0], v.pos[0]);
+                        objMin[1] = std::min(objMin[1], v.pos[1]);
+                        objMin[2] = std::min(objMin[2], v.pos[2]);
+                        objMax[0] = std::max(objMax[0], v.pos[0]);
+                        objMax[1] = std::max(objMax[1], v.pos[1]);
+                        objMax[2] = std::max(objMax[2], v.pos[2]);
+                        hasObjVerts = true;
+                    }
+                }
+                cachedCpu.objectLocalMaxExtent = hasObjVerts
+                    ? std::max({objMax[0] - objMin[0], objMax[1] - objMin[1], objMax[2] - objMin[2]})
+                    : 0.0f;
+                cpuIt = staticNoLmapCpuCache.emplace(meshKey, std::move(cachedCpu)).first;
+            }
+
+            const float objWorldMaxExtent = cpuIt->second.objectLocalMaxExtent * worldScale;
+            // Batch large (>= 600 cm) non-lightmapped static meshes with static materials into 60x60 m cells
+            // SRC: docs/re/E11-03-geometry-fx-physics-cpu-optimization.md §4.3.2
+            bool canBatchWholeObj = (objWorldMaxExtent >= 600.0f && !cpuIt->second.subs.empty());
+            if (canBatchWholeObj) {
+                for (const auto& sub : cpuIt->second.subs) {
+                    const auto& rm = resolveNoLmapMat(sub.material_name);
+                    if (rm.desc.tex_mod.AnyActive() || rm.desc.detail_tex_mod.AnyActive() ||
+                        rm.desc.diffuse_anim_frames.size() > 1u ||
+                        rm.desc.tfactor_colorgen_rgb.func != chrome::renderer::TexModWaveFunc::None ||
+                        sub.vertices.size() >= kMaxBatchVertsPerChunk) {
+                        canBatchWholeObj = false;
+                        break;
+                    }
+                }
+            }
+            if (canBatchWholeObj) {
+                const SpatialCellKey ck{
+                    static_cast<int32_t>(std::floor(mapObj.world_matrix[12] / kSpatialBatchCellCm)),
+                    static_cast<int32_t>(std::floor(mapObj.world_matrix[14] / kSpatialBatchCellCm))
+                };
+                auto& matMap = largeStaticCellBatches[ck];
+                for (const auto& sub : cpuIt->second.subs) {
+                    auto& chunks = matMap[ToLowerAscii(sub.material_name)];
+                    if (chunks.empty() || chunks.back().verts.size() + sub.vertices.size() > kMaxBatchVertsPerChunk) {
+                        chunks.emplace_back();
+                    }
+                    auto& ch = chunks.back();
+                    ch.maxObjExtent = std::max(ch.maxObjExtent, objWorldMaxExtent);
+                    chrome::renderer::AppendTransformedVerticesForBatch(
+                        sub.vertices, sub.indices, mapObj.world_matrix,
+                        false, 1.0f, ch.verts, ch.indices, ch.aabbMin, ch.aabbMax);
                 }
                 continue;
             }
+
+            // Small (< 600 cm) or animated-material non-lightmapped static object: shared GPU mesh per .3da
+            auto gpuIt = staticNoLmapGpuCache.find(meshKey);
+            if (gpuIt == staticNoLmapGpuCache.end()) {
+                std::vector<SharedStaticNoLmapSub> newCachedSubs;
+                std::string err;
+                for (const auto& sub : cpuIt->second.subs) {
+                    uint32_t meshH = 0;
+                    if (!vkRenderer.UploadMesh(sub.vertices, sub.indices, meshH, err)) continue;
+                    scene.ownedGpuMeshes.push_back(meshH);
+                    newCachedSubs.push_back({meshH, sub.material_name, cpuIt->second.objectLocalMaxExtent});
+                }
+                gpuIt = staticNoLmapGpuCache.emplace(meshKey, std::move(newCachedSubs)).first;
+            }
+            for (const auto& cachedSub : gpuIt->second) {
+                StagedStaticDraw sd{};
+                sd.item.mesh_handle = cachedSub.meshHandle;
+                std::memcpy(sd.item.model, mapObj.world_matrix, sizeof(sd.item.model));
+                sd.item.allow_dist_cull = true; // SRC: ChromeEngine2.c:20209-20246 (FUN_1001a8e0)
+                sd.item.cull_object_max_extent = objWorldMaxExtent;
+                sd.materialName = cachedSub.materialName;
+                sd.hasLightmap = false;
+                sd.lightmapBank = 0;
+                stagedDraws.push_back(std::move(sd));
+            }
+            continue;
         }
 
+        // Lightmapped static object (unique UV_lmap per object_id)
         auto meshIt = local3daCache.find(meshKey);
         if (meshIt == local3daCache.end()) {
             std::filesystem::path p = gameDir / mapObj.mesh_name;
@@ -837,12 +1093,10 @@ void JvmVulkanSceneManager::EnsureStaticSceneUploaded(RuntimeModuleGpuScene& sce
 
         std::vector<chrome::renderer::BuiltSubmesh> subs;
         std::string err;
-        if (!chrome::renderer::Build3daSubmeshes(meshIt->second, lmapPtr, lmapPtr ? &lmapAtlas : nullptr, subs, err, true)) {
+        if (!chrome::renderer::Build3daSubmeshes(meshIt->second, lmapPtr, &lmapAtlas, subs, err, true)) {
             continue;
         }
 
-        // Compute whole-object local AABB max extent across all submeshes (FUN_1001a8e0 -> FUN_10058e50)
-        // SRC: ChromeEngine2.c:20222-20228 (FUN_1001a8e0 r_dist_cull uses whole CMeshObject AABB)
         float objMin[3] = {1e30f, 1e30f, 1e30f};
         float objMax[3] = {-1e30f, -1e30f, -1e30f};
         bool hasObjVerts = false;
@@ -860,17 +1114,11 @@ void JvmVulkanSceneManager::EnsureStaticSceneUploaded(RuntimeModuleGpuScene& sce
         const float objLocalMaxExtent = hasObjVerts
             ? std::max({objMax[0] - objMin[0], objMax[1] - objMin[1], objMax[2] - objMin[2]})
             : 0.0f;
-        const float worldScale = computeMatrixMaxScale(mapObj.world_matrix);
 
-        std::vector<SharedStaticNoLmapSub> newCachedSubs;
         for (const auto& sub : subs) {
             uint32_t meshH = 0;
             if (!vkRenderer.UploadMesh(sub.vertices, sub.indices, meshH, err)) continue;
             scene.ownedGpuMeshes.push_back(meshH);
-
-            if (lmapPtr == nullptr) {
-                newCachedSubs.push_back({meshH, sub.material_name, objLocalMaxExtent});
-            }
 
             StagedStaticDraw sd{};
             sd.item.mesh_handle = meshH;
@@ -882,29 +1130,66 @@ void JvmVulkanSceneManager::EnsureStaticSceneUploaded(RuntimeModuleGpuScene& sce
             sd.lightmapBank = sub.lightmap_bank_index;
             stagedDraws.push_back(std::move(sd));
         }
-        if (lmapPtr == nullptr) {
-            staticNoLmapGpuCache.emplace(meshKey, std::move(newCachedSubs));
+    }
+
+    // Flush spatially batched large static meshes (60x60 m cells) into scene.staticDrawItems
+    for (auto& [cellKey, matMap] : largeStaticCellBatches) {
+        (void)cellKey;
+        for (auto& [matLower, chunks] : matMap) {
+            const auto& rm = resolveNoLmapMat(matLower);
+            for (const auto& ch : chunks) {
+                if (ch.verts.empty() || ch.indices.empty()) continue;
+                uint32_t meshH = 0;
+                std::string err;
+                if (!vkRenderer.UploadMesh(ch.verts, ch.indices, meshH, err)) continue;
+                scene.ownedGpuMeshes.push_back(meshH);
+
+                chrome::renderer::VulkanDrawItem di{};
+                di.mesh_handle = meshH;
+                di.material_binding = rm.binding;
+                di.allow_dist_cull = true;
+                di.cull_object_max_extent = ch.maxObjExtent;
+                di.has_custom_bounds = true;
+                std::memcpy(di.custom_aabb_min, ch.aabbMin, sizeof(di.custom_aabb_min));
+                std::memcpy(di.custom_aabb_max, ch.aabbMax, sizeof(di.custom_aabb_max));
+                configureItemFromMatDesc(di, rm.desc, false, 0u, false);
+                scene.staticDrawItems.push_back(di);
+                for (size_t pi = 0; pi < rm.desc.extra_passes.size(); ++pi) {
+                    const auto& ep = rm.desc.extra_passes[pi];
+                    if (!ep.has_visible_output) continue;
+                    const uint32_t epBind = UploadMaterialPassBinding(
+                        scene, ep, 0u, dataDir, levelName, vkRenderer);
+                    if (epBind == 0u) continue;
+                    chrome::renderer::VulkanDrawItem epItem = di;
+                    ApplyExtraMaterialPassToDrawItem(
+                        ep, epBind, false, 0u, static_cast<uint8_t>(pi + 1u), epItem);
+                    scene.staticDrawItems.push_back(epItem);
+                }
+            }
         }
     }
 
     // 4b. Static vegetation trees from 0x0008->0x000C (CTrees::LoadChunk / CTrees::LoadTreeType)
-    // SRC: ChromeEngine2.c:49315-49405 (CTrees::LoadChunk), 45240-45283 (FUN_10044700: kind==2 grass, kind!=2 .3da mesh)
-    size_t uploadedTrees = 0;
-    for (const auto& treeInst : mod.levelMap->trees) {
-        if (treeInst.tree_type_index >= mod.levelMap->tree_types.size()) {
-            continue;
-        }
+    // E11-03: Spatial Cell Batching (60x60 m cells) + .3da LOD1/LOD2 + exact per-tree param_64 via uv1.x bit-9 diffuse!
+    // SRC: ChromeEngine2.c:49315-49405 (CTrees::LoadChunk), 45178-45180 (visFar/lodFactor), 46450-46767 (CTrees spatial grid/LOD),
+    //      26340-26380 (CMesh::CreateTree _0.._2), 49495 (param_64), Data/Materials/Templates/_Grass.mtt:23-24,
+    //      scripts/build_shaders_spv.py:717-725
+    struct TreeTypeLodCpu {
+        uint32_t lodCount = 1u;
+        float radius = 500.0f;
+        std::vector<chrome::renderer::BuiltSubmesh> lodSubs[3];
+    };
+    std::unordered_map<std::string, TreeTypeLodCpu> treeTypeCpuCache;
+    std::unordered_map<SpatialCellKey, std::vector<size_t>, SpatialCellKeyHash> treeIndicesByCell;
+
+    for (size_t ti = 0; ti < mod.levelMap->trees.size(); ++ti) {
+        const auto& treeInst = mod.levelMap->trees[ti];
+        if (treeInst.tree_type_index >= mod.levelMap->tree_types.size()) continue;
         const auto& tt = mod.levelMap->tree_types[treeInst.tree_type_index];
-        if (tt.kind == 2 || tt.path.empty()) {
-            continue;
-        }
-        if (pumpEventsCallback_ && (++uploadedTrees % 64u) == 0u) {
-            pumpEventsCallback_();
-        }
+        if (tt.kind == 2 || tt.path.empty()) continue;
 
         const std::string treeKey = ToLowerAscii(tt.path);
-        auto gpuIt = staticNoLmapGpuCache.find(treeKey);
-        if (gpuIt == staticNoLmapGpuCache.end()) {
+        if (treeTypeCpuCache.find(treeKey) == treeTypeCpuCache.end()) {
             auto meshIt = local3daCache.find(treeKey);
             if (meshIt == local3daCache.end()) {
                 std::filesystem::path p = gameDir / tt.path;
@@ -915,36 +1200,172 @@ void JvmVulkanSceneManager::EnsureStaticSceneUploaded(RuntimeModuleGpuScene& sce
                 if (!chrome::level::Load3daFile(p, m, err)) continue;
                 meshIt = local3daCache.emplace(treeKey, std::move(m)).first;
             }
-            std::vector<chrome::renderer::BuiltSubmesh> subs;
+            TreeTypeLodCpu cpu{};
+            cpu.lodCount = std::min<uint32_t>(3u, chrome::renderer::Count3daLodLevels(meshIt->second));
             std::string err;
-            if (!chrome::renderer::Build3daSubmeshes(meshIt->second, nullptr, nullptr, subs, err, true)) {
-                continue;
+            for (uint32_t l = 0u; l < cpu.lodCount; ++l) {
+                chrome::renderer::Build3daSubmeshes(
+                    meshIt->second, nullptr, nullptr, cpu.lodSubs[l], err, true, static_cast<int32_t>(l));
             }
-            std::vector<SharedStaticNoLmapSub> newCachedSubs;
-            for (const auto& sub : subs) {
-                uint32_t meshH = 0;
-                if (!vkRenderer.UploadMesh(sub.vertices, sub.indices, meshH, err)) continue;
-                scene.ownedGpuMeshes.push_back(meshH);
-                newCachedSubs.push_back({meshH, sub.material_name});
+            float bMin[3] = {1e30f, 1e30f, 1e30f};
+            float bMax[3] = {-1e30f, -1e30f, -1e30f};
+            bool anyV = false;
+            for (const auto& sub : cpu.lodSubs[0]) {
+                for (const auto& v : sub.vertices) {
+                    for (int ax = 0; ax < 3; ++ax) {
+                        bMin[ax] = std::min(bMin[ax], v.pos[ax]);
+                        bMax[ax] = std::max(bMax[ax], v.pos[ax]);
+                    }
+                    anyV = true;
+                }
             }
-            gpuIt = staticNoLmapGpuCache.emplace(treeKey, std::move(newCachedSubs)).first;
+            if (anyV) {
+                const float hx = 0.5f * (bMax[0] - bMin[0]);
+                const float hy = 0.5f * (bMax[1] - bMin[1]);
+                const float hz = 0.5f * (bMax[2] - bMin[2]);
+                cpu.radius = std::max(100.0f, std::sqrt(hx * hx + hy * hy + hz * hz));
+            }
+            treeTypeCpuCache.emplace(treeKey, std::move(cpu));
         }
 
-        for (const auto& cachedSub : gpuIt->second) {
-            StagedStaticDraw sd{};
-            sd.item.mesh_handle = cachedSub.meshHandle;
-            std::memcpy(sd.item.model, treeInst.world_matrix, sizeof(sd.item.model));
-            sd.item.is_tree = true; // SRC: ChromeEngine2.c:46314 (FUN_10046250 CTrees visFar clip)
-            // Per-tree baked terrain shadow/light brightness (DiskTreeInstance::param_64 at +0x48 / CTreeInstance+0x64)
-            // SRC: ChromeEngine2.c:49495, 49510 (FUN_1004bc50), Data/Materials/Templates/TreeInst.vsh:28, TreeInstLit.vsh:35
-            const float treeShade = (treeInst.param_64 > 0.0f && treeInst.param_64 <= 1.0f) ? treeInst.param_64 : 1.0f;
-            sd.item.tint_rgba[0] = treeShade;
-            sd.item.tint_rgba[1] = treeShade;
-            sd.item.tint_rgba[2] = treeShade;
-            sd.materialName = cachedSub.materialName;
-            sd.hasLightmap = false;
-            sd.lightmapBank = 0;
-            stagedDraws.push_back(std::move(sd));
+        const SpatialCellKey ck{
+            static_cast<int32_t>(std::floor(treeInst.world_matrix[12] / kSpatialBatchCellCm)),
+            static_cast<int32_t>(std::floor(treeInst.world_matrix[14] / kSpatialBatchCellCm))
+        };
+        treeIndicesByCell[ck].push_back(ti);
+    }
+
+    scene.batchedTreeCells.clear();
+    scene.batchedTreeCells.reserve(treeIndicesByCell.size());
+    size_t processedTreeCells = 0;
+    for (const auto& [ck, treeIdxList] : treeIndicesByCell) {
+        (void)ck;
+        if (pumpEventsCallback_ && (++processedTreeCells % 8u) == 0u) {
+            pumpEventsCallback_();
+        }
+        RuntimeModuleGpuScene::StaticTreeBatchCell cell{};
+        cell.aabbMin[0] = cell.aabbMin[1] = cell.aabbMin[2] = 1e30f;
+        cell.aabbMax[0] = cell.aabbMax[1] = cell.aabbMax[2] = -1e30f;
+        cell.lodFactor = 0.3f; // SRC: ChromeEngine2.c:45180 (CTrees+0x20e0)
+        float sumRadius = 0.0f;
+        uint32_t countRadius = 0u;
+        uint32_t cellMaxLod = 1u;
+
+        for (size_t ti : treeIdxList) {
+            const auto& treeInst = mod.levelMap->trees[ti];
+            const auto& tt = mod.levelMap->tree_types[treeInst.tree_type_index];
+            auto it = treeTypeCpuCache.find(ToLowerAscii(tt.path));
+            if (it == treeTypeCpuCache.end()) continue;
+            cellMaxLod = std::max(cellMaxLod, it->second.lodCount);
+            sumRadius += it->second.radius;
+            ++countRadius;
+        }
+        cell.lodCount = std::clamp(cellMaxLod, 1u, 3u);
+        cell.avgTreeRadius = (countRadius > 0u) ? (sumRadius / static_cast<float>(countRadius)) : 500.0f;
+
+        for (uint32_t lod = 0u; lod < cell.lodCount; ++lod) {
+            struct TreeBucket {
+                std::string matLower;
+                bool useVertexDiffuseUv1 = true;
+                float quantizedShade = 1.0f;
+                std::vector<SpatialBatchChunk> chunks;
+            };
+            std::unordered_map<std::string, TreeBucket> buckets;
+
+            for (size_t ti : treeIdxList) {
+                const auto& treeInst = mod.levelMap->trees[ti];
+                const auto& tt = mod.levelMap->tree_types[treeInst.tree_type_index];
+                auto it = treeTypeCpuCache.find(ToLowerAscii(tt.path));
+                if (it == treeTypeCpuCache.end()) continue;
+                const uint32_t useLod = std::min(lod, it->second.lodCount - 1u);
+                const auto& subs = it->second.lodSubs[useLod];
+                // Per-tree baked terrain shadow/light brightness (DiskTreeInstance::param_64 at +0x48 / CTreeInstance+0x64)
+                // SRC: ChromeEngine2.c:49495, 49510 (FUN_1004bc50), Data/Materials/Templates/TreeInst.vsh:28
+                const float treeShade = (treeInst.param_64 > 0.0f && treeInst.param_64 <= 1.0f) ? treeInst.param_64 : 1.0f;
+
+                for (const auto& sub : subs) {
+                    if (sub.vertices.empty() || sub.indices.empty()) continue;
+                    const std::string matLower = ToLowerAscii(sub.material_name);
+                    const auto& rm = resolveNoLmapMat(matLower);
+                    // Bit-9 per-vertex diffuse uv1.x preserves exact per-tree param_64 whenever uv1 is unused by material
+                    // SRC: Data/Materials/Templates/_Grass.mtt:23-24, scripts/build_shaders_spv.py:717-725
+                    const bool canUseUv1Diffuse =
+                        rm.desc.detail_tex.empty() && !rm.desc.tmu0_uses_uv1 &&
+                        !rm.desc.tex_mod_on_detail && !rm.desc.detail_tex_mod.AnyActive();
+                    const int shadeBin = canUseUv1Diffuse ? -1 : std::clamp(static_cast<int>(std::lround(treeShade * 16.0f)), 1, 16);
+                    const std::string bucketKey = canUseUv1Diffuse
+                        ? matLower
+                        : (matLower + "#" + std::to_string(shadeBin));
+
+                    auto& bucket = buckets[bucketKey];
+                    if (bucket.matLower.empty()) {
+                        bucket.matLower = matLower;
+                        bucket.useVertexDiffuseUv1 = canUseUv1Diffuse;
+                        bucket.quantizedShade = canUseUv1Diffuse ? 1.0f : (static_cast<float>(shadeBin) / 16.0f);
+                    }
+                    if (bucket.chunks.empty() ||
+                        bucket.chunks.back().verts.size() + sub.vertices.size() > kMaxBatchVertsPerChunk) {
+                        bucket.chunks.emplace_back();
+                    }
+                    auto& ch = bucket.chunks.back();
+                    chrome::renderer::AppendTransformedVerticesForBatch(
+                        sub.vertices, sub.indices, treeInst.world_matrix,
+                        canUseUv1Diffuse, treeShade, ch.verts, ch.indices, ch.aabbMin, ch.aabbMax);
+                }
+            }
+
+            for (auto& [bk, bucket] : buckets) {
+                (void)bk;
+                const auto& rm = resolveNoLmapMat(bucket.matLower);
+                for (const auto& ch : bucket.chunks) {
+                    if (ch.verts.empty() || ch.indices.empty()) continue;
+                    uint32_t meshH = 0;
+                    std::string err;
+                    if (!vkRenderer.UploadMesh(ch.verts, ch.indices, meshH, err)) continue;
+                    scene.ownedGpuMeshes.push_back(meshH);
+
+                    if (lod == 0u) {
+                        for (int ax = 0; ax < 3; ++ax) {
+                            cell.aabbMin[ax] = std::min(cell.aabbMin[ax], ch.aabbMin[ax]);
+                            cell.aabbMax[ax] = std::max(cell.aabbMax[ax], ch.aabbMax[ax]);
+                        }
+                    }
+
+                    chrome::renderer::VulkanDrawItem di{};
+                    di.mesh_handle = meshH;
+                    di.material_binding = rm.binding;
+                    di.is_tree = true; // SRC: ChromeEngine2.c:46314 (FUN_10046250 CTrees visFar clip)
+                    di.use_vertex_diffuse_uv1 = bucket.useVertexDiffuseUv1;
+                    di.has_custom_bounds = true;
+                    std::memcpy(di.custom_aabb_min, ch.aabbMin, sizeof(di.custom_aabb_min));
+                    std::memcpy(di.custom_aabb_max, ch.aabbMax, sizeof(di.custom_aabb_max));
+                    if (!bucket.useVertexDiffuseUv1) {
+                        di.tint_rgba[0] = bucket.quantizedShade;
+                        di.tint_rgba[1] = bucket.quantizedShade;
+                        di.tint_rgba[2] = bucket.quantizedShade;
+                    }
+                    configureItemFromMatDesc(di, rm.desc, false, 0u, false);
+                    cell.lodItems[lod].push_back(di);
+                    for (size_t pi = 0; pi < rm.desc.extra_passes.size(); ++pi) {
+                        const auto& ep = rm.desc.extra_passes[pi];
+                        if (!ep.has_visible_output) continue;
+                        const uint32_t epBind = UploadMaterialPassBinding(
+                            scene, ep, 0u, dataDir, levelName, vkRenderer);
+                        if (epBind == 0u) continue;
+                        chrome::renderer::VulkanDrawItem epItem = di;
+                        ApplyExtraMaterialPassToDrawItem(
+                            ep, epBind, false, 0u, static_cast<uint8_t>(pi + 1u), epItem);
+                        cell.lodItems[lod].push_back(epItem);
+                    }
+                }
+            }
+        }
+
+        if (!cell.lodItems[0].empty()) {
+            for (int ax = 0; ax < 3; ++ax) {
+                cell.center[ax] = 0.5f * (cell.aabbMin[ax] + cell.aabbMax[ax]);
+            }
+            scene.batchedTreeCells.push_back(std::move(cell));
         }
     }
     scene.uploadedTreeCount = mod.levelMap->trees.size();
@@ -962,7 +1383,7 @@ void JvmVulkanSceneManager::EnsureStaticSceneUploaded(RuntimeModuleGpuScene& sce
         }
     }
 
-    // Finalize material bindings for staged static draws
+    // Finalize material bindings for staged static draws (lightmapped, small <600 cm, or animated materials)
     for (auto& sd : stagedDraws) {
         uint32_t lmapTex = (sd.hasLightmap && sd.lightmapBank < lmapBankTexHandles.size())
                                ? lmapBankTexHandles[sd.lightmapBank]
@@ -970,62 +1391,7 @@ void JvmVulkanSceneManager::EnsureStaticSceneUploaded(RuntimeModuleGpuScene& sce
         chrome::renderer::RuntimeMaterialDesc matDesc{};
         sd.item.material_binding = ResolveOrUploadMaterialBinding(
             scene, sd.materialName, lmapTex, dataDir, levelName, vkRenderer, matDesc);
-        // SRC: ChromeEngine2.c:293427-293544 (FUN_10225c20 s_NoLightmaps), 291864-292045 (CMaterialMgr::LoadMaterial auto-lightmap pass)
-        const bool useLmap = sd.hasLightmap && !matDesc.no_lightmaps && (lmapTex != 0);
-        sd.item.use_lightmap = useLmap;
-        sd.item.light_type_mask = matDesc.light_type_mask;
-        sd.item.use_detail = !matDesc.detail_tex.empty();
-        sd.item.detail_additive = !matDesc.detail_tex.empty() && matDesc.detail_additive;
-        sd.item.detail_op = matDesc.detail_op;
-        sd.item.detail_mul_with_si = matDesc.detail_mul_with_si;
-        sd.item.tmu0_uses_uv1 = matDesc.tmu0_uses_uv1;
-        sd.item.detail_uses_uv0 = matDesc.detail_uses_uv0;
-        sd.item.disable_hdr_additive_boost = matDesc.disable_hdr_additive_boost;
-        PopulateAnimatedMaterialBindings(
-            scene, matDesc.diffuse_anim_frames, matDesc.diffuse_anim_fps, matDesc.diffuse_repeat_wrap,
-            matDesc.detail_tex, matDesc.detail_repeat_wrap, matDesc.env_tex,
-            (!matDesc.no_lightmaps) ? lmapTex : 0u,
-            dataDir, levelName, vkRenderer, sd.item);
-        sd.item.has_tex_mod = matDesc.tex_mod.AnyActive();
-        sd.item.tex_mod_on_detail = matDesc.tex_mod_on_detail;
-        sd.item.tex_mod = matDesc.tex_mod;
-        sd.item.has_detail_tex_mod = matDesc.detail_tex_mod.AnyActive();
-        sd.item.detail_tex_mod = matDesc.detail_tex_mod;
-        sd.item.tfactor_colorgen_rgb = matDesc.tfactor_colorgen_rgb;
-        // SRC: ChromeEngine2.c:322255-322265 (D3DRS_LIGHTING), 322368-322372 (SetMaterial only when Lighting() is set)
-        sd.item.emissive_strength = (matDesc.has_emissive && matDesc.has_lighting)
-                                        ? std::max({matDesc.emissive_color[0], matDesc.emissive_color[1], matDesc.emissive_color[2]})
-                                        : 0.0f;
-        // SRC: ChromeEngine2.c:294222-294241 (SpecularColor/SpecularPow), Data/materials/Templates/SpecularMask.psh:14
-        sd.item.specular_strength = (matDesc.has_specular && matDesc.has_lighting)
-                                        ? std::max({matDesc.specular_color[0], matDesc.specular_color[1], matDesc.specular_color[2]})
-                                        : 0.0f;
-        sd.item.specular_power = matDesc.specular_power;
-        sd.item.has_specular_mask = matDesc.has_specular_mask;
-        sd.item.env_reflect_strength = (matDesc.detail_tex.empty() && !matDesc.env_tex.empty()) ? matDesc.ref_strength : 0.0f;
-        sd.item.tmu0_env_texgen = matDesc.tmu0_env_texgen;
-        sd.item.tmu0_planar_texgen = matDesc.tmu0_planar_texgen;
-        sd.item.detail_planar_texgen = matDesc.detail_planar_texgen;
-        // SRC: ChromeEngine2.c:294243-294262 (TFactor), 295499-295600 (ColorOp/AlphaOp), 322346-322361 (FUN_10244ff0)
-        if (matDesc.uses_tfactor_color || matDesc.detail_op == chrome::renderer::DetailColorOp::PostLightmapMulAdd) {
-            sd.item.tint_rgba[0] *= matDesc.tfactor[0];
-            sd.item.tint_rgba[1] *= matDesc.tfactor[1];
-            sd.item.tint_rgba[2] *= matDesc.tfactor[2];
-        }
-        if (matDesc.uses_tfactor_alpha) {
-            sd.item.tint_rgba[3] *= matDesc.tfactor[3];
-        }
-        // Auto-lightmap pass (CMaterialMgr::LoadMaterial:291864-292045) modulates texture by lightmap instead of rendering unlit
-        sd.item.unlit = matDesc.unlit && !useLmap;
-        sd.item.cull_mode = matDesc.cull_mode;
-        sd.item.alpha_op = matDesc.state.alpha_op;
-        sd.item.alpha_ref = matDesc.state.alpha_ref;
-        sd.item.blend_mode = matDesc.state.blend;
-        sd.item.fog_mode = matDesc.state.fog;
-        sd.item.sort_bucket = matDesc.state.bucket;
-        sd.item.depth_test = matDesc.state.depth_test;
-        sd.item.depth_write = matDesc.state.depth_write;
-        sd.item.depth_bias = matDesc.state.depth_bias;
+        configureItemFromMatDesc(sd.item, matDesc, sd.hasLightmap, lmapTex, false);
         scene.staticDrawItems.push_back(sd.item);
         for (size_t pi = 0; pi < matDesc.extra_passes.size(); ++pi) {
             const auto& ep = matDesc.extra_passes[pi];
@@ -1050,7 +1416,8 @@ void JvmVulkanSceneManager::SyncDynamicMeshes(RuntimeModuleGpuScene& scene,
                                               const chrome::jvm::RuntimeCamera* cam,
                                               uint32_t viewportW,
                                               uint32_t viewportH,
-                                              bool dynamicShadowsActive) {
+                                              bool dynamicShadowsActive,
+                                              bool stampVisibilityFrame) {
     // SRC: RE-027 / RE-028 (dynamic RuntimeMeshObject instances from JVM)
     // Non-skinned submeshes share GPU buffers per meshAssetId (CFile3DAMgr::LoadFile)
     // SRC: ChromeEngine2.c:289222-289310 (FUN_1021c730)
@@ -1110,7 +1477,9 @@ void JvmVulkanSceneManager::SyncDynamicMeshes(RuntimeModuleGpuScene& scene,
         }
     }
 
-    for (uint32_t objH : mod.controlObjectIds) {
+    // E11-03B: Iterate compact dynamicMeshObjectIds instead of scanning ~1990 controlObjectIds per frame
+    // SRC: docs/re/E11-03B-combat-cpu-fx-ode-skinning.md §5.3
+    for (uint32_t objH : mod.dynamicMeshObjectIds) {
         auto* mo = bridge.FindMeshObject(objH);
         // SRC: ChromeEngine2.c:20452-20469 (FUN_1001abe0), 55321-55333 (FUN_10058c70), 81415-81436 (FUN_100a4db0)
         if (!mo || mo->deletedInEngine || !mo->renderingEnabled ||
@@ -1650,6 +2019,7 @@ void JvmVulkanSceneManager::SyncDynamicMeshes(RuntimeModuleGpuScene& scene,
         //      20193-20246 (FUN_1001a8e0 -> FUN_10039af0 frustum + r_dist_cull, bit 0x400000 skip),
         //      63326-63335 (FUN_100807c0 objectsVisRangeFade), 285041-285075 (FUN_10217240)
         const bool allowDistCull = mo->meshCullSizeEnable && ((mo->flags & 0x00400000u) == 0u);
+        bool culledByCameraFrustum = false;
         if (hasCamCull && !alwaysOnTop) {
             float worldCenter[3] = {mo->worldPos[0], mo->worldPos[1], mo->worldPos[2]};
             float worldHalf[3] = {0.0f, 0.0f, 0.0f};
@@ -1675,16 +2045,24 @@ void JvmVulkanSceneManager::SyncDynamicMeshes(RuntimeModuleGpuScene& scene,
                 cam->pos, camLook, camRight, camUp,
                 effectiveFar, camProj00, camInvProj00, camInvF,
                 camHorizRadiusScale, camVertRadiusScale,
-                allowDistCull, meshCullSizePx, dynamicShadowsActive);
+                allowDistCull, meshCullSizePx, dynamicShadowsActive,
+                &culledByCameraFrustum);
             if (culled) {
                 continue;
             }
         }
+        // Stamp CControlObject+0x280 (lastVisibleFrameId) ONLY when visible in main camera frustum
+        // (shadow-only casters behind camera stay unstamped so FUN_10058c50 skips their FX traces).
+        // SRC: ChromeEngine2.c:55199, 55313-55317 (FUN_10058c50), 190101, 192500
+        if (stampVisibilityFrame && !culledByCameraFrustum) {
+            mo->lastVisibleFrameId = mod.currentRenderFrameId;
+        }
 
-        // Unified per-frame element world matrix evaluation for skinned & rigid submeshes
+        // Unified per-frame element world matrix evaluation for skinned & rigid submeshes (reused scratch buffers, E11-03 §4.3.3)
         // SRC: ChromeEngine2.c:31098-31126 (FUN_1002a420), 31245-31268 (FUN_1002a6b0), 225442 (FUN_101b9cf0),
         //      Original/ChromeEngine2.dll:0x1007E4CC (EFlags._NO_ANIMATION_REFRESH 0x0002), RE-015 / RE-017
-        std::vector<std::array<float, 16>> evaluatedWorldMats;
+        auto& evaluatedWorldMats = scratchEvaluatedWorldMats_;
+        evaluatedWorldMats.clear();
         bool evaluatedWorldMatsValid = false;
         const bool useDirectMoviePose =
             mo->hasMovieElementWorldMats && (mo->flags & 0x0002u) != 0u;
@@ -1721,7 +2099,8 @@ void JvmVulkanSceneManager::SyncDynamicMeshes(RuntimeModuleGpuScene& scene,
                 }
                 evaluatedWorldMatsValid = (evaluatedWorldMats.size() == baseMesh->elements.size());
 
-                std::vector<std::array<float, 16>> skinPalette(baseMesh->elements.size());
+                auto& skinPalette = scratchSkinPalette_;
+                skinPalette.resize(baseMesh->elements.size());
                 for (size_t bi = 0; bi < baseMesh->elements.size(); ++bi) {
                     const auto& baseEl = baseMesh->elements[bi];
                     if (bi < evaluatedWorldMats.size()) {
@@ -1778,7 +2157,8 @@ void JvmVulkanSceneManager::SyncDynamicMeshes(RuntimeModuleGpuScene& scene,
                     float invObjWorld[16]{};
                     if (invertAffineColMajor(objWorldMat, invObjWorld)) {
                         const chrome::level::Runtime3daMesh* refMesh = resolveSeqMesh(mo->anim.activeSeqId);
-                        std::vector<std::array<float, 16>> refObjMats;
+                        auto& refObjMats = scratchRefObjMats_;
+                        refObjMats.clear();
                         chrome::level::EvaluateElementMatrices(*refMesh, mo->anim.currentFrame, refObjMats);
                         std::unordered_map<std::string, size_t> refByName;
                         if (refMesh != baseMesh) {
@@ -1795,8 +2175,10 @@ void JvmVulkanSceneManager::SyncDynamicMeshes(RuntimeModuleGpuScene& scene,
                             return {1, 0, 0, 0,  0, 1, 0, 0,  0, 0, 1, 0,  0, 0, 0, 1};
                         };
 
-                        std::vector<std::array<float, 16>> finalObjMats(baseMesh->elements.size());
-                        std::vector<uint8_t> driven(baseMesh->elements.size(), 0u);
+                        auto& finalObjMats = scratchFinalObjMats_;
+                        finalObjMats.resize(baseMesh->elements.size());
+                        auto& driven = scratchDrivenBones_;
+                        driven.assign(baseMesh->elements.size(), 0u);
                         for (size_t bi = 0; bi < baseMesh->elements.size(); ++bi) {
                             const auto& baseEl = baseMesh->elements[bi];
                             const auto ovIt = mo->elementWorldOverrides.find(static_cast<int32_t>(bi));
@@ -1833,10 +2215,9 @@ void JvmVulkanSceneManager::SyncDynamicMeshes(RuntimeModuleGpuScene& scene,
                     }
                 }
 
-                std::vector<float> skinnedPos;
-                std::vector<float> skinnedNorm;
-                // Read base vertices from the same cache used when building this entry (per-element vs shared)
-                // SRC: ChromeEngine2.c:62263-62407 (FUN_1007f300/f4e0), 101398-101465 (FUN_100d98a0)
+                // Single-pass zero-copy CPU skinning directly into mapped GPU VB + simultaneous AABB (E11-03B)
+                // SRC: ChromeEngine2.c:29554, 29605, 287993-288010 (RE-015 Q15 LBS),
+                //      docs/re/E11-03B-combat-cpu-fx-ode-skinning.md §3.3 & §5.3
                 const auto& skinSourceCache =
                     entry.builtPerElement ? scene.sharedAssetMeshesPerElement : scene.sharedAssetMeshes;
                 const auto sharedMeshIt = skinSourceCache.find(mo->meshAssetId);
@@ -1852,18 +2233,18 @@ void JvmVulkanSceneManager::SyncDynamicMeshes(RuntimeModuleGpuScene& scene,
                     if (surfIdx >= elem.surfaces.size()) continue;
                     const auto& surf = elem.surfaces[surfIdx];
 
-                    chrome::renderer::SkinSurfaceCpu(surf, skinPalette, skinnedPos, skinnedNorm);
-                    auto workingVerts = sharedMeshIt->second[sIdx].baseVertices;
-                    const size_t vCount = std::min(workingVerts.size(), static_cast<size_t>(surf.vertex_count));
-                    for (size_t v = 0; v < vCount; ++v) {
-                        workingVerts[v].pos[0] = skinnedPos[v * 3 + 0];
-                        workingVerts[v].pos[1] = skinnedPos[v * 3 + 1];
-                        workingVerts[v].pos[2] = skinnedPos[v * 3 + 2];
-                        workingVerts[v].normal[0] = skinnedNorm[v * 3 + 0];
-                        workingVerts[v].normal[1] = skinnedNorm[v * 3 + 1];
-                        workingVerts[v].normal[2] = skinnedNorm[v * 3 + 2];
+                    const auto& baseVerts = sharedMeshIt->second[sIdx].baseVertices;
+                    const size_t vCount = std::min(baseVerts.size(), static_cast<size_t>(surf.vertex_count));
+                    chrome::renderer::GpuVertex3D* mappedVerts = nullptr;
+                    uint32_t mappedCap = 0u;
+                    if (vCount > 0u &&
+                        vkRenderer.BeginDynamicMeshVertexWrite(entry.gpuMeshHandles[si], mappedVerts, mappedCap) &&
+                        mappedVerts != nullptr && vCount <= mappedCap) {
+                        float aabbMin[3]{}, aabbMax[3]{};
+                        chrome::renderer::SkinSurfaceToGpuVerticesDirect(
+                            surf, baseVerts, skinPalette, mappedVerts, aabbMin, aabbMax);
+                        vkRenderer.EndDynamicMeshVertexWrite(entry.gpuMeshHandles[si], vCount, true, aabbMin, aabbMax);
                     }
-                    vkRenderer.UpdateMeshVertices(entry.gpuMeshHandles[si], workingVerts);
                 }
 
                 entry.lastSkinnedSeqId = mo->anim.activeSeqId;
@@ -1945,8 +2326,10 @@ void JvmVulkanSceneManager::SyncDynamicMeshes(RuntimeModuleGpuScene& scene,
                     BuildColumnMajorModelMatrix(*mo, objWorldMat);
                     float invObjWorld[16]{};
                     if (invertAffineColMajor(objWorldMat, invObjWorld)) {
-                        const auto refMats = entry.rigidElementMats;
-                        std::vector<uint8_t> driven(baseMesh->elements.size(), 0u);
+                        auto& refMats = scratchRefObjMats_;
+                        refMats.assign(entry.rigidElementMats.begin(), entry.rigidElementMats.end());
+                        auto& driven = scratchDrivenBones_;
+                        driven.assign(baseMesh->elements.size(), 0u);
                         for (size_t bi = 0; bi < baseMesh->elements.size(); ++bi) {
                             const auto& baseEl = baseMesh->elements[bi];
                             const auto ovIt = mo->elementWorldOverrides.find(static_cast<int32_t>(bi));
@@ -2071,9 +2454,15 @@ void JvmVulkanSceneManager::EnsureModuleUiTexturesUploaded(RuntimeModuleGpuScene
         const std::string sprMatLower = ToLowerAscii(spr->spriteMaterial);
         const bool matForcesWrap = (sprMatLower.find("_wrap") != std::string::npos);
         auto uploadSpriteTexEntry = [&](chrome::jvm::RuntimeSpriteTextureEntry& texEntry) {
-            if (texEntry.gpuMaterialBinding != 0 || texEntry.resolvedPath.empty()) {
+            // Re-validate existing binding in case a global sprite texture handle (FUN_10100540)
+            // outlived the module scene that previously uploaded it.
+            // SRC: ChromeEngine2.c:118798-118824 (FUN_10100540 global CTextureMgr &DAT_104bb0a0)
+            if ((texEntry.gpuMaterialBinding != 0u && vkRenderer.IsMaterialBindingValid(texEntry.gpuMaterialBinding)) ||
+                texEntry.resolvedPath.empty()) {
                 return;
             }
+            texEntry.gpuTexHandle = 0u;
+            texEntry.gpuMaterialBinding = 0u;
             const bool repeatWrap = matForcesWrap || !texEntry.clamp;
             const std::string key = ToLowerAscii(texEntry.resolvedPath) + (repeatWrap ? "|R" : "|C");
             auto it = scene.uiTexPathToVkBinding.find(key);
@@ -2112,7 +2501,9 @@ void JvmVulkanSceneManager::EnsureModuleUiTexturesUploaded(RuntimeModuleGpuScene
 
         // 1b. Combined (TMU0=albedo, TMU1=mask) binding for masked sprites (Mask.mat)
         // SRC: ChromeEngine2.c:118024-118029 (CSprite::SetupRendering), Data/materials/sprites/mask.mat:15-38
-        if (spr->activeTextureId > 0 && spr->activeMaskId > 0 && spr->maskedMaterialBinding == 0) {
+        if (spr->activeTextureId > 0 && spr->activeMaskId > 0 &&
+            (spr->maskedMaterialBinding == 0u || !vkRenderer.IsMaterialBindingValid(spr->maskedMaterialBinding))) {
+            spr->maskedMaterialBinding = 0u;
             const chrome::jvm::RuntimeSpriteTextureEntry* mainTex =
                 bridge.ResolveSpriteTexture(*spr, spr->activeTextureId);
             const chrome::jvm::RuntimeSpriteTextureEntry* maskTex =
@@ -2122,7 +2513,7 @@ void JvmVulkanSceneManager::EnsureModuleUiTexturesUploaded(RuntimeModuleGpuScene
                     (static_cast<uint64_t>(mainTex->gpuTexHandle) << 32) |
                     static_cast<uint64_t>(maskTex->gpuTexHandle);
                 auto pit = scene.uiMaskedPairToVkBinding.find(pairKey);
-                if (pit != scene.uiMaskedPairToVkBinding.end()) {
+                if (pit != scene.uiMaskedPairToVkBinding.end() && vkRenderer.IsMaterialBindingValid(pit->second)) {
                     spr->maskedMaterialBinding = pit->second;
                 } else {
                     uint32_t binding = 0;
@@ -2137,12 +2528,14 @@ void JvmVulkanSceneManager::EnsureModuleUiTexturesUploaded(RuntimeModuleGpuScene
         }
 
         // 2. Sprite background texture (SetBackground)
-        if (!spr->backgroundPath.empty() && spr->backgroundMaterialBinding == 0) {
+        if (!spr->backgroundPath.empty() &&
+            (spr->backgroundMaterialBinding == 0u || !vkRenderer.IsMaterialBindingValid(spr->backgroundMaterialBinding))) {
+            spr->backgroundMaterialBinding = 0u;
             const std::filesystem::path resolvedBg = bridge.ResolveTexturePath(spr->backgroundPath);
             if (!resolvedBg.empty()) {
                 const std::string key = ToLowerAscii(resolvedBg.string());
                 auto it = scene.uiTexPathToVkBinding.find(key);
-                if (it != scene.uiTexPathToVkBinding.end()) {
+                if (it != scene.uiTexPathToVkBinding.end() && vkRenderer.IsMaterialBindingValid(it->second)) {
                     spr->backgroundMaterialBinding = it->second;
                 } else {
                     const uint32_t vkTex = UploadImageFileToVulkan(scene, resolvedBg, false, vkRenderer);
@@ -2159,27 +2552,48 @@ void JvmVulkanSceneManager::EnsureModuleUiTexturesUploaded(RuntimeModuleGpuScene
             }
         }
 
-        // 3. Bitmap font texture (LoadFont -> resolvedDatPath)
+        // 3. Bitmap font texture (process-global CFontMgr DAT_10431a30 -> global CTextureMgr DAT_104bb0a0)
+        // Owned by globalFontGpuResources_ rather than per-module scene.ownedGpuTextures/ownedMaterialBindings
+        // so DestroyModuleScene() on level transitions never frees a font binding still referenced by another module.
+        // SRC: ChromeEngine2.c:119339-119349 (FUN_10107690), 119943-120063 (FUN_10107f10/7fd0/8050),
+        //      120114-120118 (FUN_10108110 global CFontMgr singleton)
         if (!spr->fontId.empty()) {
             if (auto* font = bridge.FindLoadedFontMutable(spr->fontId)) {
-                if (font->loaded && font->gpuMaterialBinding == 0 && !font->resolvedDatPath.empty()) {
-                    auto fit = scene.fontIdToVkBinding.find(spr->fontId);
-                    if (fit != scene.fontIdToVkBinding.end()) {
-                        font->gpuMaterialBinding = fit->second;
+                const bool hasValidBinding =
+                    font->gpuMaterialBinding != 0u &&
+                    vkRenderer.IsMaterialBindingValid(font->gpuMaterialBinding);
+                if (font->loaded && !hasValidBinding && !font->resolvedDatPath.empty()) {
+                    font->gpuTexHandle = 0u;
+                    font->gpuMaterialBinding = 0u;
+                    auto git = globalFontGpuResources_.find(spr->fontId);
+                    if (git != globalFontGpuResources_.end() &&
+                        git->second.resolvedDatPath == font->resolvedDatPath &&
+                        vkRenderer.IsMaterialBindingValid(git->second.vkMatBinding)) {
+                        font->gpuTexHandle = git->second.vkTexHandle;
+                        font->gpuMaterialBinding = git->second.vkMatBinding;
                     } else {
+                        if (git != globalFontGpuResources_.end()) {
+                            if (git->second.vkMatBinding != 0u) {
+                                vkRenderer.ReleaseMaterialBinding(git->second.vkMatBinding);
+                            }
+                            if (git->second.vkTexHandle != 0u) {
+                                vkRenderer.ReleaseTexture(git->second.vkTexHandle);
+                            }
+                            globalFontGpuResources_.erase(git);
+                        }
                         chrome::assets::RuntimeBitmapFont decoded{};
                         std::string err;
                         if (chrome::assets::LoadFntFile(font->resolvedDatPath, decoded, err) && !decoded.rgbaPixels.empty()) {
                             uint32_t vkTex = 0;
                             if (vkRenderer.UploadTextureRgba8(decoded.textureWidth, decoded.textureHeight,
                                                               decoded.rgbaPixels.data(), false, vkTex, err)) {
-                                scene.ownedGpuTextures.push_back(vkTex);
                                 uint32_t binding = 0;
                                 if (vkRenderer.CreateMaterialBinding(vkTex, 0, 0, binding, err)) {
                                     font->gpuTexHandle = vkTex;
                                     font->gpuMaterialBinding = binding;
-                                    scene.fontIdToVkBinding[spr->fontId] = binding;
-                                    scene.ownedMaterialBindings.push_back(binding);
+                                    globalFontGpuResources_[spr->fontId] = {vkTex, binding, font->resolvedDatPath};
+                                } else {
+                                    vkRenderer.ReleaseTexture(vkTex);
                                 }
                             }
                         }
@@ -2356,6 +2770,11 @@ bool JvmVulkanSceneManager::RenderActiveModules(chrome::jvm::RuntimeJniBridge& b
         for (const auto& item : scene.staticDrawItems) {
             ov.drawItems.push_back(item);
         }
+        for (const auto& cell : scene.batchedTreeCells) {
+            for (const auto& item : cell.lodItems[0]) {
+                ov.drawItems.push_back(item);
+            }
+        }
         SyncDynamicMeshes(scene, bridge, mod, vkRenderer, gameDir, ov.drawItems,
                           ovCam,
                           static_cast<uint32_t>(std::max(1.0f, view.w)),
@@ -2390,6 +2809,7 @@ bool JvmVulkanSceneManager::RenderActiveModules(chrome::jvm::RuntimeJniBridge& b
     const char* activeCameraSource = "None";
 
     // Two passes: renderAfterSprites == false first, then true (FUN_101cf1c0)
+    SyncGlobalFontGpuResources(bridge, vkRenderer);
     chrome::jvm::RuntimeCamera movieCameraStorage{};
     const std::vector<uint32_t> activeMods = bridge.ActiveModuleHandles();
     for (int pass = 0; pass < 2; ++pass) {
@@ -2590,6 +3010,71 @@ bool JvmVulkanSceneManager::RenderActiveModules(chrome::jvm::RuntimeJniBridge& b
                         EnsureStaticSceneUploaded(scene, bridge, *mod, vkRenderer, gameDir);
                         uploadDirtyRuntimeTrees(scene, *mod);
                         const float treeVisFar = (mod->treesVisibilityRange > 0.0f) ? mod->treesVisibilityRange : 22000.0f;
+                        const bool dynamicShadowsActive =
+                            (vkRenderer.GetLightingMode() == chrome::renderer::LightingMode::Dynamic);
+
+                        // E11-03: GeoMipMap Terrain LOD selection & 4-way neighbor stitching (+ per-CSM-cascade LOD)
+                        // SRC: ChromeEngine2.c:35261-35470 (FUN_10031db0), 21062 (FOV error scale), 21104-21107 (minLod), 34957 (RecalcErrors)
+                        if (!scene.terrainSectors.empty() &&
+                            scene.terrainStaticDrawIndices.size() == scene.terrainSectors.size()) {
+                            if (mod->terrainErrorsDirty && mod->levelMap && mod->levelMap->terrain.present) {
+                                chrome::renderer::RecalcTerrainSectorErrors(
+                                    mod->heightMap, mod->levelMap->terrain,
+                                    mod->terrainHeightErrorParam, scene.terrainSectors);
+                                mod->terrainErrorsDirty = false;
+                            }
+                            // Use aspect-independent 4:3 Hor+ horizontal zoom scale * terrainZoomFactor (no LOD drop in 16:9)
+                            // SRC: ChromeEngine2.c:21062 (CTerrain LOD FOV & terrainZoomFactor scale)
+                            const float fovRad = std::clamp(modCam->fovDeg, 10.0f, 160.0f) * (3.14159265f / 180.0f);
+                            const float zoomScale = (1.0f / std::tan(fovRad * 0.5f)) *
+                                                    std::max(0.01f, mod->terrainZoomFactor);
+
+                            chrome::renderer::SelectTerrainSectorLods(
+                                scene.terrainSectors, scene.terrainSectorsX, scene.terrainSectorsZ,
+                                modCam->pos, zoomScale, 0u, scratchTerrainLods_, scratchTerrainMasks_);
+
+                            double sumLod = 0.0;
+                            uint32_t lodSecCount = 0u;
+                            for (size_t si = 0; si < scene.terrainSectors.size(); ++si) {
+                                const size_t drawIdx = scene.terrainStaticDrawIndices[si];
+                                if (drawIdx >= scene.staticDrawItems.size()) continue;
+                                const auto& sec = scene.terrainSectors[si];
+                                auto& di = scene.staticDrawItems[drawIdx];
+                                if (sec.supports_lod) {
+                                    const uint8_t lod = scratchTerrainLods_[si];
+                                    const uint8_t mask = scratchTerrainMasks_[si];
+                                    const auto& pat = scene.terrainLodPatterns[lod][mask];
+                                    di.first_index = pat.first_index;
+                                    di.index_count = pat.index_count;
+                                    di.vertex_offset = sec.base_vertex;
+                                    di.shadow_cascade_first_index[0] = pat.first_index;
+                                    di.shadow_cascade_index_count[0] = pat.index_count;
+                                    sumLod += static_cast<double>(lod);
+                                    ++lodSecCount;
+                                }
+                            }
+                            if (lodSecCount > 0u) {
+                                lastFramePerf_.terrainLodAvg = static_cast<float>(sumLod / static_cast<double>(lodSecCount));
+                            }
+
+                            if (dynamicShadowsActive) {
+                                for (uint32_t casc = 1u; casc < 4u; ++casc) {
+                                    chrome::renderer::SelectTerrainSectorLods(
+                                        scene.terrainSectors, scene.terrainSectorsX, scene.terrainSectorsZ,
+                                        modCam->pos, zoomScale, casc, scratchTerrainLods_, scratchTerrainMasks_);
+                                    for (size_t si = 0; si < scene.terrainSectors.size(); ++si) {
+                                        const size_t drawIdx = scene.terrainStaticDrawIndices[si];
+                                        if (drawIdx >= scene.staticDrawItems.size() || !scene.terrainSectors[si].supports_lod) {
+                                            continue;
+                                        }
+                                        const auto& pat = scene.terrainLodPatterns[scratchTerrainLods_[si]][scratchTerrainMasks_[si]];
+                                        scene.staticDrawItems[drawIdx].shadow_cascade_first_index[casc] = pat.first_index;
+                                        scene.staticDrawItems[drawIdx].shadow_cascade_index_count[casc] = pat.index_count;
+                                    }
+                                }
+                            }
+                        }
+
                         // SRC: ChromeEngine2.c:21153 (FUN_1002f160 CTerrain::RenderHorizon gated by +0x4180 terrainHorizonEnabled)
                         if (mod->terrainHorizonEnabled && scene.hasHorizonDrawItem) {
                             frameDrawItems_.push_back(scene.horizonDrawItem);
@@ -2601,10 +3086,39 @@ bool JvmVulkanSceneManager::RenderActiveModules(chrome::jvm::RuntimeJniBridge& b
                             }
                             frameDrawItems_.push_back(item);
                         }
+
+                        // E11-03: Emit spatially batched 60x60 m tree cells with .3da LOD selection (FUN_10046970)
+                        // SRC: ChromeEngine2.c:46480-46500 (FUN_10046970: (1 - f8 / (lodFactor * 5.5e-5 * d^2 + f8)) * lodCount),
+                        //      46314 (FUN_10046250 CTrees visFar)
+                        for (const auto& cell : scene.batchedTreeCells) {
+                            uint32_t lodIdx = 0u;
+                            if (cell.lodCount > 1u) {
+                                const float cx = std::clamp(modCam->pos[0], cell.aabbMin[0], cell.aabbMax[0]);
+                                const float cy = std::clamp(modCam->pos[1], cell.aabbMin[1], cell.aabbMax[1]);
+                                const float cz = std::clamp(modCam->pos[2], cell.aabbMin[2], cell.aabbMax[2]);
+                                const float dx = modCam->pos[0] - cx;
+                                const float dy = modCam->pos[1] - cy;
+                                const float dz = modCam->pos[2] - cz;
+                                const float distSq = dx * dx + dy * dy + dz * dz;
+                                const float f8 = std::max(1.0f, cell.avgTreeRadius);
+                                const float raw = (1.0f - f8 / (cell.lodFactor * 5.5e-5f * distSq + f8)) *
+                                                  static_cast<float>(cell.lodCount);
+                                lodIdx = static_cast<uint32_t>(
+                                    std::clamp(static_cast<int32_t>(std::floor(raw)), 0,
+                                               static_cast<int32_t>(cell.lodCount) - 1));
+                            }
+                            for (auto item : cell.lodItems[lodIdx]) {
+                                item.max_render_distance = treeVisFar;
+                                frameDrawItems_.push_back(item);
+                            }
+                        }
+
+                        // Increment CModule+0x344 render frame counter before main-camera SyncDynamicMeshes (FUN_10058c50)
+                        // SRC: ChromeEngine2.c:16434, 20917, 21144, 55313-55317 (FUN_10058c50)
+                        ++mod->currentRenderFrameId;
                         const auto tDyn0 = std::chrono::steady_clock::now();
                         SyncDynamicMeshes(scene, bridge, *mod, vkRenderer, gameDir, frameDrawItems_,
-                                          modCam, swapW, swapH,
-                                          vkRenderer.GetLightingMode() == chrome::renderer::LightingMode::Dynamic);
+                                          modCam, swapW, swapH, dynamicShadowsActive, true);
                         lastFramePerf_.dynMeshMs +=
                             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tDyn0).count();
                         lastFramePerf_.dynMeshEntries += static_cast<uint32_t>(scene.dynamicMeshes.size());
@@ -2738,24 +3252,52 @@ bool JvmVulkanSceneManager::RenderActiveModules(chrome::jvm::RuntimeJniBridge& b
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tGrass0).count();
         }
 
-        // 2. Water plane & underwater camera state (CWater)
-        // SRC: ChromeEngine2.c:21810-21818 (FUN_1001cb40 checks CLevelView+0x3b renderWater),
+        // 2. Portal indoor/outdoor visibility & Water plane / underwater camera state (CLevel::Render + CWater)
+        // SRC: ChromeEngine2.c:21818-21827 (FUN_1001cb40 checks CLevelView+0x3b renderWater),
+        //      21963-22055 (FUN_1001cda0: CLevel::UpdatePortalVisibility sets CLevelView+0x27/+0x58),
+        //      58080-58320 (CGroupObject::vtable+0x6c portal graph traversal for outdoor visibility),
+        //      Original/ChromeEngine2.dll:0x1001A31C-0x1001A465 (CLevel::Render skips CWater & clears underwater when !bOutdoorVisible),
+        //      ChromeEngine2.c:17708-17745 (OnCameraEnvironmentChange priority: 1=indoor > 2=underwater > 0=air),
         //      37690-37758 (FUN_10037390), 38000-38025 (FUN_10037d20),
         //      Original/Data/materials/Templates/_Water.mtt:421-445 (ShaderQuality 1 Tfactor(0.13, 0.27, 0.35, 0.4))
+        const auto portalVis = active3DModule->portalSystem.EvaluateCameraVisibility(activeCamera->pos);
         bool viewWantsWater = true;
-        for (const auto& v : active3DModule->views) {
+        chrome::jvm::RuntimeView* activeViewPtr = nullptr;
+        for (auto& v : active3DModule->views) {
             if (v.active) {
                 viewWantsWater = v.renderWater;
+                v.cameraInside = portalVis.cameraInside;
+                v.outdoorVisible = portalVis.outdoorVisible;
+                activeViewPtr = &v;
                 break;
             }
         }
         if (viewWantsWater && active3DModule->waterSystem.IsWaterLoaded() && active3DModule->waterSystem.IsWaterEnabled()) {
-            waterEval = active3DModule->waterSystem.EvaluateCamera(activeCamera->pos[1], bridge.GetElapsedTime());
-            effectiveRenderCam.pos[1] = waterEval.adjustedCamY;
-            if (waterEval.environmentChanged) {
-                bridge.InvokeModuleCameraEnvironmentChange(active3DModule->handleId, waterEval.newEnvironment);
+            if (portalVis.outdoorVisible) {
+                waterEval = active3DModule->waterSystem.EvaluateCamera(activeCamera->pos[1], bridge.GetElapsedTime());
+                effectiveRenderCam.pos[1] = waterEval.adjustedCamY;
+            } else {
+                // Indoor portal sector with no open portal path to outer world: skip CWater & clear underwater state
+                // SRC: Original/ChromeEngine2.dll:0x1001A414-0x1001A465
+                active3DModule->waterSystem.ClearUnderwaterState();
+                waterEval = {};
+                waterEval.adjustedCamY = activeCamera->pos[1];
             }
+        } else if (!portalVis.outdoorVisible) {
+            active3DModule->waterSystem.ClearUnderwaterState();
+        }
+        if (activeViewPtr) {
+            activeViewPtr->cameraUnderwater = waterEval.isUnderwater;
+        }
+        // SRC: ChromeEngine2.c:17708-17745 (indoor=1 takes priority over underwater=2, else air=0)
+        const int32_t newCamEnv = portalVis.cameraInside ? 1 : (waterEval.isUnderwater ? 2 : 0);
+        if (active3DModule->lastCameraEnvironment != newCamEnv) {
+            active3DModule->lastCameraEnvironment = newCamEnv;
+            bridge.InvokeModuleCameraEnvironmentChange(active3DModule->handleId, newCamEnv);
+        }
 
+        if (portalVis.outdoorVisible && viewWantsWater &&
+            active3DModule->waterSystem.IsWaterLoaded() && active3DModule->waterSystem.IsWaterEnabled()) {
             const auto& ws = active3DModule->waterSystem.State();
             if (envScene.waterMaterialBinding == 0 || envScene.waterLoadedScript != ws.scriptPath) {
                 const auto noisePath = chrome::renderer::ResolveChromeTexturePath("ch_t_noiseA.png", dataDir, levelName);
@@ -2872,50 +3414,229 @@ bool JvmVulkanSceneManager::RenderActiveModules(chrome::jvm::RuntimeJniBridge& b
         }
         active3DModule->brokenGlassManager.CollectShardQuads(frameFxQuads_);
 
-        if (!frameFxQuads_.empty()) {
-            RuntimeModuleGpuScene& fxScene = GetOrCreateScene(active3DModule->handleId);
-            const std::filesystem::path dataDir = gameDir / "Data";
+        RuntimeModuleGpuScene& fxScene = GetOrCreateScene(active3DModule->handleId);
+        const std::filesystem::path dataDir = gameDir / "Data";
 
-            auto resolveFxBinding = [&](const std::string& rawTexPath) -> uint32_t {
-                if (rawTexPath.empty()) return vkRenderer.WhiteMaterialBinding();
-                const std::string key = ToLowerAscii(rawTexPath);
-                if (auto it = fxScene.fxTexPathToVkBinding.find(key); it != fxScene.fxTexPathToVkBinding.end()) {
-                    return it->second;
+        auto resolveFxBinding = [&](const std::string& rawTexPath) -> uint32_t {
+            if (rawTexPath.empty()) return vkRenderer.WhiteMaterialBinding();
+            const std::string key = ToLowerAscii(rawTexPath);
+            if (auto it = fxScene.fxTexPathToVkBinding.find(key); it != fxScene.fxTexPathToVkBinding.end()) {
+                return it->second;
+            }
+            std::string texLookupPath = rawTexPath;
+            // Resolve .mat material references (e.g. CFXBrokenGlassEffect "glass.mat" -> "ER_T_szybazbita.png")
+            // SRC: ChromeEngine2.c:154935 (FUN_1013c1a0 loads "glass.mat"), Data/materials/fx/glass.mat
+            if (key.size() > 4u && key.compare(key.size() - 4u, 4u, ".mat") == 0) {
+                const auto matPath = chrome::renderer::ResolveChromeMaterialPath(rawTexPath, dataDir);
+                if (!matPath.empty()) {
+                    chrome::renderer::RuntimeMaterialDesc desc{};
+                    std::string matErr;
+                    if (chrome::renderer::LoadMaterialFile(matPath, dataDir / "materials", desc, matErr) &&
+                        !desc.diffuse_tex.empty()) {
+                        texLookupPath = desc.diffuse_tex;
+                    }
                 }
-                std::string texLookupPath = rawTexPath;
-                // Resolve .mat material references (e.g. CFXBrokenGlassEffect "glass.mat" -> "ER_T_szybazbita.png")
-                // SRC: ChromeEngine2.c:154935 (FUN_1013c1a0 loads "glass.mat"), Data/materials/fx/glass.mat
-                if (key.size() > 4u && key.compare(key.size() - 4u, 4u, ".mat") == 0) {
-                    const auto matPath = chrome::renderer::ResolveChromeMaterialPath(rawTexPath, dataDir);
-                    if (!matPath.empty()) {
-                        chrome::renderer::RuntimeMaterialDesc desc{};
-                        std::string matErr;
-                        if (chrome::renderer::LoadMaterialFile(matPath, dataDir / "materials", desc, matErr) &&
-                            !desc.diffuse_tex.empty()) {
-                            texLookupPath = desc.diffuse_tex;
+            }
+            std::filesystem::path resolved = bridge.ResolveTexturePath(texLookupPath);
+            if (resolved.empty()) {
+                resolved = chrome::renderer::ResolveChromeTexturePath(texLookupPath, dataDir, "");
+            }
+            uint32_t vkTex = UploadImageFileToVulkan(fxScene, resolved, true, vkRenderer);
+            uint32_t binding = vkRenderer.WhiteMaterialBinding();
+            if (vkTex != 0) {
+                std::string err;
+                uint32_t created = 0;
+                if (vkRenderer.CreateMaterialBinding(vkTex, 0, 0, created, err)) {
+                    fxScene.ownedMaterialBindings.push_back(created);
+                    binding = created;
+                }
+            }
+            fxScene.fxTexPathToVkBinding[key] = binding;
+            return binding;
+        };
+
+        // O(1) interned FX texture binding lookup (zero std::string / ToLowerAscii per quad)
+        // SRC: docs/re/E11-03B-combat-cpu-fx-ode-skinning.md §3.1 & §5.1
+        auto resolveFxBindingById = [&](uint32_t texId, const std::string& fallbackPath) -> uint32_t {
+            if (texId != 0u && active3DModule->fxManager) {
+                if (texId >= fxScene.fxTexIdToVkBinding.size()) {
+                    fxScene.fxTexIdToVkBinding.resize(static_cast<size_t>(texId) + 1u, 0xFFFFFFFFu);
+                }
+                uint32_t& cached = fxScene.fxTexIdToVkBinding[texId];
+                if (cached == 0xFFFFFFFFu) {
+                    cached = resolveFxBinding(active3DModule->fxManager->GetInternedTexturePath(texId));
+                }
+                return cached;
+            }
+            return resolveFxBinding(fallbackPath);
+        };
+
+        // E11-03 Pillar 2: Persistent GPU cache for static world-space CFXTraceClipObject decals (25x25 m frustum-culled cells).
+        // Zero VB uploads & zero CPU rebuilds on steady frames when StaticTraceRevision() is unchanged.
+        // SRC: ChromeEngine2.c:188985-189130 (FUN_1017e920), 190085-190096 (FUN_101800e0), 173517-173680 (FUN_10168ab0),
+        //      docs/re/E11-03-geometry-fx-physics-cpu-optimization.md §4.2
+        if (active3DModule->fxManager) {
+            const uint64_t curRev = active3DModule->fxManager->StaticTraceRevision();
+            if (curRev != fxScene.cachedStaticFxTraceRevision) {
+                fxScene.cachedStaticFxTraceRevision = curRev;
+                fxScene.cachedStaticFxTraceDrawItems.clear();
+                fxScene.cachedStaticFxTraceTriCount = 0u;
+                frameStaticFxTris_.clear();
+                active3DModule->fxManager->CollectStaticTraceTriangles(frameStaticFxTris_);
+
+                if (!frameStaticFxTris_.empty()) {
+                    std::sort(frameStaticFxTris_.begin(), frameStaticFxTris_.end(),
+                              [](const chrome::fx::StaticFxTraceTriangle& a,
+                                 const chrome::fx::StaticFxTraceTriangle& b) {
+                                  if (a.cellX != b.cellX) return a.cellX < b.cellX;
+                                  if (a.cellZ != b.cellZ) return a.cellZ < b.cellZ;
+                                  if (a.drawPriority != b.drawPriority) return a.drawPriority < b.drawPriority;
+                                  if (a.blendMode != b.blendMode) return a.blendMode < b.blendMode;
+                                  if (a.flags != b.flags) return a.flags < b.flags;
+                                  if (a.fxTexPathId != b.fxTexPathId) return a.fxTexPathId < b.fxTexPathId;
+                                  if (a.fxTexPathId == 0u && a.textureFilePath != b.textureFilePath) {
+                                      return a.textureFilePath < b.textureFilePath;
+                                  }
+                                  return a.colorRgba < b.colorRgba;
+                              });
+
+                    const size_t triCount = frameStaticFxTris_.size();
+                    fxScene.cachedStaticFxTraceTriCount = static_cast<uint32_t>(triCount);
+                    frameFxVerts_.clear();
+                    frameFxVerts_.reserve(triCount * 3u);
+
+                    int32_t prevCellX = 0;
+                    int32_t prevCellZ = 0;
+                    uint32_t curTriIdx = 0u;
+                    for (const auto& st : frameStaticFxTris_) {
+                        float tMin[3] = {st.pos[0][0], st.pos[0][1], st.pos[0][2]};
+                        float tMax[3] = {st.pos[0][0], st.pos[0][1], st.pos[0][2]};
+                        for (int vi = 0; vi < 3; ++vi) {
+                            chrome::renderer::GpuVertex3D v{};
+                            v.pos[0] = st.pos[vi][0];
+                            v.pos[1] = st.pos[vi][1];
+                            v.pos[2] = st.pos[vi][2];
+                            v.normal[0] = 0.0f; v.normal[1] = 1.0f; v.normal[2] = 0.0f;
+                            v.uv0[0] = st.uv[vi][0];
+                            v.uv0[1] = st.uv[vi][1];
+                            frameFxVerts_.push_back(v);
+                            for (int ax = 0; ax < 3; ++ax) {
+                                tMin[ax] = std::min(tMin[ax], st.pos[vi][ax]);
+                                tMax[ax] = std::max(tMax[ax], st.pos[vi][ax]);
+                            }
                         }
-                    }
-                }
-                std::filesystem::path resolved = bridge.ResolveTexturePath(texLookupPath);
-                if (resolved.empty()) {
-                    resolved = chrome::renderer::ResolveChromeTexturePath(texLookupPath, dataDir, "");
-                }
-                uint32_t vkTex = UploadImageFileToVulkan(fxScene, resolved, true, vkRenderer);
-                uint32_t binding = vkRenderer.WhiteMaterialBinding();
-                if (vkTex != 0) {
-                    std::string err;
-                    uint32_t created = 0;
-                    if (vkRenderer.CreateMaterialBinding(vkTex, 0, 0, created, err)) {
-                        fxScene.ownedMaterialBindings.push_back(created);
-                        binding = created;
-                    }
-                }
-                fxScene.fxTexPathToVkBinding[key] = binding;
-                return binding;
-            };
 
-            std::vector<chrome::renderer::GpuVertex3D> fxVerts;
-            std::vector<chrome::renderer::VulkanDrawItem> fxDrawItems;
+                        const uint32_t binding = resolveFxBindingById(st.fxTexPathId, st.textureFilePath);
+                        const float fxR = static_cast<float>((st.colorRgba >> 0u) & 0xFFu) / 255.0f;
+                        const float fxG = static_cast<float>((st.colorRgba >> 8u) & 0xFFu) / 255.0f;
+                        const float fxB = static_cast<float>((st.colorRgba >> 16u) & 0xFFu) / 255.0f;
+                        const float fxA = std::max(0.004f, static_cast<float>((st.colorRgba >> 24u) & 0xFFu) / 255.0f);
+                        chrome::renderer::BlendMode bm = chrome::renderer::BlendMode::AlphaBlend;
+                        if (st.blendMode == static_cast<uint8_t>(chrome::fx::FxBlendMode::Add)) {
+                            bm = chrome::renderer::BlendMode::Additive;
+                        } else if (st.blendMode == static_cast<uint8_t>(chrome::fx::FxBlendMode::Mul)) {
+                            bm = chrome::renderer::BlendMode::Multiply;
+                        }
+                        const bool depthTest = ((st.flags & chrome::fx::kFxQuadFlagDepthTestDisable) == 0u);
+                        chrome::renderer::FogMode fogMode = chrome::renderer::FogMode::Normal;
+                        if ((st.flags & chrome::fx::kFxQuadFlagNoFog) != 0u) {
+                            fogMode = chrome::renderer::FogMode::NoFog;
+                        } else if (bm == chrome::renderer::BlendMode::Additive) {
+                            fogMode = chrome::renderer::FogMode::BlackFog;
+                        }
+
+                        auto& items = fxScene.cachedStaticFxTraceDrawItems;
+                        if (!items.empty() &&
+                            st.cellX == prevCellX && st.cellZ == prevCellZ &&
+                            items.back().material_binding == binding &&
+                            items.back().blend_mode == bm &&
+                            items.back().depth_test == depthTest &&
+                            items.back().fog_mode == fogMode &&
+                            std::fabs(items.back().tint_rgba[0] - fxR) < 0.02f &&
+                            std::fabs(items.back().tint_rgba[1] - fxG) < 0.02f &&
+                            std::fabs(items.back().tint_rgba[2] - fxB) < 0.02f &&
+                            std::fabs(items.back().tint_rgba[3] - fxA) < 0.02f) {
+                            items.back().index_count += 3u;
+                            for (int ax = 0; ax < 3; ++ax) {
+                                items.back().custom_aabb_min[ax] = std::min(items.back().custom_aabb_min[ax], tMin[ax]);
+                                items.back().custom_aabb_max[ax] = std::max(items.back().custom_aabb_max[ax], tMax[ax]);
+                            }
+                        } else {
+                            chrome::renderer::VulkanDrawItem di{};
+                            di.material_binding = binding;
+                            di.unlit = true;
+                            di.cull_mode = chrome::renderer::MaterialCullMode::None;
+                            di.blend_mode = bm;
+                            di.fog_mode = fogMode;
+                            di.sort_bucket = chrome::renderer::SortBucket::Translucent;
+                            di.depth_test = depthTest;
+                            di.depth_write = false;
+                            di.tint_rgba[0] = fxR;
+                            di.tint_rgba[1] = fxG;
+                            di.tint_rgba[2] = fxB;
+                            di.tint_rgba[3] = fxA;
+                            di.has_custom_bounds = true;
+                            di.disable_frustum_cull = false; // 25x25 m cell frustum culling (FUN_101800e0:190092)
+                            for (int ax = 0; ax < 3; ++ax) {
+                                di.custom_aabb_min[ax] = tMin[ax];
+                                di.custom_aabb_max[ax] = tMax[ax];
+                            }
+                            di.first_index = curTriIdx * 3u;
+                            di.index_count = 3u;
+                            items.push_back(di);
+                            prevCellX = st.cellX;
+                            prevCellZ = st.cellZ;
+                        }
+                        ++curTriIdx;
+                    }
+
+                    if (fxScene.staticFxTraceMeshHandle == 0u || triCount > fxScene.staticFxTraceTriCapacity) {
+                        if (fxScene.staticFxTraceMeshHandle != 0u) {
+                            vkRenderer.ReleaseMesh(fxScene.staticFxTraceMeshHandle);
+                            fxScene.staticFxTraceMeshHandle = 0u;
+                        }
+                        const size_t newCap = std::max<size_t>(512u, triCount * 2u);
+                        std::vector<chrome::renderer::GpuVertex3D> initVerts(newCap * 3u);
+                        std::vector<uint32_t> initIndices(newCap * 3u);
+                        for (size_t idx = 0u; idx < newCap * 3u; ++idx) {
+                            initIndices[idx] = static_cast<uint32_t>(idx);
+                        }
+                        std::memcpy(initVerts.data(), frameFxVerts_.data(),
+                                    frameFxVerts_.size() * sizeof(chrome::renderer::GpuVertex3D));
+                        std::string uploadErr;
+                        if (vkRenderer.UploadDynamicMesh(initVerts, initIndices, fxScene.staticFxTraceMeshHandle, uploadErr)) {
+                            fxScene.staticFxTraceTriCapacity = newCap;
+                        }
+                    } else {
+                        // All static FX draw items carry explicit per-cell custom_aabb_min/max (computeAabb = false)
+                        // SRC: docs/re/E11-03B-combat-cpu-fx-ode-skinning.md §5.1
+                        const bool updated = vkRenderer.UpdateMeshVertices(fxScene.staticFxTraceMeshHandle, frameFxVerts_, false);
+                        CHROME_VERIFY(updated, "Failed to update cached static FX trace vertex buffer");
+                    }
+
+                    if (fxScene.staticFxTraceMeshHandle != 0u) {
+                        for (auto& di : fxScene.cachedStaticFxTraceDrawItems) {
+                            di.mesh_handle = fxScene.staticFxTraceMeshHandle;
+                        }
+                    } else {
+                        fxScene.cachedStaticFxTraceDrawItems.clear();
+                    }
+                }
+            }
+
+            if (!fxScene.cachedStaticFxTraceDrawItems.empty()) {
+                lastFramePerf_.fxStaticTris += fxScene.cachedStaticFxTraceTriCount;
+                frameDrawItems_.insert(frameDrawItems_.end(),
+                                       fxScene.cachedStaticFxTraceDrawItems.begin(),
+                                       fxScene.cachedStaticFxTraceDrawItems.end());
+            }
+        }
+
+        if (!frameFxQuads_.empty()) {
+            auto& fxVerts = frameFxVerts_;
+            auto& fxDrawItems = frameFxDrawItems_;
+            fxVerts.clear();
+            fxDrawItems.clear();
             size_t quad3DCount = 0;
             for (const auto& q : frameFxQuads_) {
                 if ((q.flags & chrome::fx::kFxQuadFlagScreenSpace2D) != 0u) {
@@ -2932,7 +3653,7 @@ bool JvmVulkanSceneManager::RenderActiveModules(chrome::jvm::RuntimeJniBridge& b
                     hq.g = static_cast<float>((q.colorRgba >> 8u) & 0xFFu) / 255.0f;
                     hq.b = static_cast<float>((q.colorRgba >> 16u) & 0xFFu) / 255.0f;
                     hq.a = static_cast<float>((q.colorRgba >> 24u) & 0xFFu) / 255.0f;
-                    hq.material_binding = resolveFxBinding(q.textureFilePath);
+                    hq.material_binding = resolveFxBindingById(q.fxTexPathId, q.textureFilePath);
                     hq.additive_blend = (q.blendMode == static_cast<uint8_t>(chrome::fx::FxBlendMode::Add));
                     hq.multiply_blend = (q.blendMode == static_cast<uint8_t>(chrome::fx::FxBlendMode::Mul));
                     frameHudQuads_.push_back(hq);
@@ -2957,7 +3678,7 @@ bool JvmVulkanSceneManager::RenderActiveModules(chrome::jvm::RuntimeJniBridge& b
                         v.uv0[1] = q.uv[vi][1];
                         fxVerts.push_back(v);
                     }
-                    const uint32_t binding = resolveFxBinding(q.textureFilePath);
+                    const uint32_t binding = resolveFxBindingById(q.fxTexPathId, q.textureFilePath);
                     // RE-039A #1 & #7: Full RGB+A tint from q.colorRgba & BlackFog on additive FX
                     // SRC: ChromeEngine2.c:173517-173680 (CFXManager::FlushQuads), 322178 (BlackFog on additive)
                     const float fxR = static_cast<float>((q.colorRgba >> 0u) & 0xFFu) / 255.0f;
@@ -3056,7 +3777,9 @@ bool JvmVulkanSceneManager::RenderActiveModules(chrome::jvm::RuntimeJniBridge& b
                         fxScene.fxQuadCapacity = newCap;
                     }
                 } else {
-                    const bool updated = vkRenderer.UpdateMeshVertices(fxScene.fxQuadMeshHandle, fxVerts);
+                    // All dynamic FX draw items carry explicit custom_aabb_min/max (computeAabb = false)
+                    // SRC: docs/re/E11-03B-combat-cpu-fx-ode-skinning.md §5.1
+                    const bool updated = vkRenderer.UpdateMeshVertices(fxScene.fxQuadMeshHandle, fxVerts, false);
                     CHROME_VERIFY(updated, "Failed to update dynamic FX quad vertex buffer");
                 }
 

@@ -2374,6 +2374,60 @@ def format_array(name: str, words: list[int]) -> str:
     return "\n".join(lines)
 
 
+def build_shadow_depth_vert() -> list[int]:
+    # Etap 11.2: Position-only depth vertex shader (no UV, no FS) for fast Hi-Z opaque shadow rasterization
+    # SRC: ChromeEngine2.c:311579-311775 (FUN_10238020/10238280 CShadowMapMgr), docs/re/E11-02-shadow-pipeline-optimization.md §3.1
+    b = SpvBuilder(exec_model=0)
+    c_f05 = b.const_f32(0.5)
+    c_f1 = b.const_f32(1.0)
+    c_i27 = b.const_i32(27)
+
+    ptr_in_v3 = b.type_ptr(SC_INPUT, b.t_vec3)
+    in_pos = b.global_var(ptr_in_v3, SC_INPUT, True)
+    b.decorate(in_pos, DEC_LOCATION, 0)
+
+    t_per_vert = b.type_struct([b.t_vec4])
+    b.decorate(t_per_vert, DEC_BLOCK)
+    b.member_decorate(t_per_vert, 0, DEC_BUILTIN, BUILTIN_POSITION)
+    ptr_out_pv = b.type_ptr(SC_OUTPUT, t_per_vert)
+    ptr_out_v4 = b.type_ptr(SC_OUTPUT, b.t_vec4)
+    out_pv = b.global_var(ptr_out_pv, SC_OUTPUT, True)
+
+    var_ubo, ptr_u_mat4, _ = b.add_scene_ubo()
+
+    # Minimal 80-byte push constant block matching [0..80) prefix of GpuDrawPushConstants (mat4 model + vec4 material_params)
+    t_pc = b.type_struct([b.t_mat4, b.t_vec4])
+    b.decorate(t_pc, DEC_BLOCK)
+    b.member_decorate(t_pc, 0, DEC_COL_MAJOR)
+    b.member_decorate(t_pc, 0, DEC_OFFSET, 0)
+    b.member_decorate(t_pc, 0, DEC_MATRIX_STRIDE, 16)
+    b.member_decorate(t_pc, 1, DEC_OFFSET, 64)
+    ptr_pc = b.type_ptr(SC_PUSH_CONSTANT, t_pc)
+    var_pc = b.global_var(ptr_pc, SC_PUSH_CONSTANT)
+    ptr_pc_mat4 = b.type_ptr(SC_PUSH_CONSTANT, b.t_mat4)
+    ptr_pc_vec4 = b.type_ptr(SC_PUSH_CONSTANT, b.t_vec4)
+
+    p_model = b.emit_res(OP_ACCESS_CHAIN, ptr_pc_mat4, var_pc, b.c_i0)
+    m_model = b.emit_res(OP_LOAD, b.t_mat4, p_model)
+    p_mp = b.emit_res(OP_ACCESS_CHAIN, ptr_pc_vec4, var_pc, b.c_i1)
+    mp = b.emit_res(OP_LOAD, b.t_vec4, p_mp)
+    mp_x = b.emit_res(OP_COMPOSITE_EXTRACT, b.t_f32, mp, 0)
+    idx_raw = b.emit_res(OP_CONVERT_F_TO_S, b.t_i32, b.emit_res(OP_FADD, b.t_f32, mp_x, c_f05))
+    idx_lo = b.emit_res(OP_SELECT, b.t_i32, b.emit_res(OP_SLESS_THAN, b.t_bool, idx_raw, b.c_i0), b.c_i0, idx_raw)
+    mat_idx = b.emit_res(OP_SELECT, b.t_i32, b.emit_res(OP_SLESS_THAN, b.t_bool, c_i27, idx_lo), c_i27, idx_lo)
+
+    p_sh_vp = b.emit_res(OP_ACCESS_CHAIN, ptr_u_mat4, var_ubo, b.c_i12, mat_idx)
+    m_sh_vp = b.emit_res(OP_LOAD, b.t_mat4, p_sh_vp)
+
+    pos3 = b.emit_res(OP_LOAD, b.t_vec3, in_pos)
+    pos4 = b.emit_res(OP_COMPOSITE_CONSTRUCT, b.t_vec4, pos3, c_f1)
+    world_pos = b.emit_res(OP_MATRIX_TIMES_VECTOR, b.t_vec4, m_model, pos4)
+    clip_pos = b.emit_res(OP_MATRIX_TIMES_VECTOR, b.t_vec4, m_sh_vp, world_pos)
+    p_gl_pos = b.emit_res(OP_ACCESS_CHAIN, ptr_out_v4, out_pv, b.c_i0)
+    b.emit(OP_STORE, p_gl_pos, clip_pos)
+    return b.build()
+
+
 def build_shadow_vert() -> list[int]:
     b = SpvBuilder(exec_model=0)
     c_f05 = b.const_f32(0.5)
@@ -2497,6 +2551,7 @@ def main():
     shaders = [
         ("kScene3dVertSpv", build_scene3d_vert()),
         ("kScene3dFragSpv", build_scene3d_frag()),
+        ("kShadowDepthVertSpv", build_shadow_depth_vert()),
         ("kShadowVertSpv", build_shadow_vert()),
         ("kShadowFragSpv", build_shadow_frag()),
         ("kGtaoSsgiFragSpv", build_gtao_ssgi_frag()),

@@ -146,6 +146,19 @@ private:
         uint64_t sumWaitIdle = 0;
         uint64_t sumMeshUploads = 0;
         uint64_t sumControlObjects = 0;
+        // Etap 11.2: Shadow pass & local cache counters (docs/re/E11-02-shadow-pipeline-optimization.md §3.4)
+        uint64_t sumShadowDrawsOpaque = 0;
+        uint64_t sumShadowDrawsAlphaTest = 0;
+        uint64_t sumShadowTris = 0;
+        uint64_t sumShadowCulledSmall = 0;
+        uint64_t sumLocalShadowHits = 0;
+        uint64_t sumLocalShadowMisses = 0;
+        // E11-03: CPU physics throttling, static FX cache & GeoMipMap terrain LOD telemetry
+        // SRC: docs/re/E11-03-geometry-fx-physics-cpu-optimization.md §4.3.3
+        uint64_t sumFxStaticTris = 0;
+        double sumTerrainLodAvg = 0.0;
+        uint64_t sumPhysActive = 0;
+        uint64_t sumPhysSteps = 0;
     } perfWindow_{};
 
     std::vector<std::string> cmdArgs_;

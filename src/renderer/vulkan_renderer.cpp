@@ -613,7 +613,8 @@ void RuntimeVulkanRenderer::Shutdown() {
         if (pipelineCullNone_) vk.vkDestroyPipeline(device_, pipelineCullNone_, nullptr);
         if (pipelineCullCcw_) vk.vkDestroyPipeline(device_, pipelineCullCcw_, nullptr);
         if (pipelineCullCw_) vk.vkDestroyPipeline(device_, pipelineCullCw_, nullptr);
-        if (shadowPipeline_) vk.vkDestroyPipeline(device_, shadowPipeline_, nullptr);
+        if (shadowAlphaTestPipeline_) vk.vkDestroyPipeline(device_, shadowAlphaTestPipeline_, nullptr);
+        if (shadowOpaquePipeline_) vk.vkDestroyPipeline(device_, shadowOpaquePipeline_, nullptr);
         if (pipelineLayout_) vk.vkDestroyPipelineLayout(device_, pipelineLayout_, nullptr);
         if (descriptorPool_) vk.vkDestroyDescriptorPool(device_, descriptorPool_, nullptr);
         if (materialSetLayout_) vk.vkDestroyDescriptorSetLayout(device_, materialSetLayout_, nullptr);
@@ -621,6 +622,7 @@ void RuntimeVulkanRenderer::Shutdown() {
 
         if (localShadowFramebuffer_) vk.vkDestroyFramebuffer(device_, localShadowFramebuffer_, nullptr);
         if (shadowFramebuffer_) vk.vkDestroyFramebuffer(device_, shadowFramebuffer_, nullptr);
+        if (localShadowRenderPass_) vk.vkDestroyRenderPass(device_, localShadowRenderPass_, nullptr);
         if (shadowRenderPass_) vk.vkDestroyRenderPass(device_, shadowRenderPass_, nullptr);
         if (shadowSampler_) vk.vkDestroySampler(device_, shadowSampler_, nullptr);
         DestroyImage(localShadowDepth_);
@@ -718,11 +720,17 @@ void RuntimeVulkanRenderer::Shutdown() {
     pipelineCullNone_ = nullptr;
     pipelineCullCcw_ = nullptr;
     pipelineCullCw_ = nullptr;
-    shadowPipeline_ = nullptr;
+    shadowOpaquePipeline_ = nullptr;
+    shadowAlphaTestPipeline_ = nullptr;
     localShadowFramebuffer_ = nullptr;
     shadowFramebuffer_ = nullptr;
+    localShadowRenderPass_ = nullptr;
     shadowRenderPass_ = nullptr;
     shadowSampler_ = nullptr;
+    nextMeshRevision_ = 1u;
+    InvalidateLocalShadowCache();
+    shadowOpaqueCasters_.clear();
+    shadowAlphaTestCasters_.clear();
     pipelineLayout_ = nullptr;
     descriptorPool_ = nullptr;
     materialSetLayout_ = nullptr;
@@ -1217,6 +1225,22 @@ bool RuntimeVulkanRenderer::CreateShadowResources(std::string& outError) {
         return false;
     }
 
+    // Etap 11.2: Compatible LOAD_OP_LOAD render pass for local Omni/Spot shadow atlas sticky LRU cache.
+    // Preserves cached tiles across frames; dirty slots are selectively cleared via vkCmdClearAttachments.
+    // SRC: ChromeEngine2.c:311675-311775 (FUN_10238280 CShadowMapMgr), docs/re/E11-02-shadow-pipeline-optimization.md §3.2
+    VkAttachmentDescription localDepthAtt = depthAtt;
+    localDepthAtt.format = localShadowDepth_.format;
+    localDepthAtt.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    localDepthAtt.initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+    localDepthAtt.finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+
+    VkRenderPassCreateInfo localRpInfo = rpInfo;
+    localRpInfo.pAttachments = &localDepthAtt;
+    if (vk.vkCreateRenderPass(device_, &localRpInfo, nullptr, &localShadowRenderPass_) != VK_SUCCESS) {
+        outError = "vkCreateRenderPass (local shadow) failed";
+        return false;
+    }
+
     VkFramebufferCreateInfo fbInfo{};
     fbInfo.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
     fbInfo.renderPass = shadowRenderPass_;
@@ -1233,7 +1257,7 @@ bool RuntimeVulkanRenderer::CreateShadowResources(std::string& outError) {
 
     VkFramebufferCreateInfo localFbInfo{};
     localFbInfo.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
-    localFbInfo.renderPass = shadowRenderPass_;
+    localFbInfo.renderPass = localShadowRenderPass_;
     localFbInfo.attachmentCount = 1;
     localFbInfo.pAttachments = &localShadowDepth_.view;
     localFbInfo.width = kLocalShadowAtlasWidth;
@@ -1632,15 +1656,25 @@ bool RuntimeVulkanRenderer::CreateDescriptorsAndPipelines(std::string& outError)
     vk.vkDestroyShaderModule(device_, fragMod, nullptr);
     vk.vkDestroyShaderModule(device_, vertMod, nullptr);
 
-    // Directional Sun Shadow Map depth-only pipeline (supports alpha-test on foliage/fences)
+    // Etap 11.2: Split shadow pipelines into fast FS-free depth-only opaque pipeline + alpha-test pipeline
+    // SRC: ChromeEngine2.c:311579-311775 (FUN_10238020/10238280 CShadowMapMgr),
+    //      Original/Data/Materials/Templates/_DrzewoKorona.mtt:15,30, docs/re/E11-02-shadow-pipeline-optimization.md §3.2
     if (ok) {
+        VkShaderModule shDepthVertMod = nullptr;
         VkShaderModule shVertMod = nullptr;
         VkShaderModule shFragMod = nullptr;
         VkShaderModuleCreateInfo shSmInfo{};
         shSmInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+        shSmInfo.codeSize = sizeof(shaders::kShadowDepthVertSpv);
+        shSmInfo.pCode = shaders::kShadowDepthVertSpv;
+        if (vk.vkCreateShaderModule(device_, &shSmInfo, nullptr, &shDepthVertMod) != VK_SUCCESS) {
+            outError = "vkCreateShaderModule (shadow_depth.vert) failed";
+            return false;
+        }
         shSmInfo.codeSize = sizeof(shaders::kShadowVertSpv);
         shSmInfo.pCode = shaders::kShadowVertSpv;
         if (vk.vkCreateShaderModule(device_, &shSmInfo, nullptr, &shVertMod) != VK_SUCCESS) {
+            vk.vkDestroyShaderModule(device_, shDepthVertMod, nullptr);
             outError = "vkCreateShaderModule (shadow.vert) failed";
             return false;
         }
@@ -1648,29 +1682,10 @@ bool RuntimeVulkanRenderer::CreateDescriptorsAndPipelines(std::string& outError)
         shSmInfo.pCode = shaders::kShadowFragSpv;
         if (vk.vkCreateShaderModule(device_, &shSmInfo, nullptr, &shFragMod) != VK_SUCCESS) {
             vk.vkDestroyShaderModule(device_, shVertMod, nullptr);
+            vk.vkDestroyShaderModule(device_, shDepthVertMod, nullptr);
             outError = "vkCreateShaderModule (shadow.frag) failed";
             return false;
         }
-
-        VkPipelineShaderStageCreateInfo shStages[2]{};
-        shStages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-        shStages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
-        shStages[0].module = shVertMod;
-        shStages[0].pName = "main";
-        shStages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-        shStages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-        shStages[1].module = shFragMod;
-        shStages[1].pName = "main";
-
-        VkVertexInputAttributeDescription shAttrs[2]{};
-        shAttrs[0] = {0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(GpuVertex3D, pos)};
-        shAttrs[1] = {2, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(GpuVertex3D, uv0)};
-        VkPipelineVertexInputStateCreateInfo shViState{};
-        shViState.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
-        shViState.vertexBindingDescriptionCount = 1;
-        shViState.pVertexBindingDescriptions = &vBinding;
-        shViState.vertexAttributeDescriptionCount = 2;
-        shViState.pVertexAttributeDescriptions = shAttrs;
 
         VkPipelineRasterizationStateCreateInfo shRsState{};
         shRsState.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
@@ -1692,27 +1707,78 @@ bool RuntimeVulkanRenderer::CreateDescriptorsAndPipelines(std::string& outError)
         shCbState.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
         shCbState.attachmentCount = 0;
 
-        VkGraphicsPipelineCreateInfo shGpInfo{};
-        shGpInfo.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+        // 1. Opaque depth-only pipeline (stageCount=1, position-only vertex attr, no FS, Hi-Z double-rate)
+        VkPipelineShaderStageCreateInfo shOpaqueStage{};
+        shOpaqueStage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        shOpaqueStage.stage = VK_SHADER_STAGE_VERTEX_BIT;
+        shOpaqueStage.module = shDepthVertMod;
+        shOpaqueStage.pName = "main";
+
+        VkVertexInputAttributeDescription shOpaqueAttr = {0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(GpuVertex3D, pos)};
+        VkPipelineVertexInputStateCreateInfo shOpaqueViState{};
+        shOpaqueViState.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+        shOpaqueViState.vertexBindingDescriptionCount = 1;
+        shOpaqueViState.pVertexBindingDescriptions = &vBinding;
+        shOpaqueViState.vertexAttributeDescriptionCount = 1;
+        shOpaqueViState.pVertexAttributeDescriptions = &shOpaqueAttr;
+
+        VkGraphicsPipelineCreateInfo shOpaqueGpInfo{};
+        shOpaqueGpInfo.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+        shOpaqueGpInfo.stageCount = 1;
+        shOpaqueGpInfo.pStages = &shOpaqueStage;
+        shOpaqueGpInfo.pVertexInputState = &shOpaqueViState;
+        shOpaqueGpInfo.pInputAssemblyState = &iaState;
+        shOpaqueGpInfo.pViewportState = &vpState;
+        shOpaqueGpInfo.pRasterizationState = &shRsState;
+        shOpaqueGpInfo.pMultisampleState = &msState;
+        shOpaqueGpInfo.pDepthStencilState = &shDsState;
+        shOpaqueGpInfo.pColorBlendState = &shCbState;
+        shOpaqueGpInfo.pDynamicState = &dynState;
+        shOpaqueGpInfo.layout = pipelineLayout_;
+        shOpaqueGpInfo.renderPass = shadowRenderPass_;
+        shOpaqueGpInfo.subpass = 0;
+
+        const VkResult rOp =
+            vk.vkCreateGraphicsPipelines(device_, nullptr, 1, &shOpaqueGpInfo, nullptr, &shadowOpaquePipeline_);
+
+        // 2. Alpha-test pipeline (stageCount=2, pos + uv0, alpha-test discard FS for trees/fences)
+        VkPipelineShaderStageCreateInfo shStages[2]{};
+        shStages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        shStages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+        shStages[0].module = shVertMod;
+        shStages[0].pName = "main";
+        shStages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        shStages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+        shStages[1].module = shFragMod;
+        shStages[1].pName = "main";
+
+        VkVertexInputAttributeDescription shAttrs[2]{};
+        shAttrs[0] = {0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(GpuVertex3D, pos)};
+        shAttrs[1] = {2, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(GpuVertex3D, uv0)};
+        VkPipelineVertexInputStateCreateInfo shViState{};
+        shViState.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+        shViState.vertexBindingDescriptionCount = 1;
+        shViState.pVertexBindingDescriptions = &vBinding;
+        shViState.vertexAttributeDescriptionCount = 2;
+        shViState.pVertexAttributeDescriptions = shAttrs;
+
+        VkGraphicsPipelineCreateInfo shGpInfo = shOpaqueGpInfo;
         shGpInfo.stageCount = 2;
         shGpInfo.pStages = shStages;
         shGpInfo.pVertexInputState = &shViState;
-        shGpInfo.pInputAssemblyState = &iaState;
-        shGpInfo.pViewportState = &vpState;
-        shGpInfo.pRasterizationState = &shRsState;
-        shGpInfo.pMultisampleState = &msState;
-        shGpInfo.pDepthStencilState = &shDsState;
-        shGpInfo.pColorBlendState = &shCbState;
-        shGpInfo.pDynamicState = &dynState;
-        shGpInfo.layout = pipelineLayout_;
-        shGpInfo.renderPass = shadowRenderPass_;
-        shGpInfo.subpass = 0;
 
-        const VkResult r = vk.vkCreateGraphicsPipelines(device_, nullptr, 1, &shGpInfo, nullptr, &shadowPipeline_);
+        const VkResult rAt = (rOp == VK_SUCCESS)
+                                 ? vk.vkCreateGraphicsPipelines(device_, nullptr, 1, &shGpInfo, nullptr, &shadowAlphaTestPipeline_)
+                                 : rOp;
         vk.vkDestroyShaderModule(device_, shFragMod, nullptr);
         vk.vkDestroyShaderModule(device_, shVertMod, nullptr);
-        if (r != VK_SUCCESS) {
-            outError = "vkCreateGraphicsPipelines (shadow) failed (VkResult=" + std::to_string(r) + ")";
+        vk.vkDestroyShaderModule(device_, shDepthVertMod, nullptr);
+        if (rOp != VK_SUCCESS) {
+            outError = "vkCreateGraphicsPipelines (shadow opaque) failed (VkResult=" + std::to_string(rOp) + ")";
+            return false;
+        }
+        if (rAt != VK_SUCCESS) {
+            outError = "vkCreateGraphicsPipelines (shadow alpha-test) failed (VkResult=" + std::to_string(rAt) + ")";
             return false;
         }
     }
@@ -1852,6 +1918,10 @@ bool RuntimeVulkanRenderer::UpdateTextureRgba8(uint32_t texHandle,
     }, outError);
 
     DestroyBuffer(staging);
+    if (ok) {
+        // SRC: docs/re/E11-02-shadow-pipeline-optimization.md §4.3 (alpha-test textures may have changed)
+        InvalidateLocalShadowCache();
+    }
     return ok;
 }
 
@@ -1890,6 +1960,7 @@ bool RuntimeVulkanRenderer::UploadMesh(const std::vector<GpuVertex3D>& vertices,
     GpuMesh mesh{};
     mesh.vertex_count = static_cast<uint32_t>(vertices.size());
     mesh.index_count = static_cast<uint32_t>(indices.size());
+    mesh.vertex_revision = nextMeshRevision_++;
     mesh.has_aabb = ComputeVerticesAabb(vertices, mesh.aabb_min, mesh.aabb_max);
 
     if (!CreateBuffer(vbSize, VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
@@ -1951,6 +2022,7 @@ bool RuntimeVulkanRenderer::UploadDynamicMesh(const std::vector<GpuVertex3D>& ve
     mesh.vertex_count = static_cast<uint32_t>(vertices.size());
     mesh.index_count = static_cast<uint32_t>(indices.size());
     mesh.is_dynamic = true;
+    mesh.vertex_revision = nextMeshRevision_++;
     mesh.active_vb_slot = 0u;
     mesh.last_update_frame_id = UINT64_MAX;
     mesh.has_aabb = ComputeVerticesAabb(vertices, mesh.aabb_min, mesh.aabb_max);
@@ -2008,7 +2080,8 @@ bool RuntimeVulkanRenderer::UploadDynamicMesh(const std::vector<GpuVertex3D>& ve
 }
 
 bool RuntimeVulkanRenderer::UpdateMeshVertices(uint32_t meshHandle,
-                                               const std::vector<GpuVertex3D>& vertices) {
+                                               const std::vector<GpuVertex3D>& vertices,
+                                               bool computeAabb) {
     if (!device_ || meshHandle >= meshes_.size()) return false;
     auto& mesh = meshes_[meshHandle];
     // Allow partial prefix updates (1..mesh.vertex_count) for pre-allocated dynamic FX quad buffers
@@ -2029,10 +2102,65 @@ bool RuntimeVulkanRenderer::UpdateMeshVertices(uint32_t meshHandle,
 
     const VkDeviceSize vbSize = vertices.size() * sizeof(GpuVertex3D);
     std::memcpy(mapped, vertices.data(), static_cast<size_t>(vbSize));
-    mesh.has_aabb = ComputeVerticesAabb(vertices, mesh.aabb_min, mesh.aabb_max);
+    if (computeAabb) {
+        mesh.has_aabb = ComputeVerticesAabb(vertices, mesh.aabb_min, mesh.aabb_max);
+    } else {
+        mesh.has_aabb = false;
+    }
+    // SRC: docs/re/E11-02-shadow-pipeline-optimization.md §3.3 (invalidate local shadow cache for skinned/ragdoll meshes)
+    mesh.vertex_revision = nextMeshRevision_++;
     ++framePerf_.vbUpdates;
     framePerf_.vbUpdateBytes += static_cast<uint64_t>(vbSize);
     return true;
+}
+
+bool RuntimeVulkanRenderer::BeginDynamicMeshVertexWrite(uint32_t meshHandle,
+                                                        GpuVertex3D*& outMappedVerts,
+                                                        uint32_t& outVertexCapacity) {
+    // Zero-copy direct mapped VB access for single-pass CPU skinning (E11-03B)
+    // SRC: docs/re/E11-03B-combat-cpu-fx-ode-skinning.md §3.3 & §5.3
+    outMappedVerts = nullptr;
+    outVertexCapacity = 0u;
+    if (!device_ || meshHandle >= meshes_.size()) return false;
+    auto& mesh = meshes_[meshHandle];
+    if (!mesh.is_dynamic || mesh.vertex_count == 0u) return false;
+
+    EnsureCurrentFrameSlotIdle();
+    if (mesh.last_update_frame_id != frameCounter_) {
+        mesh.active_vb_slot = 1u - mesh.active_vb_slot;
+        mesh.last_update_frame_id = frameCounter_;
+    }
+
+    void* mapped = mesh.dynamic_vb_mapped[mesh.active_vb_slot];
+    if (mapped == nullptr) return false;
+
+    outMappedVerts = static_cast<GpuVertex3D*>(mapped);
+    outVertexCapacity = mesh.vertex_count;
+    return true;
+}
+
+void RuntimeVulkanRenderer::EndDynamicMeshVertexWrite(uint32_t meshHandle,
+                                                      size_t writtenVertexCount,
+                                                      bool hasAabb,
+                                                      const float aabbMin[3],
+                                                      const float aabbMax[3]) {
+    // Finalizes zero-copy dynamic VB write: updates cached AABB, vertex_revision & perf telemetry.
+    // SRC: docs/re/E11-02-shadow-pipeline-optimization.md §3.3, docs/re/E11-03B-combat-cpu-fx-ode-skinning.md §5.3
+    if (!device_ || meshHandle >= meshes_.size()) return;
+    auto& mesh = meshes_[meshHandle];
+    if (!mesh.is_dynamic) return;
+    mesh.has_aabb = hasAabb;
+    if (hasAabb && aabbMin != nullptr && aabbMax != nullptr) {
+        mesh.aabb_min[0] = aabbMin[0];
+        mesh.aabb_min[1] = aabbMin[1];
+        mesh.aabb_min[2] = aabbMin[2];
+        mesh.aabb_max[0] = aabbMax[0];
+        mesh.aabb_max[1] = aabbMax[1];
+        mesh.aabb_max[2] = aabbMax[2];
+    }
+    mesh.vertex_revision = nextMeshRevision_++;
+    ++framePerf_.vbUpdates;
+    framePerf_.vbUpdateBytes += static_cast<uint64_t>(writtenVertexCount) * sizeof(GpuVertex3D);
 }
 
 bool RuntimeVulkanRenderer::CreateMaterialBinding(uint32_t albedoTex,
@@ -2140,19 +2268,60 @@ void BuildLocalShadowPerspectiveVP(const float eye[3],
     outVP[15] = -tz;
 }
 
-struct PreparedLocalShadowSlot {
-    uint32_t light_index = 0;
-    uint32_t slot_index = 0;
-    bool is_omni = false;
-    float pos[3] = {0.0f, 0.0f, 0.0f};
-    float range = 0.0f;
+struct alignas(16) ShadowDepthPushConstants {
+    float model[16];
+    float material_params[4];
 };
+static_assert(sizeof(ShadowDepthPushConstants) == 80);
 
-void PrepareDynamicShadowUniforms(GpuSceneUniforms& ubo,
-                                  uint32_t sunAtlasSize,
-                                  uint32_t sunCascadeTileSize,
-                                  std::vector<PreparedLocalShadowSlot>& outLocalSlots) {
+inline uint64_t SplitMix64(uint64_t x) {
+    x += 0x9E3779B97F4A7C15ull;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+    return x ^ (x >> 31);
+}
+
+inline uint64_t HashMix(uint64_t acc, uint64_t v) {
+    return SplitMix64(acc ^ SplitMix64(v));
+}
+
+inline uint64_t QuantizeFloatToU64(float v, double scale) {
+    if (!std::isfinite(v)) return 0x7FF8000000000000ull;
+    const double scaled = static_cast<double>(v) * scale;
+    const int64_t q = static_cast<int64_t>(std::llround(scaled));
+    return static_cast<uint64_t>(q);
+}
+
+bool TestWorldAabbIntersectsSphere(const float center[3],
+                                  const float halfExtents[3],
+                                  const float spherePos[3],
+                                  float radius) {
+    float distSq = 0.0f;
+    for (int a = 0; a < 3; ++a) {
+        const float d = std::fabs(spherePos[a] - center[a]) - halfExtents[a];
+        if (d > 0.0f) {
+            distSq += d * d;
+        }
+    }
+    return distSq <= radius * radius;
+}
+
+} // namespace
+
+void RuntimeVulkanRenderer::InvalidateLocalShadowCache() {
+    // SRC: docs/re/E11-02-shadow-pipeline-optimization.md §4.3
+    for (uint32_t s = 0; s < kMaxLocalShadowLights; ++s) {
+        localShadowCache_[s] = LocalShadowCacheSlot{};
+    }
+}
+
+void RuntimeVulkanRenderer::PrepareDynamicShadowUniforms(GpuSceneUniforms& ubo,
+                                                         float outCascadeTexelWorld[kSunShadowCascadeCount],
+                                                         std::vector<LocalShadowSlotInfo>& outLocalSlots) {
     outLocalSlots.clear();
+    for (uint32_t c = 0; c < kSunShadowCascadeCount; ++c) {
+        outCascadeTexelWorld[c] = 0.0f;
+    }
 
     // 1. Directional Sun 4-Cascade CSM (texel-snapped minimal bounding spheres)
     // Choose a tilted sun direction pointing UP toward the sun in the sky.
@@ -2241,7 +2410,8 @@ void PrepareDynamicShadowUniforms(GpuSceneUniforms& ubo,
         const float centerY = ubo.camera_pos[1] + fwdY * zCenter;
         const float centerZ = ubo.camera_pos[2] + fwdZ * zCenter;
         const float zHalf = std::max(25000.0f, radius * 2.5f);
-        const float texelWorld = (2.0f * radius) / static_cast<float>(sunCascadeTileSize);
+        const float texelWorld = (2.0f * radius) / static_cast<float>(kShadowCascadeTileSize);
+        outCascadeTexelWorld[c] = texelWorld;
 
         // Snap frustum center in sun space to cascade texel grid to prevent edge shimmering
         const float cx = std::floor((centerX * rx + centerY * ry + centerZ * rz) / texelWorld) * texelWorld;
@@ -2277,22 +2447,34 @@ void PrepareDynamicShadowUniforms(GpuSceneUniforms& ubo,
     }
 
     ubo.sun_shadow_params[0] = 0.65f; // shadow strength
-    ubo.sun_shadow_params[1] = 1.0f / static_cast<float>(sunAtlasSize);
+    ubo.sun_shadow_params[1] = 1.0f / static_cast<float>(kShadowMapSize);
     ubo.sun_shadow_params[2] = ubo.sun_cascade_bias[0];
     ubo.sun_shadow_params[3] = 1.0f;  // shadows enabled
 
-    // 2. Local Omni / Spot Shadow Map Selection (up to 4 highest-priority local lights: flashlight, room lamps)
-    // SRC: ChromeEngine2.c:59291-59375 (ELightType: 1/2=Omni, 3/4/5=Spot), 311675-311775 (FUN_10238280 CShadowMapMgr)
+    // 2. Local Omni / Spot Shadow Map Selection with Camera Frustum Culling + Sticky LRU Slot Assignment (Etap 11.2)
+    // SRC: ChromeEngine2.c:59291-59375 (ELightType: 1/2=Omni, 3/4/5=Spot), 311675-311775 (FUN_10238280 CShadowMapMgr),
+    //      285334 (FUN_10217a30 frustum), 272599-272645 (FUN_10203020/102030f0 AABB cull),
+    //      Original/JavaChromeEngine/LightObject.java:48-115, docs/re/E11-02-shadow-pipeline-optimization.md §4.3
     for (uint32_t i = 0; i < kMaxSceneDynamicLights; ++i) {
         ubo.dyn_light_extra[i][1] = 0.0f; // 0 => no local shadow map
         ubo.dyn_light_extra[i][2] = 0.0f;
         ubo.dyn_light_extra[i][3] = 0.0f;
     }
+    if (!gfxParams_.enableLocalShadows) {
+        return;
+    }
+
+    const FrustumPlanes camFrustum = ExtractFrustumPlanesFromViewProj(ubo.view_proj);
 
     struct LocalShadowCandidate {
         uint32_t lightIndex = 0;
         bool isSpot = false;
         float score = 0.0f;
+        float pos[3] = {0.0f, 0.0f, 0.0f};
+        float dir[3] = {0.0f, 0.0f, -1.0f};
+        float nearP = 0.0f;
+        float farP = 0.0f;
+        float normalBias = 0.0f;
     };
     std::vector<LocalShadowCandidate> candidates;
     candidates.reserve(lightCount);
@@ -2307,15 +2489,57 @@ void PrepareDynamicShadowUniforms(GpuSceneUniforms& ubo,
                           ubo.dyn_light_color_type[i][2] * 0.114f;
         if (lum < 0.02f) continue;
 
-        const float dx = ubo.dyn_light_pos_range[i][0] - ubo.camera_pos[0];
-        const float dy = ubo.dyn_light_pos_range[i][1] - ubo.camera_pos[1];
-        const float dz = ubo.dyn_light_pos_range[i][2] - ubo.camera_pos[2];
+        const float pos[3] = {
+            ubo.dyn_light_pos_range[i][0],
+            ubo.dyn_light_pos_range[i][1],
+            ubo.dyn_light_pos_range[i][2],
+        };
+        const float dx = pos[0] - ubo.camera_pos[0];
+        const float dy = pos[1] - ubo.camera_pos[1];
+        const float dz = pos[2] - ubo.camera_pos[2];
         const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
         if (dist > range + 2500.0f) continue;
 
+        // Cull local lights whose bounding sphere AABB lies completely outside the camera frustum
+        // SRC: ChromeEngine2.c:285334 (FUN_10217a30), 272599-272645 (FUN_10203020/102030f0)
+        const float sphereHalf[3] = {range, range, range};
+        if (camFrustum.valid && !TestWorldAabbInFrustum(camFrustum, pos, sphereHalf)) {
+            continue;
+        }
+
         const bool isSpot = (lType > 2.5f);
         const float score = (isSpot ? 3.5f : 1.0f) * lum * range / (dist + 150.0f);
-        candidates.push_back({i, isSpot, score});
+        const float nearP = isSpot ? std::clamp(range * 0.015f, 10.0f, 25.0f)
+                                   : std::clamp(range * 0.025f, 10.0f, 25.0f);
+        const float farP = std::max(range, nearP + 20.0f);
+        const float normalBias = std::clamp(range * 0.008f, 2.0f, 8.0f);
+
+        LocalShadowCandidate cand{};
+        cand.lightIndex = i;
+        cand.isSpot = isSpot;
+        cand.score = score;
+        cand.pos[0] = pos[0];
+        cand.pos[1] = pos[1];
+        cand.pos[2] = pos[2];
+        cand.nearP = nearP;
+        cand.farP = farP;
+        cand.normalBias = normalBias;
+        if (isSpot) {
+            float sxDir = ubo.dyn_light_dir_min[i][0];
+            float syDir = ubo.dyn_light_dir_min[i][1];
+            float szDir = ubo.dyn_light_dir_min[i][2];
+            const float dLen2 = sxDir * sxDir + syDir * syDir + szDir * szDir;
+            if (dLen2 < 1e-6f) {
+                sxDir = 0.0f; syDir = 0.0f; szDir = -1.0f;
+            } else {
+                const float invD = 1.0f / std::sqrt(dLen2);
+                sxDir *= invD; syDir *= invD; szDir *= invD;
+            }
+            cand.dir[0] = sxDir;
+            cand.dir[1] = syDir;
+            cand.dir[2] = szDir;
+        }
+        candidates.push_back(cand);
     }
 
     if (candidates.size() > kMaxLocalShadowLights) {
@@ -2326,6 +2550,71 @@ void PrepareDynamicShadowUniforms(GpuSceneUniforms& ubo,
                               return a.score > b.score;
                           });
         candidates.resize(kMaxLocalShadowLights);
+    }
+
+    // Sticky LRU Slot Assignment: keep lights pinned to their cached atlas row when their projection matches
+    // SRC: docs/re/E11-02-shadow-pipeline-optimization.md §4.3
+    bool slotClaimed[kMaxLocalShadowLights] = {};
+    int32_t assignedSlot[kMaxLocalShadowLights] = {-1, -1, -1, -1};
+    bool matchedCachedProj[kMaxLocalShadowLights] = {};
+
+    // Phase 1: Match candidates against valid existing cache slots
+    for (size_t ci = 0; ci < candidates.size(); ++ci) {
+        const auto& cand = candidates[ci];
+        for (uint32_t s = 0; s < kMaxLocalShadowLights; ++s) {
+            const auto& cs = localShadowCache_[s];
+            if (!cs.valid || slotClaimed[s] || cs.is_omni != !cand.isSpot) {
+                continue;
+            }
+            if (std::fabs(cand.pos[0] - cs.pos[0]) >= 0.5f ||
+                std::fabs(cand.pos[1] - cs.pos[1]) >= 0.5f ||
+                std::fabs(cand.pos[2] - cs.pos[2]) >= 0.5f) {
+                continue;
+            }
+            if (std::fabs(cand.farP - cs.range) >= 0.5f ||
+                std::fabs(cand.nearP - cs.near_plane) >= 0.1f) {
+                continue;
+            }
+            if (cand.isSpot) {
+                const float dotDir = cand.dir[0] * cs.dir[0] +
+                                     cand.dir[1] * cs.dir[1] +
+                                     cand.dir[2] * cs.dir[2];
+                if (dotDir <= 0.99995f) {
+                    continue;
+                }
+            }
+            slotClaimed[s] = true;
+            assignedSlot[ci] = static_cast<int32_t>(s);
+            matchedCachedProj[ci] = true;
+            break;
+        }
+    }
+
+    // Phase 2: Assign remaining candidates to invalid slots first, then least-recently-used unclaimed slot
+    for (size_t ci = 0; ci < candidates.size(); ++ci) {
+        if (assignedSlot[ci] >= 0) continue;
+        int32_t chosen = -1;
+        for (uint32_t s = 0; s < kMaxLocalShadowLights; ++s) {
+            if (!slotClaimed[s] && !localShadowCache_[s].valid) {
+                chosen = static_cast<int32_t>(s);
+                break;
+            }
+        }
+        if (chosen < 0) {
+            uint64_t oldestFrame = UINT64_MAX;
+            for (uint32_t s = 0; s < kMaxLocalShadowLights; ++s) {
+                if (slotClaimed[s]) continue;
+                if (chosen < 0 || localShadowCache_[s].last_used_frame < oldestFrame) {
+                    oldestFrame = localShadowCache_[s].last_used_frame;
+                    chosen = static_cast<int32_t>(s);
+                }
+            }
+        }
+        if (chosen >= 0) {
+            slotClaimed[chosen] = true;
+            assignedSlot[ci] = chosen;
+            matchedCachedProj[ci] = false;
+        }
     }
 
     // 6 cube face (dir, upHint) pairs matching scene3d.frag analytical projection (+X,-X,+Y,-Y,+Z,-Z)
@@ -2346,81 +2635,162 @@ void PrepareDynamicShadowUniforms(GpuSceneUniforms& ubo,
         {0.0f, 1.0f,  0.0f},
     };
 
-    for (uint32_t s = 0; s < static_cast<uint32_t>(candidates.size()); ++s) {
-        const uint32_t li = candidates[s].lightIndex;
-        const bool isSpot = candidates[s].isSpot;
-        const float pos[3] = {
-            ubo.dyn_light_pos_range[li][0],
-            ubo.dyn_light_pos_range[li][1],
-            ubo.dyn_light_pos_range[li][2],
+    for (size_t ci = 0; ci < candidates.size(); ++ci) {
+        if (assignedSlot[ci] < 0) continue;
+        const auto& cand = candidates[ci];
+        const uint32_t slotIdx = static_cast<uint32_t>(assignedSlot[ci]);
+        const bool isMatched = matchedCachedProj[ci];
+        const auto& cs = localShadowCache_[slotIdx];
+
+        // When reusing a cached projection, keep exact cached projection parameters so UBO matrices match stored depth
+        const float projPos[3] = {
+            isMatched ? cs.pos[0] : cand.pos[0],
+            isMatched ? cs.pos[1] : cand.pos[1],
+            isMatched ? cs.pos[2] : cand.pos[2],
         };
-        const float range = std::max(30.0f, ubo.dyn_light_pos_range[li][3]);
-        const float nearP = isSpot ? std::clamp(range * 0.015f, 10.0f, 25.0f)
-                                   : std::clamp(range * 0.025f, 10.0f, 25.0f);
-        const float farP = std::max(range, nearP + 20.0f);
-        const float normalBias = std::clamp(range * 0.008f, 2.0f, 8.0f);
+        const float projDir[3] = {
+            isMatched ? cs.dir[0] : cand.dir[0],
+            isMatched ? cs.dir[1] : cand.dir[1],
+            isMatched ? cs.dir[2] : cand.dir[2],
+        };
+        const float projNear = isMatched ? cs.near_plane : cand.nearP;
+        const float projFar = isMatched ? cs.range : cand.farP;
 
-        ubo.dyn_light_extra[li][1] = static_cast<float>(s + 1u); // 1..4 => slot 0..3
-        ubo.dyn_light_extra[li][2] = nearP;
-        ubo.dyn_light_extra[li][3] = normalBias;
+        ubo.dyn_light_extra[cand.lightIndex][1] = static_cast<float>(slotIdx + 1u); // 1..4 => slot 0..3
+        ubo.dyn_light_extra[cand.lightIndex][2] = projNear;
+        ubo.dyn_light_extra[cand.lightIndex][3] = cand.normalBias;
 
-        const uint32_t baseMatIdx = kSunShadowCascadeCount + s * kLocalShadowFacesPerLight;
-        if (isSpot) {
-            float dir[3] = {
-                ubo.dyn_light_dir_min[li][0],
-                ubo.dyn_light_dir_min[li][1],
-                ubo.dyn_light_dir_min[li][2],
-            };
-            const float dLen2 = dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2];
-            if (dLen2 < 1e-6f) {
-                dir[0] = 0.0f; dir[1] = 0.0f; dir[2] = -1.0f;
-            }
-            const float dLen = std::sqrt(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]);
+        const uint32_t baseMatIdx = kSunShadowCascadeCount + slotIdx * kLocalShadowFacesPerLight;
+        if (cand.isSpot) {
             const float upH[3] = {
                 0.0f,
-                (std::fabs(dir[1] / dLen) > 0.98f) ? 0.0f : 1.0f,
-                (std::fabs(dir[1] / dLen) > 0.98f) ? 1.0f : 0.0f,
+                (std::fabs(projDir[1]) > 0.98f) ? 0.0f : 1.0f,
+                (std::fabs(projDir[1]) > 0.98f) ? 1.0f : 0.0f,
             };
-            BuildLocalShadowPerspectiveVP(pos, dir, upH, nearP, farP, ubo.shadow_vp[baseMatIdx]);
+            BuildLocalShadowPerspectiveVP(projPos, projDir, upH, projNear, projFar, ubo.shadow_vp[baseMatIdx]);
         } else {
             for (uint32_t f = 0; f < kLocalShadowFacesPerLight; ++f) {
-                BuildLocalShadowPerspectiveVP(pos, kCubeDirs[f], kCubeUps[f], nearP, farP,
+                BuildLocalShadowPerspectiveVP(projPos, kCubeDirs[f], kCubeUps[f], projNear, projFar,
                                               ubo.shadow_vp[baseMatIdx + f]);
             }
         }
 
-        PreparedLocalShadowSlot info{};
-        info.light_index = li;
-        info.slot_index = s;
-        info.is_omni = !isSpot;
-        info.pos[0] = pos[0];
-        info.pos[1] = pos[1];
-        info.pos[2] = pos[2];
-        info.range = farP;
+        LocalShadowSlotInfo info{};
+        info.light_index = cand.lightIndex;
+        info.slot_index = slotIdx;
+        info.is_omni = !cand.isSpot;
+        info.matched_cached_projection = isMatched;
+        info.pos[0] = projPos[0];
+        info.pos[1] = projPos[1];
+        info.pos[2] = projPos[2];
+        info.dir[0] = projDir[0];
+        info.dir[1] = projDir[1];
+        info.dir[2] = projDir[2];
+        info.range = projFar;
+        info.near_plane = projNear;
         outLocalSlots.push_back(info);
     }
 }
 
-bool TestWorldAabbIntersectsSphere(const float center[3],
-                                  const float halfExtents[3],
-                                  const float spherePos[3],
-                                  float radius) {
-    float distSq = 0.0f;
-    for (int a = 0; a < 3; ++a) {
-        const float d = std::fabs(spherePos[a] - center[a]) - halfExtents[a];
-        if (d > 0.0f) {
-            distSq += d * d;
+void RuntimeVulkanRenderer::CollectShadowCasters(const GpuSceneUniforms& uniforms,
+                                                 const std::vector<VulkanDrawItem>& drawItems) {
+    // Etap 11.2: Collect and sort shadow casters once per frame, split into opaque vs alpha-test lists.
+    // SRC: ChromeEngine2.c:311579-311775 (FUN_10238020/10238280 CShadowMapMgr), 323909-324007 (FUN_102486a0 DrawMultiPass),
+    //      20468 (EFlags._ALWAYS_ON_TOP), 46314 (FUN_10046250 CTrees), 321139-321155 (FUN_10242f80 anim frame),
+    //      Original/Data/Materials/Templates/_DrzewoKorona.mtt:15,30, docs/re/E11-02-shadow-pipeline-optimization.md §4.1
+    shadowOpaqueCasters_.clear();
+    shadowAlphaTestCasters_.clear();
+
+    for (const auto& item : drawItems) {
+        if (item.mesh_handle >= meshes_.size() || item.material_binding >= materialSets_.size()) {
+            continue;
+        }
+        // Multi-pass passes > 0 rasterize identical geometry a second time; pass 0 suffices for depth shadows
+        // SRC: ChromeEngine2.c:323909-324007 (FUN_102486a0 RD3DSurface::DrawMultiPass)
+        if (item.pass_index > 0u) {
+            continue;
+        }
+        const bool isSky = item.is_sky || (item.sort_bucket == SortBucket::Background);
+        // Tree canopies (_DrzewoKorona.mtt / TreeInst.vsh) are unlit + AlphaTest Opaque and must still cast shadows.
+        // SRC: Original/Data/Materials/Templates/_DrzewoKorona.mtt:15,30, ChromeEngine2.c:20468,46314
+        const bool skipUnlit = item.unlit && !item.is_tree;
+        if (isSky || item.follow_camera_translation || item.always_on_top || skipUnlit ||
+            item.blend_mode != BlendMode::Opaque) {
+            continue;
+        }
+        const auto& mesh = meshes_[item.mesh_handle];
+        const uint32_t idxCount = (item.index_count > 0u) ? item.index_count : mesh.index_count;
+        if (idxCount == 0u) {
+            continue;
+        }
+
+        ShadowCasterEntry entry{};
+        entry.item = &item;
+        entry.idx_count = idxCount;
+        entry.mesh_handle = item.mesh_handle;
+        entry.is_terrain = item.is_terrain;
+
+        const float* bMin = item.has_custom_bounds ? item.custom_aabb_min : (mesh.has_aabb ? mesh.aabb_min : nullptr);
+        const float* bMax = item.has_custom_bounds ? item.custom_aabb_max : (mesh.has_aabb ? mesh.aabb_max : nullptr);
+        if (bMin && bMax) {
+            const float lcx = 0.5f * (bMin[0] + bMax[0]);
+            const float lcy = 0.5f * (bMin[1] + bMax[1]);
+            const float lcz = 0.5f * (bMin[2] + bMax[2]);
+            const float lhx = 0.5f * (bMax[0] - bMin[0]);
+            const float lhy = 0.5f * (bMax[1] - bMin[1]);
+            const float lhz = 0.5f * (bMax[2] - bMin[2]);
+            const float* m = item.model;
+            entry.wc[0] = m[0] * lcx + m[4] * lcy + m[8]  * lcz + m[12];
+            entry.wc[1] = m[1] * lcx + m[5] * lcy + m[9]  * lcz + m[13];
+            entry.wc[2] = m[2] * lcx + m[6] * lcy + m[10] * lcz + m[14];
+            entry.wh[0] = std::fabs(m[0]) * lhx + std::fabs(m[4]) * lhy + std::fabs(m[8])  * lhz;
+            entry.wh[1] = std::fabs(m[1]) * lhx + std::fabs(m[5]) * lhy + std::fabs(m[9])  * lhz;
+            entry.wh[2] = std::fabs(m[2]) * lhx + std::fabs(m[6]) * lhy + std::fabs(m[10]) * lhz;
+            entry.world_max_extent = 2.0f * std::max({entry.wh[0], entry.wh[1], entry.wh[2]});
+            entry.world_radius = std::sqrt(entry.wh[0] * entry.wh[0] +
+                                           entry.wh[1] * entry.wh[1] +
+                                           entry.wh[2] * entry.wh[2]);
+            entry.has_aabb = true;
+        }
+
+        if (item.alpha_op == AlphaCompareOp::None) {
+            entry.material_binding = item.material_binding;
+            shadowOpaqueCasters_.push_back(entry);
+        } else {
+            uint32_t activeBinding = item.material_binding;
+            if (item.anim_frame_count > 1u && item.anim_fps > 0.0f) {
+                // SRC: ChromeEngine2.c:321139-321155 (FUN_10242f80 SetTexture)
+                const uint32_t frameIdx = static_cast<uint32_t>(
+                    std::max(0.0f, uniforms.camera_pos[3] * item.anim_fps)) % item.anim_frame_count;
+                if (frameIdx < kMaxMaterialAnimFrames &&
+                    item.anim_material_bindings[frameIdx] != 0u &&
+                    item.anim_material_bindings[frameIdx] < materialSets_.size()) {
+                    activeBinding = item.anim_material_bindings[frameIdx];
+                }
+            }
+            entry.material_binding = activeBinding;
+            shadowAlphaTestCasters_.push_back(entry);
         }
     }
-    return distSq <= radius * radius;
-}
 
-} // namespace
+    std::sort(shadowOpaqueCasters_.begin(), shadowOpaqueCasters_.end(),
+              [](const ShadowCasterEntry& a, const ShadowCasterEntry& b) {
+                  if (a.mesh_handle != b.mesh_handle) return a.mesh_handle < b.mesh_handle;
+                  return a.item->first_index < b.item->first_index;
+              });
+    std::sort(shadowAlphaTestCasters_.begin(), shadowAlphaTestCasters_.end(),
+              [](const ShadowCasterEntry& a, const ShadowCasterEntry& b) {
+                  if (a.material_binding != b.material_binding) return a.material_binding < b.material_binding;
+                  if (a.mesh_handle != b.mesh_handle) return a.mesh_handle < b.mesh_handle;
+                  return a.item->first_index < b.item->first_index;
+              });
+}
 
 void RuntimeVulkanRenderer::RecordShadowPass(VkCommandBuffer cmd,
                                              const GpuSceneUniforms& uniforms,
-                                             const std::vector<VulkanDrawItem>& drawItems) {
-    if (shadowRenderPass_ == nullptr || shadowFramebuffer_ == nullptr || shadowPipeline_ == nullptr) {
+                                             const float cascadeTexelWorld[kSunShadowCascadeCount]) {
+    if (shadowRenderPass_ == nullptr || shadowFramebuffer_ == nullptr ||
+        shadowOpaquePipeline_ == nullptr || shadowAlphaTestPipeline_ == nullptr) {
         return;
     }
     const auto& vk = loader_.Fn();
@@ -2441,239 +2811,127 @@ void RuntimeVulkanRenderer::RecordShadowPass(VkCommandBuffer cmd,
     BeginDebugLabel(cmd, "SunCSMShadowAtlas", 0.95f, 0.75f, 0.15f);
     vk.vkCmdBeginRenderPass(cmd, &rpBegin, VK_SUBPASS_CONTENTS_INLINE);
 
-    vk.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowPipeline_);
     vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_,
                                0, 1, &sceneDescriptorSets_[currentFrame_], 0, nullptr);
 
-    // Pre-collect eligible shadow casters and their world-space AABBs once across all 4 CSM cascades
-    struct ShadowCaster {
-        const VulkanDrawItem* item = nullptr;
-        uint32_t idxCount = 0;
-        bool hasAabb = false;
-        float wc[3] = {0.0f, 0.0f, 0.0f};
-        float wh[3] = {0.0f, 0.0f, 0.0f};
-    };
-    std::vector<ShadowCaster> casters;
-    casters.reserve(drawItems.size());
-    for (const auto& item : drawItems) {
-        if (item.mesh_handle >= meshes_.size() || item.material_binding >= materialSets_.size()) {
-            continue;
-        }
-        const bool isSky = item.is_sky || (item.sort_bucket == SortBucket::Background);
-        // Tree canopies (_DrzewoKorona.mtt / TreeInst.vsh) are unlit + AlphaTest Opaque and must still cast shadows.
-        // SRC: Data/Materials/Templates/_DrzewoKorona.mtt:15,30 (TreeInst.vsh, AlphaFunc("gequal", 128)),
-        //      ChromeEngine2.c:46314 (FUN_10046250 CTrees)
-        const bool skipUnlit = item.unlit && !item.is_tree;
-        if (isSky || item.follow_camera_translation || item.always_on_top || skipUnlit ||
-            item.blend_mode != BlendMode::Opaque) {
-            continue;
-        }
-        const auto& mesh = meshes_[item.mesh_handle];
-        const uint32_t idxCount = (item.index_count > 0) ? item.index_count : mesh.index_count;
-        if (idxCount == 0) {
-            continue;
-        }
-        ShadowCaster c{};
-        c.item = &item;
-        c.idxCount = idxCount;
-        const float* bMin = item.has_custom_bounds ? item.custom_aabb_min : (mesh.has_aabb ? mesh.aabb_min : nullptr);
-        const float* bMax = item.has_custom_bounds ? item.custom_aabb_max : (mesh.has_aabb ? mesh.aabb_max : nullptr);
-        if (bMin && bMax) {
-            const float lcx = 0.5f * (bMin[0] + bMax[0]);
-            const float lcy = 0.5f * (bMin[1] + bMax[1]);
-            const float lcz = 0.5f * (bMin[2] + bMax[2]);
-            const float lhx = 0.5f * (bMax[0] - bMin[0]);
-            const float lhy = 0.5f * (bMax[1] - bMin[1]);
-            const float lhz = 0.5f * (bMax[2] - bMin[2]);
-            const float* m = item.model;
-            c.wc[0] = m[0] * lcx + m[4] * lcy + m[8]  * lcz + m[12];
-            c.wc[1] = m[1] * lcx + m[5] * lcy + m[9]  * lcz + m[13];
-            c.wc[2] = m[2] * lcx + m[6] * lcy + m[10] * lcz + m[14];
-            c.wh[0] = std::fabs(m[0]) * lhx + std::fabs(m[4]) * lhy + std::fabs(m[8])  * lhz;
-            c.wh[1] = std::fabs(m[1]) * lhx + std::fabs(m[5]) * lhy + std::fabs(m[9])  * lhz;
-            c.wh[2] = std::fabs(m[2]) * lhx + std::fabs(m[6]) * lhy + std::fabs(m[10]) * lhz;
-            c.hasAabb = true;
-        }
-        casters.push_back(c);
-    }
+    // Minimum world-space object extent per CSM cascade in cascade texels (0.0 for cascade 0 preserves all near detail).
+    // SRC: ChromeEngine2.c:20193-20246 (FUN_1001a8e0 r_dist_cull), 46314 (FUN_10046250 CTrees visFar),
+    //      docs/re/E11-02-shadow-pipeline-optimization.md §4.2
+    static constexpr float kCascadeMinTexels[kSunShadowCascadeCount] = {0.0f, 2.0f, 3.0f, 4.5f};
 
-    VkDescriptorSet currentMatSet = nullptr;
-    uint32_t currentMeshHandle = UINT32_MAX;
-
+    FrustumPlanes cascadeFrustums[kSunShadowCascadeCount]{};
+    float minExtents[kSunShadowCascadeCount]{};
     for (uint32_t casc = 0; casc < kSunShadowCascadeCount; ++casc) {
-        const uint32_t tileX = (casc & 1u) * kShadowCascadeTileSize;
-        const uint32_t tileY = (casc >> 1u) * kShadowCascadeTileSize;
-        VkViewport vp{
-            static_cast<float>(tileX), static_cast<float>(tileY),
-            static_cast<float>(kShadowCascadeTileSize), static_cast<float>(kShadowCascadeTileSize),
-            0.0f, 1.0f
-        };
-        vk.vkCmdSetViewport(cmd, 0, 1, &vp);
-        VkRect2D sc{{static_cast<int32_t>(tileX), static_cast<int32_t>(tileY)},
-                    {kShadowCascadeTileSize, kShadowCascadeTileSize}};
-        vk.vkCmdSetScissor(cmd, 0, 1, &sc);
+        cascadeFrustums[casc] = ExtractFrustumPlanesFromViewProj(uniforms.shadow_vp[casc]);
+        minExtents[casc] = kCascadeMinTexels[casc] * std::max(0.0f, cascadeTexelWorld[casc]);
+    }
 
-        const FrustumPlanes shadowFrustum = ExtractFrustumPlanesFromViewProj(uniforms.shadow_vp[casc]);
-        for (const auto& c : casters) {
-            if (shadowFrustum.valid && c.hasAabb && !TestWorldAabbInFrustum(shadowFrustum, c.wc, c.wh)) {
-                continue;
-            }
-            const auto& item = *c.item;
-            const auto& mesh = meshes_[item.mesh_handle];
-
-            VkDescriptorSet matSet = materialSets_[item.material_binding];
-            if (matSet == nullptr) {
-                matSet = materialSets_[whiteMaterialBinding_];
-            }
-            if (matSet != currentMatSet) {
-                vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_,
-                                           1, 1, &matSet, 0, nullptr);
-                currentMatSet = matSet;
-            }
-
-            GpuDrawPushConstants pc{};
-            std::memcpy(pc.model, item.model, sizeof(pc.model));
-            pc.material_params[0] = static_cast<float>(casc);
-            pc.state_params[0] = static_cast<float>(static_cast<uint8_t>(item.alpha_op));
-            pc.state_params[1] = item.alpha_ref;
-            std::memcpy(pc.tint_rgba, item.tint_rgba, sizeof(pc.tint_rgba));
-            std::memcpy(pc.uv_transform, item.uv_transform, sizeof(pc.uv_transform));
-            vk.vkCmdPushConstants(cmd, pipelineLayout_,
-                                  VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                                  0, sizeof(GpuDrawPushConstants), &pc);
-
-            if (item.mesh_handle != currentMeshHandle) {
-                const VkDeviceSize vbOffset = 0;
-                const VkBuffer vb = ActiveVertexBuffer(mesh);
-                vk.vkCmdBindVertexBuffers(cmd, 0, 1, &vb, &vbOffset);
-                vk.vkCmdBindIndexBuffer(cmd, mesh.index_buffer.buffer, 0, VK_INDEX_TYPE_UINT32);
-                currentMeshHandle = item.mesh_handle;
-            }
-            vk.vkCmdDrawIndexed(cmd, c.idxCount, 1, item.first_index, 0, 0);
+    auto shouldCullInCascade = [&](const ShadowCasterEntry& c, uint32_t casc) -> bool {
+        if (cascadeFrustums[casc].valid && c.has_aabb &&
+            !TestWorldAabbInFrustum(cascadeFrustums[casc], c.wc, c.wh)) {
+            return true;
         }
-    }
-
-    vk.vkCmdEndRenderPass(cmd);
-    EndDebugLabel(cmd);
-}
-
-void RuntimeVulkanRenderer::RecordLocalShadowPass(VkCommandBuffer cmd,
-                                                  const GpuSceneUniforms& uniforms,
-                                                  const std::vector<LocalShadowSlotInfo>& localSlots,
-                                                  const std::vector<VulkanDrawItem>& drawItems) {
-    if (localSlots.empty() || shadowRenderPass_ == nullptr ||
-        localShadowFramebuffer_ == nullptr || shadowPipeline_ == nullptr) {
-        return;
-    }
-    const auto& vk = loader_.Fn();
-
-    VkClearValue clearDepth{};
-    clearDepth.depthStencil.depth = 1.0f;
-    clearDepth.depthStencil.stencil = 0;
-
-    VkRenderPassBeginInfo rpBegin{};
-    rpBegin.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
-    rpBegin.renderPass = shadowRenderPass_;
-    rpBegin.framebuffer = localShadowFramebuffer_;
-    rpBegin.renderArea.offset = {0, 0};
-    rpBegin.renderArea.extent = {kLocalShadowAtlasWidth, kLocalShadowAtlasHeight};
-    rpBegin.clearValueCount = 1;
-    rpBegin.pClearValues = &clearDepth;
-
-    BeginDebugLabel(cmd, "LocalOmniSpotShadowAtlas", 0.95f, 0.50f, 0.15f);
-    vk.vkCmdBeginRenderPass(cmd, &rpBegin, VK_SUBPASS_CONTENTS_INLINE);
-
-    vk.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowPipeline_);
-    vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_,
-                               0, 1, &sceneDescriptorSets_[currentFrame_], 0, nullptr);
-
-    struct LocalCaster {
-        const VulkanDrawItem* item = nullptr;
-        uint32_t idxCount = 0;
-        bool hasAabb = false;
-        float wc[3] = {0.0f, 0.0f, 0.0f};
-        float wh[3] = {0.0f, 0.0f, 0.0f};
+        if (!c.is_terrain && c.has_aabb) {
+            const float minExtent = minExtents[casc];
+            if (minExtent > 0.0f && c.world_max_extent < minExtent) {
+                ++framePerf_.shadowCulledSmall;
+                return true;
+            }
+            if (c.item->max_render_distance > 0.0f) {
+                const float dx = c.wc[0] - uniforms.camera_pos[0];
+                const float dy = c.wc[1] - uniforms.camera_pos[1];
+                const float dz = c.wc[2] - uniforms.camera_pos[2];
+                // SRC: ChromeEngine2.c:46314 (FUN_10046250 CTrees visFar) + 1500 cm (15 m) shadow-cast margin
+                const float maxD = c.item->max_render_distance + c.world_radius + 1500.0f;
+                if (dx * dx + dy * dy + dz * dz > maxD * maxD) {
+                    ++framePerf_.shadowCulledSmall;
+                    return true;
+                }
+            }
+        }
+        return false;
     };
-    std::vector<LocalCaster> allCasters;
-    allCasters.reserve(drawItems.size());
-    for (const auto& item : drawItems) {
-        if (item.mesh_handle >= meshes_.size() || item.material_binding >= materialSets_.size()) {
-            continue;
-        }
-        const bool isSky = item.is_sky || (item.sort_bucket == SortBucket::Background);
-        const bool skipUnlit = item.unlit && !item.is_tree;
-        if (isSky || item.follow_camera_translation || item.always_on_top || skipUnlit ||
-            item.blend_mode != BlendMode::Opaque) {
-            continue;
-        }
-        const auto& mesh = meshes_[item.mesh_handle];
-        const uint32_t idxCount = (item.index_count > 0) ? item.index_count : mesh.index_count;
-        if (idxCount == 0) {
-            continue;
-        }
-        LocalCaster c{};
-        c.item = &item;
-        c.idxCount = idxCount;
-        const float* bMin = item.has_custom_bounds ? item.custom_aabb_min : (mesh.has_aabb ? mesh.aabb_min : nullptr);
-        const float* bMax = item.has_custom_bounds ? item.custom_aabb_max : (mesh.has_aabb ? mesh.aabb_max : nullptr);
-        if (bMin && bMax) {
-            const float lcx = 0.5f * (bMin[0] + bMax[0]);
-            const float lcy = 0.5f * (bMin[1] + bMax[1]);
-            const float lcz = 0.5f * (bMin[2] + bMax[2]);
-            const float lhx = 0.5f * (bMax[0] - bMin[0]);
-            const float lhy = 0.5f * (bMax[1] - bMin[1]);
-            const float lhz = 0.5f * (bMax[2] - bMin[2]);
-            const float* m = item.model;
-            c.wc[0] = m[0] * lcx + m[4] * lcy + m[8]  * lcz + m[12];
-            c.wc[1] = m[1] * lcx + m[5] * lcy + m[9]  * lcz + m[13];
-            c.wc[2] = m[2] * lcx + m[6] * lcy + m[10] * lcz + m[14];
-            c.wh[0] = std::fabs(m[0]) * lhx + std::fabs(m[4]) * lhy + std::fabs(m[8])  * lhz;
-            c.wh[1] = std::fabs(m[1]) * lhx + std::fabs(m[5]) * lhy + std::fabs(m[9])  * lhz;
-            c.wh[2] = std::fabs(m[2]) * lhx + std::fabs(m[6]) * lhy + std::fabs(m[10]) * lhz;
-            c.hasAabb = true;
-        }
-        allCasters.push_back(c);
-    }
 
-    VkDescriptorSet currentMatSet = nullptr;
-    uint32_t currentMeshHandle = UINT32_MAX;
-    std::vector<const LocalCaster*> slotCasters;
+    // Pass 1: Opaque depth-only (single pipeline bind across all 4 cascades, no FS, no set 1 texture binds, 80 B PC)
+    if (!shadowOpaqueCasters_.empty()) {
+        vk.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowOpaquePipeline_);
+        uint32_t currentMeshHandle = UINT32_MAX;
 
-    for (const auto& slot : localSlots) {
-        slotCasters.clear();
-        for (const auto& c : allCasters) {
-            if (!c.hasAabb || TestWorldAabbIntersectsSphere(c.wc, c.wh, slot.pos, slot.range)) {
-                slotCasters.push_back(&c);
-            }
-        }
-        if (slotCasters.empty()) {
-            continue;
-        }
-
-        const uint32_t faceCount = slot.is_omni ? kLocalShadowFacesPerLight : 1u;
-        const uint32_t tileY = slot.slot_index * kLocalShadowTileSize;
-        for (uint32_t f = 0; f < faceCount; ++f) {
-            const uint32_t tileX = f * kLocalShadowTileSize;
+        for (uint32_t casc = 0; casc < kSunShadowCascadeCount; ++casc) {
+            const uint32_t tileX = (casc & 1u) * kShadowCascadeTileSize;
+            const uint32_t tileY = (casc >> 1u) * kShadowCascadeTileSize;
             VkViewport vp{
                 static_cast<float>(tileX), static_cast<float>(tileY),
-                static_cast<float>(kLocalShadowTileSize), static_cast<float>(kLocalShadowTileSize),
+                static_cast<float>(kShadowCascadeTileSize), static_cast<float>(kShadowCascadeTileSize),
                 0.0f, 1.0f
             };
             vk.vkCmdSetViewport(cmd, 0, 1, &vp);
             VkRect2D sc{{static_cast<int32_t>(tileX), static_cast<int32_t>(tileY)},
-                        {kLocalShadowTileSize, kLocalShadowTileSize}};
+                        {kShadowCascadeTileSize, kShadowCascadeTileSize}};
             vk.vkCmdSetScissor(cmd, 0, 1, &sc);
 
-            const uint32_t matIdx = kSunShadowCascadeCount + slot.slot_index * kLocalShadowFacesPerLight + f;
-            const FrustumPlanes faceFrustum = ExtractFrustumPlanesFromViewProj(uniforms.shadow_vp[matIdx]);
-            for (const LocalCaster* cp : slotCasters) {
-                if (faceFrustum.valid && cp->hasAabb && !TestWorldAabbInFrustum(faceFrustum, cp->wc, cp->wh)) {
+            for (const auto& c : shadowOpaqueCasters_) {
+                if (shouldCullInCascade(c, casc)) {
                     continue;
                 }
-                const auto& item = *cp->item;
-                const auto& mesh = meshes_[item.mesh_handle];
+                const auto& item = *c.item;
+                const auto& mesh = meshes_[c.mesh_handle];
 
-                VkDescriptorSet matSet = materialSets_[item.material_binding];
+                ShadowDepthPushConstants pc{};
+                std::memcpy(pc.model, item.model, sizeof(pc.model));
+                pc.material_params[0] = static_cast<float>(casc);
+                vk.vkCmdPushConstants(cmd, pipelineLayout_,
+                                      VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                                      0, sizeof(ShadowDepthPushConstants), &pc);
+
+                if (c.mesh_handle != currentMeshHandle) {
+                    const VkDeviceSize vbOffset = 0;
+                    const VkBuffer vb = ActiveVertexBuffer(mesh);
+                    vk.vkCmdBindVertexBuffers(cmd, 0, 1, &vb, &vbOffset);
+                    vk.vkCmdBindIndexBuffer(cmd, mesh.index_buffer.buffer, 0, VK_INDEX_TYPE_UINT32);
+                    currentMeshHandle = c.mesh_handle;
+                }
+                // SRC: ChromeEngine2.c:35261-35470 (FUN_10031db0), 21104-21107 (DAT_104187d0 minLod per shadow cascade)
+                const uint32_t drawFirstIdx = (item.shadow_cascade_index_count[casc] > 0u)
+                                                  ? item.shadow_cascade_first_index[casc]
+                                                  : item.first_index;
+                const uint32_t drawIdxCount = (item.shadow_cascade_index_count[casc] > 0u)
+                                                  ? item.shadow_cascade_index_count[casc]
+                                                  : c.idx_count;
+                vk.vkCmdDrawIndexed(cmd, drawIdxCount, 1, drawFirstIdx, item.vertex_offset, 0);
+                ++framePerf_.shadowDrawsOpaque;
+                framePerf_.shadowTris += static_cast<uint64_t>(drawIdxCount / 3u);
+            }
+        }
+    }
+
+    // Pass 2: Alpha-test (trees/fences drawn after opaque solids for Early-Z, cached material descriptor set)
+    if (!shadowAlphaTestCasters_.empty()) {
+        vk.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowAlphaTestPipeline_);
+        VkDescriptorSet currentMatSet = nullptr;
+        uint32_t currentMeshHandle = UINT32_MAX;
+
+        for (uint32_t casc = 0; casc < kSunShadowCascadeCount; ++casc) {
+            const uint32_t tileX = (casc & 1u) * kShadowCascadeTileSize;
+            const uint32_t tileY = (casc >> 1u) * kShadowCascadeTileSize;
+            VkViewport vp{
+                static_cast<float>(tileX), static_cast<float>(tileY),
+                static_cast<float>(kShadowCascadeTileSize), static_cast<float>(kShadowCascadeTileSize),
+                0.0f, 1.0f
+            };
+            vk.vkCmdSetViewport(cmd, 0, 1, &vp);
+            VkRect2D sc{{static_cast<int32_t>(tileX), static_cast<int32_t>(tileY)},
+                        {kShadowCascadeTileSize, kShadowCascadeTileSize}};
+            vk.vkCmdSetScissor(cmd, 0, 1, &sc);
+
+            for (const auto& c : shadowAlphaTestCasters_) {
+                if (shouldCullInCascade(c, casc)) {
+                    continue;
+                }
+                const auto& item = *c.item;
+                const auto& mesh = meshes_[c.mesh_handle];
+
+                VkDescriptorSet matSet = materialSets_[c.material_binding];
                 if (matSet == nullptr) {
                     matSet = materialSets_[whiteMaterialBinding_];
                 }
@@ -2685,7 +2943,7 @@ void RuntimeVulkanRenderer::RecordLocalShadowPass(VkCommandBuffer cmd,
 
                 GpuDrawPushConstants pc{};
                 std::memcpy(pc.model, item.model, sizeof(pc.model));
-                pc.material_params[0] = static_cast<float>(matIdx);
+                pc.material_params[0] = static_cast<float>(casc);
                 pc.state_params[0] = static_cast<float>(static_cast<uint8_t>(item.alpha_op));
                 pc.state_params[1] = item.alpha_ref;
                 std::memcpy(pc.tint_rgba, item.tint_rgba, sizeof(pc.tint_rgba));
@@ -2694,16 +2952,299 @@ void RuntimeVulkanRenderer::RecordLocalShadowPass(VkCommandBuffer cmd,
                                       VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                                       0, sizeof(GpuDrawPushConstants), &pc);
 
-                if (item.mesh_handle != currentMeshHandle) {
+                if (c.mesh_handle != currentMeshHandle) {
                     const VkDeviceSize vbOffset = 0;
                     const VkBuffer vb = ActiveVertexBuffer(mesh);
                     vk.vkCmdBindVertexBuffers(cmd, 0, 1, &vb, &vbOffset);
                     vk.vkCmdBindIndexBuffer(cmd, mesh.index_buffer.buffer, 0, VK_INDEX_TYPE_UINT32);
-                    currentMeshHandle = item.mesh_handle;
+                    currentMeshHandle = c.mesh_handle;
                 }
-                vk.vkCmdDrawIndexed(cmd, cp->idxCount, 1, item.first_index, 0, 0);
+                const uint32_t drawFirstIdx = (item.shadow_cascade_index_count[casc] > 0u)
+                                                  ? item.shadow_cascade_first_index[casc]
+                                                  : item.first_index;
+                const uint32_t drawIdxCount = (item.shadow_cascade_index_count[casc] > 0u)
+                                                  ? item.shadow_cascade_index_count[casc]
+                                                  : c.idx_count;
+                vk.vkCmdDrawIndexed(cmd, drawIdxCount, 1, drawFirstIdx, item.vertex_offset, 0);
+                ++framePerf_.shadowDrawsAlphaTest;
+                framePerf_.shadowTris += static_cast<uint64_t>(drawIdxCount / 3u);
             }
         }
+    }
+
+    vk.vkCmdEndRenderPass(cmd);
+    EndDebugLabel(cmd);
+}
+
+void RuntimeVulkanRenderer::RecordLocalShadowPass(VkCommandBuffer cmd,
+                                                  const GpuSceneUniforms& uniforms,
+                                                  const std::vector<LocalShadowSlotInfo>& localSlots) {
+    if (localSlots.empty() || localShadowRenderPass_ == nullptr || localShadowFramebuffer_ == nullptr ||
+        shadowOpaquePipeline_ == nullptr || shadowAlphaTestPipeline_ == nullptr) {
+        return;
+    }
+    const auto& vk = loader_.Fn();
+
+    // Etap 11.2: Per-slot order-independent 64-bit caster fingerprint (includes vertex_revision for skinned/ragdoll meshes)
+    // SRC: ChromeEngine2.c:311675-311775 (FUN_10238280 CShadowMapMgr), docs/re/E11-02-shadow-pipeline-optimization.md §4.3
+    auto hashCaster = [&](const ShadowCasterEntry& c, bool isAlphaTest) -> uint64_t {
+        const auto& item = *c.item;
+        const auto& mesh = meshes_[c.mesh_handle];
+        uint64_t h = SplitMix64(static_cast<uint64_t>(c.mesh_handle) | (isAlphaTest ? (1ull << 63u) : 0ull));
+        h = HashMix(h, mesh.vertex_revision);
+        h = HashMix(h, (static_cast<uint64_t>(item.first_index) << 32u) | static_cast<uint64_t>(c.idx_count));
+        for (int k = 0; k < 16; ++k) {
+            const double scale = (k >= 12 && k <= 14) ? 100.0 : 10000.0; // 0.01 cm pos, 1e-4 rot/scale
+            h = HashMix(h, QuantizeFloatToU64(item.model[k], scale));
+        }
+        if (isAlphaTest) {
+            h = HashMix(h, static_cast<uint64_t>(c.material_binding));
+            h = HashMix(h, static_cast<uint64_t>(static_cast<uint8_t>(item.alpha_op)));
+            h = HashMix(h, QuantizeFloatToU64(item.alpha_ref, 10000.0));
+            h = HashMix(h, QuantizeFloatToU64(item.tint_rgba[3], 10000.0));
+        }
+        return h;
+    };
+
+    struct PreparedSlotWork {
+        const LocalShadowSlotInfo* slot = nullptr;
+        std::vector<const ShadowCasterEntry*> opaqueCasters;
+        std::vector<const ShadowCasterEntry*> alphaTestCasters;
+        uint64_t castersHash = 0u;
+        uint32_t totalCount = 0u;
+        bool dirty = false;
+    };
+
+    std::vector<PreparedSlotWork> slotWork(localSlots.size());
+    bool anyDirty = false;
+
+    for (size_t si = 0; si < localSlots.size(); ++si) {
+        const auto& slot = localSlots[si];
+        auto& work = slotWork[si];
+        work.slot = &slot;
+
+        uint64_t sumHash = 0u;
+        uint64_t xorHash = 0u;
+        for (const auto& c : shadowOpaqueCasters_) {
+            if (!c.has_aabb || TestWorldAabbIntersectsSphere(c.wc, c.wh, slot.pos, slot.range)) {
+                work.opaqueCasters.push_back(&c);
+                const uint64_t ch = hashCaster(c, false);
+                sumHash += ch;
+                xorHash ^= ch;
+            }
+        }
+        for (const auto& c : shadowAlphaTestCasters_) {
+            if (!c.has_aabb || TestWorldAabbIntersectsSphere(c.wc, c.wh, slot.pos, slot.range)) {
+                work.alphaTestCasters.push_back(&c);
+                const uint64_t ch = hashCaster(c, true);
+                sumHash += ch;
+                xorHash ^= ch;
+            }
+        }
+
+        work.totalCount = static_cast<uint32_t>(work.opaqueCasters.size() + work.alphaTestCasters.size());
+        work.castersHash = SplitMix64(sumHash ^ SplitMix64(xorHash) ^
+                                      (static_cast<uint64_t>(work.totalCount) * 0x517CC1B727220A95ull));
+
+        auto& cache = localShadowCache_[slot.slot_index];
+        const bool isHit = cache.valid && slot.matched_cached_projection &&
+                           cache.casters_hash == work.castersHash &&
+                           cache.caster_count == work.totalCount;
+        if (isHit) {
+            ++framePerf_.localShadowCacheHits;
+            cache.last_used_frame = frameCounter_;
+            work.dirty = false;
+        } else {
+            ++framePerf_.localShadowCacheMisses;
+            work.dirty = true;
+            anyDirty = true;
+        }
+    }
+
+    // Zero render pass overhead when every active local light slot is a cache hit!
+    if (!anyDirty) {
+        return;
+    }
+
+    VkRenderPassBeginInfo rpBegin{};
+    rpBegin.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+    rpBegin.renderPass = localShadowRenderPass_;
+    rpBegin.framebuffer = localShadowFramebuffer_;
+    rpBegin.renderArea.offset = {0, 0};
+    rpBegin.renderArea.extent = {kLocalShadowAtlasWidth, kLocalShadowAtlasHeight};
+    rpBegin.clearValueCount = 0;
+    rpBegin.pClearValues = nullptr;
+
+    BeginDebugLabel(cmd, "LocalOmniSpotShadowAtlas", 0.95f, 0.50f, 0.15f);
+    vk.vkCmdBeginRenderPass(cmd, &rpBegin, VK_SUBPASS_CONTENTS_INLINE);
+
+    vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_,
+                               0, 1, &sceneDescriptorSets_[currentFrame_], 0, nullptr);
+
+    VkPipeline currentPipe = nullptr;
+    VkDescriptorSet currentMatSet = nullptr;
+    uint32_t currentMeshHandle = UINT32_MAX;
+
+    for (const auto& work : slotWork) {
+        if (!work.dirty) {
+            continue;
+        }
+        const auto& slot = *work.slot;
+        const uint32_t faceCount = slot.is_omni ? kLocalShadowFacesPerLight : 1u;
+        const uint32_t tileY = slot.slot_index * kLocalShadowTileSize;
+
+        // Always clear dirty slot's tile strip (even when totalCount == 0 to avoid stale shadow ghosts)
+        // SRC: docs/re/E11-02-shadow-pipeline-optimization.md §4.3
+        VkClearAttachment clearAtt{};
+        clearAtt.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+        clearAtt.clearValue.depthStencil.depth = 1.0f;
+        clearAtt.clearValue.depthStencil.stencil = 0;
+
+        VkClearRect clearRect{};
+        clearRect.rect.offset = {0, static_cast<int32_t>(tileY)};
+        clearRect.rect.extent = {faceCount * kLocalShadowTileSize, kLocalShadowTileSize};
+        clearRect.baseArrayLayer = 0;
+        clearRect.layerCount = 1;
+        vk.vkCmdClearAttachments(cmd, 1, &clearAtt, 1, &clearRect);
+
+        if (work.totalCount > 0u) {
+            FrustumPlanes faceFrustums[kLocalShadowFacesPerLight]{};
+            for (uint32_t f = 0; f < faceCount; ++f) {
+                const uint32_t matIdx = kSunShadowCascadeCount + slot.slot_index * kLocalShadowFacesPerLight + f;
+                faceFrustums[f] = ExtractFrustumPlanesFromViewProj(uniforms.shadow_vp[matIdx]);
+            }
+
+            // Opaque depth-only pass for dirty slot
+            if (!work.opaqueCasters.empty()) {
+                if (currentPipe != shadowOpaquePipeline_) {
+                    vk.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowOpaquePipeline_);
+                    currentPipe = shadowOpaquePipeline_;
+                    currentMeshHandle = UINT32_MAX;
+                }
+                for (uint32_t f = 0; f < faceCount; ++f) {
+                    const uint32_t tileX = f * kLocalShadowTileSize;
+                    VkViewport vp{
+                        static_cast<float>(tileX), static_cast<float>(tileY),
+                        static_cast<float>(kLocalShadowTileSize), static_cast<float>(kLocalShadowTileSize),
+                        0.0f, 1.0f
+                    };
+                    vk.vkCmdSetViewport(cmd, 0, 1, &vp);
+                    VkRect2D sc{{static_cast<int32_t>(tileX), static_cast<int32_t>(tileY)},
+                                {kLocalShadowTileSize, kLocalShadowTileSize}};
+                    vk.vkCmdSetScissor(cmd, 0, 1, &sc);
+
+                    const uint32_t matIdx = kSunShadowCascadeCount + slot.slot_index * kLocalShadowFacesPerLight + f;
+                    const FrustumPlanes& faceFrustum = faceFrustums[f];
+                    for (const ShadowCasterEntry* cp : work.opaqueCasters) {
+                        if (faceFrustum.valid && cp->has_aabb &&
+                            !TestWorldAabbInFrustum(faceFrustum, cp->wc, cp->wh)) {
+                            continue;
+                        }
+                        const auto& item = *cp->item;
+                        const auto& mesh = meshes_[cp->mesh_handle];
+
+                        ShadowDepthPushConstants pc{};
+                        std::memcpy(pc.model, item.model, sizeof(pc.model));
+                        pc.material_params[0] = static_cast<float>(matIdx);
+                        vk.vkCmdPushConstants(cmd, pipelineLayout_,
+                                              VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                                              0, sizeof(ShadowDepthPushConstants), &pc);
+
+                        if (cp->mesh_handle != currentMeshHandle) {
+                            const VkDeviceSize vbOffset = 0;
+                            const VkBuffer vb = ActiveVertexBuffer(mesh);
+                            vk.vkCmdBindVertexBuffers(cmd, 0, 1, &vb, &vbOffset);
+                            vk.vkCmdBindIndexBuffer(cmd, mesh.index_buffer.buffer, 0, VK_INDEX_TYPE_UINT32);
+                            currentMeshHandle = cp->mesh_handle;
+                        }
+                        vk.vkCmdDrawIndexed(cmd, cp->idx_count, 1, item.first_index, item.vertex_offset, 0);
+                        ++framePerf_.shadowDrawsOpaque;
+                        framePerf_.shadowTris += static_cast<uint64_t>(cp->idx_count / 3u);
+                    }
+                }
+            }
+
+            // Alpha-test pass for dirty slot
+            if (!work.alphaTestCasters.empty()) {
+                if (currentPipe != shadowAlphaTestPipeline_) {
+                    vk.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowAlphaTestPipeline_);
+                    currentPipe = shadowAlphaTestPipeline_;
+                    currentMatSet = nullptr;
+                    currentMeshHandle = UINT32_MAX;
+                }
+                for (uint32_t f = 0; f < faceCount; ++f) {
+                    const uint32_t tileX = f * kLocalShadowTileSize;
+                    VkViewport vp{
+                        static_cast<float>(tileX), static_cast<float>(tileY),
+                        static_cast<float>(kLocalShadowTileSize), static_cast<float>(kLocalShadowTileSize),
+                        0.0f, 1.0f
+                    };
+                    vk.vkCmdSetViewport(cmd, 0, 1, &vp);
+                    VkRect2D sc{{static_cast<int32_t>(tileX), static_cast<int32_t>(tileY)},
+                                {kLocalShadowTileSize, kLocalShadowTileSize}};
+                    vk.vkCmdSetScissor(cmd, 0, 1, &sc);
+
+                    const uint32_t matIdx = kSunShadowCascadeCount + slot.slot_index * kLocalShadowFacesPerLight + f;
+                    const FrustumPlanes& faceFrustum = faceFrustums[f];
+                    for (const ShadowCasterEntry* cp : work.alphaTestCasters) {
+                        if (faceFrustum.valid && cp->has_aabb &&
+                            !TestWorldAabbInFrustum(faceFrustum, cp->wc, cp->wh)) {
+                            continue;
+                        }
+                        const auto& item = *cp->item;
+                        const auto& mesh = meshes_[cp->mesh_handle];
+
+                        VkDescriptorSet matSet = materialSets_[cp->material_binding];
+                        if (matSet == nullptr) {
+                            matSet = materialSets_[whiteMaterialBinding_];
+                        }
+                        if (matSet != currentMatSet) {
+                            vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_,
+                                                       1, 1, &matSet, 0, nullptr);
+                            currentMatSet = matSet;
+                        }
+
+                        GpuDrawPushConstants pc{};
+                        std::memcpy(pc.model, item.model, sizeof(pc.model));
+                        pc.material_params[0] = static_cast<float>(matIdx);
+                        pc.state_params[0] = static_cast<float>(static_cast<uint8_t>(item.alpha_op));
+                        pc.state_params[1] = item.alpha_ref;
+                        std::memcpy(pc.tint_rgba, item.tint_rgba, sizeof(pc.tint_rgba));
+                        std::memcpy(pc.uv_transform, item.uv_transform, sizeof(pc.uv_transform));
+                        vk.vkCmdPushConstants(cmd, pipelineLayout_,
+                                              VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                                              0, sizeof(GpuDrawPushConstants), &pc);
+
+                        if (cp->mesh_handle != currentMeshHandle) {
+                            const VkDeviceSize vbOffset = 0;
+                            const VkBuffer vb = ActiveVertexBuffer(mesh);
+                            vk.vkCmdBindVertexBuffers(cmd, 0, 1, &vb, &vbOffset);
+                            vk.vkCmdBindIndexBuffer(cmd, mesh.index_buffer.buffer, 0, VK_INDEX_TYPE_UINT32);
+                            currentMeshHandle = cp->mesh_handle;
+                        }
+                        vk.vkCmdDrawIndexed(cmd, cp->idx_count, 1, item.first_index, item.vertex_offset, 0);
+                        ++framePerf_.shadowDrawsAlphaTest;
+                        framePerf_.shadowTris += static_cast<uint64_t>(cp->idx_count / 3u);
+                    }
+                }
+            }
+        }
+
+        // Update cache entry for this dirty slot
+        auto& cache = localShadowCache_[slot.slot_index];
+        cache.valid = true;
+        cache.is_omni = slot.is_omni;
+        cache.pos[0] = slot.pos[0];
+        cache.pos[1] = slot.pos[1];
+        cache.pos[2] = slot.pos[2];
+        cache.dir[0] = slot.dir[0];
+        cache.dir[1] = slot.dir[1];
+        cache.dir[2] = slot.dir[2];
+        cache.range = slot.range;
+        cache.near_plane = slot.near_plane;
+        cache.casters_hash = work.castersHash;
+        cache.caster_count = work.totalCount;
+        cache.last_used_frame = frameCounter_;
     }
 
     vk.vkCmdEndRenderPass(cmd);
@@ -3156,7 +3697,7 @@ void RuntimeVulkanRenderer::RecordOffscreenPass(VkCommandBuffer cmd,
             vk.vkCmdBindIndexBuffer(cmd, mesh.index_buffer.buffer, 0, VK_INDEX_TYPE_UINT32);
             currentMeshHandle = item.mesh_handle;
         }
-        vk.vkCmdDrawIndexed(cmd, idxCount, 1, item.first_index, 0, 0);
+        vk.vkCmdDrawIndexed(cmd, idxCount, 1, item.first_index, item.vertex_offset, 0);
         ++framePerf_.drawCalls3D;
         framePerf_.triangles3D += static_cast<uint64_t>(idxCount / 3u);
     }
@@ -3978,7 +4519,9 @@ void RuntimeVulkanRenderer::BuildHud2DBatches(const std::vector<VulkanHudQuad>& 
             break;
         }
         const auto& q = quads[i];
-        if (q.material_binding >= materialSets_.size()) continue;
+        // Skip out-of-range or released material descriptor sets so vkCmdBindDescriptorSets never receives VK_NULL_HANDLE.
+        // SRC: ChromeEngine2.c:117810-117845 (FUN_100fea00 CSprite::Render skips unbound textures/fonts)
+        if (!IsMaterialBindingValid(q.material_binding)) continue;
 
         const bool rotated = (std::fabs(q.angle_rad) > 1e-6f);
         const float cosA = rotated ? std::cos(q.angle_rad) : 1.0f;
@@ -4072,7 +4615,12 @@ void RuntimeVulkanRenderer::RecordHud2DBatches(VkCommandBuffer cmd, const std::v
             vk.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, targetPipe);
             boundPipeline = targetPipe;
         }
-        VkDescriptorSet ds = materialSets_[batch.material_binding];
+        VkDescriptorSet ds = (batch.material_binding < materialSets_.size())
+                                 ? materialSets_[batch.material_binding]
+                                 : nullptr;
+        if (ds == nullptr) {
+            continue;
+        }
         vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, hudPipelineLayout_,
                                    0, 1, &ds, 0, nullptr);
         vk.vkCmdDraw(cmd, batch.vertex_count, 1, batch.first_vertex, 0);
@@ -4223,29 +4771,15 @@ bool RuntimeVulkanRenderer::RenderOffscreenFrame(const GpuSceneUniforms& uniform
 
     GpuSceneUniforms frameUbo = uniforms;
     const bool dynamicSun = (lightingMode_ == LightingMode::Dynamic);
+    float cascadeTexelWorld[kSunShadowCascadeCount]{};
     std::vector<LocalShadowSlotInfo> localShadowSlots;
     if (dynamicSun) {
-        std::vector<PreparedLocalShadowSlot> prepSlots;
-        PrepareDynamicShadowUniforms(frameUbo, kShadowMapSize, kShadowCascadeTileSize, prepSlots);
-        if (gfxParams_.enableLocalShadows) {
-            localShadowSlots.reserve(prepSlots.size());
-            for (const auto& ps : prepSlots) {
-                LocalShadowSlotInfo info{};
-                info.light_index = ps.light_index;
-                info.slot_index = ps.slot_index;
-                info.is_omni = ps.is_omni;
-                info.pos[0] = ps.pos[0];
-                info.pos[1] = ps.pos[1];
-                info.pos[2] = ps.pos[2];
-                info.range = ps.range;
-                localShadowSlots.push_back(info);
-            }
-        } else {
-            for (uint32_t i = 0; i < kMaxSceneDynamicLights; ++i) {
-                frameUbo.dyn_light_extra[i][1] = 0.0f;
-            }
+        PrepareDynamicShadowUniforms(frameUbo, cascadeTexelWorld, localShadowSlots);
+        if (!gfxParams_.enableLocalShadows) {
+            InvalidateLocalShadowCache();
         }
     } else {
+        InvalidateLocalShadowCache();
         frameUbo.sun_shadow_params[3] = 0.0f;
         for (uint32_t i = 0; i < kMaxSceneDynamicLights; ++i) {
             frameUbo.dyn_light_extra[i][1] = 0.0f;
@@ -4275,11 +4809,16 @@ bool RuntimeVulkanRenderer::RenderOffscreenFrame(const GpuSceneUniforms& uniform
         return false;
     }
 
-    if (dynamicSun && gfxParams_.enableSunCsm && frameUbo.dyn_light_meta[1] <= 0.5f) {
-        RecordShadowPass(cmd, frameUbo, drawItems);
+    const bool runSunShadows = dynamicSun && gfxParams_.enableSunCsm && frameUbo.dyn_light_meta[1] <= 0.5f;
+    const bool runLocalShadows = dynamicSun && gfxParams_.enableLocalShadows && !localShadowSlots.empty();
+    if (runSunShadows || runLocalShadows) {
+        CollectShadowCasters(frameUbo, drawItems);
     }
-    if (dynamicSun && gfxParams_.enableLocalShadows && !localShadowSlots.empty()) {
-        RecordLocalShadowPass(cmd, frameUbo, localShadowSlots, drawItems);
+    if (runSunShadows) {
+        RecordShadowPass(cmd, frameUbo, cascadeTexelWorld);
+    }
+    if (runLocalShadows) {
+        RecordLocalShadowPass(cmd, frameUbo, localShadowSlots);
     }
     RecordOffscreenPass(cmd, frameUbo, drawItems);
     const bool needsPostForDebug = (gfxParams_.debugView == GraphicsDebugView::Gtao ||
@@ -4698,29 +5237,15 @@ bool RuntimeVulkanRenderer::RenderAndPresentFrame(const GpuSceneUniforms& unifor
     const auto tRec0 = std::chrono::steady_clock::now();
     GpuSceneUniforms frameUbo = uniforms;
     const bool dynamicSun = (lightingMode_ == LightingMode::Dynamic);
+    float cascadeTexelWorld[kSunShadowCascadeCount]{};
     std::vector<LocalShadowSlotInfo> localShadowSlots;
     if (dynamicSun) {
-        std::vector<PreparedLocalShadowSlot> prepSlots;
-        PrepareDynamicShadowUniforms(frameUbo, kShadowMapSize, kShadowCascadeTileSize, prepSlots);
-        if (gfxParams_.enableLocalShadows) {
-            localShadowSlots.reserve(prepSlots.size());
-            for (const auto& ps : prepSlots) {
-                LocalShadowSlotInfo info{};
-                info.light_index = ps.light_index;
-                info.slot_index = ps.slot_index;
-                info.is_omni = ps.is_omni;
-                info.pos[0] = ps.pos[0];
-                info.pos[1] = ps.pos[1];
-                info.pos[2] = ps.pos[2];
-                info.range = ps.range;
-                localShadowSlots.push_back(info);
-            }
-        } else {
-            for (uint32_t i = 0; i < kMaxSceneDynamicLights; ++i) {
-                frameUbo.dyn_light_extra[i][1] = 0.0f;
-            }
+        PrepareDynamicShadowUniforms(frameUbo, cascadeTexelWorld, localShadowSlots);
+        if (!gfxParams_.enableLocalShadows) {
+            InvalidateLocalShadowCache();
         }
     } else {
+        InvalidateLocalShadowCache();
         frameUbo.sun_shadow_params[3] = 0.0f;
         for (uint32_t i = 0; i < kMaxSceneDynamicLights; ++i) {
             frameUbo.dyn_light_extra[i][1] = 0.0f;
@@ -4756,13 +5281,18 @@ bool RuntimeVulkanRenderer::RenderAndPresentFrame(const GpuSceneUniforms& unifor
         return false;
     }
 
-    // Pass 0a: 4-Cascade Sun CSM Atlas (2048x2048 depth-only, Dynamic lighting mode only, skipped when DefaultLight is off)
-    if (dynamicSun && gfxParams_.enableSunCsm && frameUbo.dyn_light_meta[1] <= 0.5f) {
-        RecordShadowPass(cmd, frameUbo, drawItems);
+    const bool runSunShadows = dynamicSun && gfxParams_.enableSunCsm && frameUbo.dyn_light_meta[1] <= 0.5f;
+    const bool runLocalShadows = dynamicSun && gfxParams_.enableLocalShadows && !localShadowSlots.empty();
+    if (runSunShadows || runLocalShadows) {
+        CollectShadowCasters(frameUbo, drawItems);
     }
-    // Pass 0b: Local Omni/Spot Shadow Atlas (3072x2048 = 6x4 tiles, Dynamic lighting mode only)
-    if (dynamicSun && gfxParams_.enableLocalShadows && !localShadowSlots.empty()) {
-        RecordLocalShadowPass(cmd, frameUbo, localShadowSlots, drawItems);
+    // Pass 0a: 4-Cascade Sun CSM Atlas (2048x2048 depth-only + alpha-test split, Dynamic lighting mode only)
+    if (runSunShadows) {
+        RecordShadowPass(cmd, frameUbo, cascadeTexelWorld);
+    }
+    // Pass 0b: Local Omni/Spot Shadow Atlas (3072x2048 = 6x4 tiles, sticky LRU cache, Dynamic lighting mode only)
+    if (runLocalShadows) {
+        RecordLocalShadowPass(cmd, frameUbo, localShadowSlots);
     }
 
     // Pass 1: Offscreen MRT (Color + View-Space Normals + Depth)
@@ -5194,8 +5724,10 @@ void RuntimeVulkanRenderer::ReleaseMesh(uint32_t meshHandle) {
     m.vertex_count = 0;
     m.index_count = 0;
     m.is_dynamic = false;
+    m.vertex_revision = 0u;
     m.active_vb_slot = 0u;
     m.last_update_frame_id = UINT64_MAX;
+    InvalidateLocalShadowCache();
 }
 
 void RuntimeVulkanRenderer::ReleaseTexture(uint32_t texHandle) {
@@ -5209,6 +5741,7 @@ void RuntimeVulkanRenderer::ReleaseTexture(uint32_t texHandle) {
     loader_.Fn().vkDeviceWaitIdle(device_);
     ++framePerf_.waitIdleCalls;
     DestroyImage(t.image);
+    InvalidateLocalShadowCache();
 }
 
 void RuntimeVulkanRenderer::ReleaseMaterialBinding(uint32_t bindingHandle) {
@@ -5226,6 +5759,11 @@ void RuntimeVulkanRenderer::ReleaseMaterialBinding(uint32_t bindingHandle) {
         loader_.Fn().vkFreeDescriptorSets(device_, descriptorPool_, 1, &set);
     }
     set = nullptr;
+    InvalidateLocalShadowCache();
+}
+
+bool RuntimeVulkanRenderer::IsMaterialBindingValid(uint32_t bindingHandle) const {
+    return bindingHandle < materialSets_.size() && materialSets_[bindingHandle] != nullptr;
 }
 
 void RuntimeVulkanRenderer::DestroyPostProcessTargetsAndFramebuffers() {

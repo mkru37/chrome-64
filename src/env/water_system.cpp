@@ -216,6 +216,11 @@ WaterCameraEval RuntimeWaterSystem::EvaluateCamera(float camY, float elapsedTime
     return out;
 }
 
+void RuntimeWaterSystem::ClearUnderwaterState() {
+    // SRC: Original/ChromeEngine2.dll:0x1001A414-0x1001A465 (CLevel::Render resets CLevelView+0x2a/+0x2b to 0 when !bOutdoorVisible)
+    state_.cameraWasUnderwater = false;
+}
+
 void RuntimeWaterSystem::BuildWaterSurfaceMesh(float minX,
                                                float maxX,
                                                float minZ,

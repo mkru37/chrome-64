@@ -2346,6 +2346,24 @@ chrome::physics::RuntimeOdeWorld* RuntimeJniBridge::EnsureModuleOdeWorld(Runtime
                 if (etype == 2u || etype == 3u || etype == 4u) return false;
                 return ComputeMeshElementWorldMatrix(*mo, static_cast<int32_t>(elemIdx), outElemWorldMat);
             });
+        // Distinguish static .map buildings/floors from moving/animated NonODEObjects in ODE geomTriCache
+        // SRC: ChromeEngine2.c:98246 (FUN_100d39e0 MovingNonODEObjects mask 0x100021),
+        //      99031 (FUN_100d6580 StaticObjects exclude 0x100000 EFlags._NOT_STATIC),
+        //      108787 (StaticObjects), 111374 (MovingNonODEObjects),
+        //      JavaChromeEngine/Enums/EFlags.java:107-112 (_NOT_STATIC = 0x100000), Data/Physics/ODEWorld.scr:37-42
+        mod.odeWorld->SetMovingNonOdePredicate([this](uint32_t objH) -> bool {
+            if (objH == 0u) return false;
+            const auto* mo = FindMeshObject(objH);
+            if (!mo || mo->deletedInEngine || mo->isStaticMapMesh) return false;
+            return ((mo->flags & 0x00100000u) != 0u) ||
+                   mo->parentHandle != 0u ||
+                   mo->anim.playing ||
+                   !mo->anim.elementChannels.empty() ||
+                   !mo->anim.proceduralAnims.empty() ||
+                   !mo->elementWorldOverrides.empty() ||
+                   mo->physicsActive ||
+                   mo->moviePoseRevision != 0u;
+        });
     }
     mod.odeWorld->SetTerrainSampler(&mod.terrainSampler);
     mod.odeWorld->SetCollisionWorld(&mod.collisionWorld);
@@ -2580,6 +2598,54 @@ void RuntimeJniBridge::ApplyOdeObjectSync(const chrome::physics::RuntimeOdeObjec
         }
     }
     applyWorldSync();
+
+    // OBJCOL_FLAG_AUTOATTACH (0x80000) / OBJCOL_FLAG_DONTDETACHINAIR (0x800000) / OBJCOL_FLAG_NONAUTOATTACHABLE (0x4000000)
+    // SRC: ChromeEngine2.c:98395-98462 (FUN_100d39e0 MovingNonODE), 98620-98695 (FUN_100d4220 StaticObjects),
+    //      98906-98988 (FUN_100d6360/FUN_100d6450), 107015-107058 (FUN_100e0fd0),
+    //      JavaChromeEngine/Enums/ECollFlags.java:48,63,73, JavaChromeGame/Player/PlayerSingle.java:96-98
+    constexpr uint32_t kAutoAttachFlag = 0x00080000u;
+    constexpr uint32_t kDontDetachInAirFlag = 0x00800000u;
+    constexpr uint32_t kNonAutoAttachableFlag = 0x04000000u;
+    if ((co->collFlags & kAutoAttachFlag) != 0u) {
+        auto processNonOdeAutoAttach = [&](uint32_t bestObjHandle, float bestNormalY) {
+            auto* otherCo = (bestObjHandle != 0u) ? FindControlObject(bestObjHandle) : nullptr;
+            if (otherCo && !otherCo->deletedInEngine &&
+                (otherCo->collFlags & kNonAutoAttachableFlag) == 0u) {
+                // SRC: ChromeEngine2.c:98974-98979 (FUN_100d6450: _DAT_10427de0(0.0f) < normal.y && parent != other)
+                if (bestNormalY > 0.0f && co->parentHandle != otherCo->handleId) {
+                    AttachControlObjectKeepWorldPos(*otherCo, *co, false);
+                }
+            } else if ((co->collFlags & (kAutoAttachFlag | kDontDetachInAirFlag)) == kAutoAttachFlag &&
+                       co->parentHandle != 0u) {
+                // SRC: ChromeEngine2.c:98984-98986 (FUN_100d6450 LAB_100d6553: detach unless DONTDETACHINAIR)
+                DetachControlObjectKeepWorldPos(*co, false);
+            }
+        };
+        if (sync.hadStaticNonOdeContact) {
+            processNonOdeAutoAttach(sync.bestStaticNonOdeObjectHandle, sync.bestStaticNonOdeNormalY);
+        }
+        if (sync.hadMovingNonOdeContact) {
+            processNonOdeAutoAttach(sync.bestMovingNonOdeObjectHandle, sync.bestMovingNonOdeNormalY);
+        }
+
+        // SRC: ChromeEngine2.c:107016-107058 (FUN_100e0fd0: physicsType == 9 / CODEGravityWalk only)
+        if (sync.hasGravityWalkState) {
+            const bool hadAnyNonOde = sync.hadStaticNonOdeContact || sync.hadMovingNonOdeContact;
+            if (sync.hadAnyContactJoint) {
+                // FUN_100e0fd0:107033-107039: any contact joint (dJointTypeContact == 4) without NonODE contact detaches unconditionally
+                if (!hadAnyNonOde && co->parentHandle != 0u) {
+                    DetachControlObjectKeepWorldPos(*co, false);
+                }
+            } else if (!sync.onGround) {
+                // FUN_100e0fd0:107054-107056: airborne > 0.2s detaches unless OBJCOL_FLAG_DONTDETACHINAIR is set
+                if ((co->collFlags & (kAutoAttachFlag | kDontDetachInAirFlag)) == kAutoAttachFlag &&
+                    co->parentHandle != 0u) {
+                    DetachControlObjectKeepWorldPos(*co, false);
+                }
+            }
+        }
+    }
+
     if (sync.notifyOdePostUpdate && (co->physicsActive || (co->flags & 0x80000u) != 0u) && env_ && co->javaGlobalRef) {
         // SRC: ChromeEngine2.c:100224-100368 (FUN_100d7f50: OnODEPostUpdate callback)
         InvokeHandler(co->handleId, "OnODEPostUpdate");

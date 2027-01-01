@@ -13,6 +13,15 @@
 
 namespace chrome::fx {
 
+// Original ChromeEngine2.dll FX pool limits & spatial deduplication constants
+// SRC: ChromeEngine2.c:190767 (FUN_101799b0(this, 0x200)), 190832-190835 (FUN_10181500 == 0x20),
+//      179492 (FUN_101799b0(this, 0x40)), 191020-191075 (FUN_10181560: cos(0.34906584 rad), < 5.0 cm)
+constexpr size_t kMaxActiveFxTraces = 512u;
+constexpr size_t kMaxActiveProjectedFxTraces = 32u;
+constexpr size_t kMaxActiveParticleSystems = 64u;
+constexpr float  kProjectedTraceDedupCosAngle = 0.93969262f; // cos(20 deg = 0.34906584 rad)
+constexpr float  kProjectedTraceDedupPosCm = 5.0f;
+
 // Callback resolving dynamic Java fields (*Dyn) at FX spawn time
 // SRC: ChromeEngine2.c:165180-165350 (FUN_101497a0 / FUN_100a0630)
 struct FxDynFieldResolver {
@@ -28,6 +37,7 @@ struct FxObjectTransform {
     float up[3] = {0.0f, 1.0f, 0.0f};
     float forward[3] = {0.0f, 0.0f, 1.0f};
     bool alwaysOnTop = false; // EFlags._ALWAYS_ON_TOP (0x0200, FPP viewmodel)
+    bool isStatic = false;    // Static .map MeshObject rendered in static scene batch (never moves)
     bool valid = false;
 };
 
@@ -45,6 +55,15 @@ using FxTextureDimResolver = std::function<bool(const std::string& filePath,
 // Callback checking whether a MeshObject element is still visible (not hidden by flag 0x40, e.g. broken glass)
 // SRC: ChromeEngine2.c:191130 (CFXTraceProjected element visibility check flag & 0x40)
 using FxElementVisibilityResolver = std::function<bool(uint32_t objectHandle, int32_t elementIndex)>;
+
+// Callback checking whether an attached ControlObject was visible in the current render frame (FUN_10058c50)
+// SRC: ChromeEngine2.c:55313-55317 (FUN_10058c50: *(obj+0x280) == *(mod+0x344)), 190101, 192500
+using FxObjectFrameVisibilityResolver = std::function<bool(uint32_t objectHandle)>;
+
+// Callback returning a monotonic pose revision for an attached MeshObject (anim/movie/world transform)
+// so CFXTraceProjectedObject skips re-skinning unchanged poses (e.g. frozen ragdolls / idle NPCs).
+// SRC: ChromeEngine2.c:193367-193480 (FUN_10184900 / FUN_101849e0 bone revision cache)
+using FxObjectPoseRevisionResolver = std::function<uint64_t(uint32_t objectHandle)>;
 
 // Skinned mesh vertex & triangle input for CFXTraceProjectedObject (0xA02B / 0xA007)
 // SRC: ChromeEngine2.c:191797-191940 (FUN_10182560), 193297-193480 (FUN_10184800/FUN_101849e0)
@@ -79,6 +98,23 @@ struct FxEvaluatedLight {
     float range = 500.0f;
 };
 
+// Pre-clipped static world-space decal triangle (CFXTraceClipObject on static world geometry).
+// Cached on GPU in 25x25 m spatial cells with frustum culling; rebuilt only when StaticTraceRevision() changes.
+// SRC: ChromeEngine2.c:188985-189130 (FUN_1017e920 world AABB), 190085-190096 (FUN_101800e0 frustum cull),
+//      173517-173680 (FUN_10168ab0 sort order), docs/re/E11-03-geometry-fx-physics-cpu-optimization.md §3.2
+struct StaticFxTraceTriangle {
+    float pos[3][3] = {};
+    float uv[3][2] = {};
+    uint32_t colorRgba = 0xFFFFFFFFu;
+    uint32_t fxTexPathId = 0u; // E11-03B: Interned FX texture ID (0 => fallback to textureFilePath)
+    std::string textureFilePath;
+    uint8_t drawPriority = 0u;
+    uint8_t blendMode = 0u;
+    uint8_t flags = 0u;
+    int32_t cellX = 0; // floor(centerX / 2500.0f) -> 25 m spatial frustum culling cell
+    int32_t cellZ = 0;
+};
+
 // Builds an orthonormal basis from position and normal matching CFXManager::MakeMatrixFromPosNormal.
 // Fallback Up=(1,0,0) when |dot(Up, N)| > 0.997.
 // SRC: ChromeEngine2.c:173308-173358 (FUN_10163670)
@@ -100,8 +136,16 @@ public:
     void SetTextureDimResolver(FxTextureDimResolver resolver) { texDimResolver_ = std::move(resolver); }
     void SetTransformResolver(FxTransformResolver resolver) { defaultTransformResolver_ = std::move(resolver); }
     void SetElementVisibilityResolver(FxElementVisibilityResolver resolver) { elemVisibilityResolver_ = std::move(resolver); }
+    void SetObjectFrameVisibilityResolver(FxObjectFrameVisibilityResolver resolver) { objectFrameVisibilityResolver_ = std::move(resolver); }
+    void SetObjectPoseRevisionResolver(FxObjectPoseRevisionResolver resolver) { objectPoseRevisionResolver_ = std::move(resolver); }
     void SetSkinnedMeshCollector(FxSkinnedMeshCollector collector) { skinnedMeshCollector_ = std::move(collector); }
     void SetBoneSkinMatrixResolver(FxBoneSkinMatrixResolver resolver) { boneSkinMatrixResolver_ = std::move(resolver); }
+
+    // Interns FX texture paths into compact uint32_t IDs (0 = empty) for zero-allocation quad sorting & O(1) GPU lookup.
+    // SRC: docs/re/E11-03B-combat-cpu-fx-ode-skinning.md §3.1
+    uint32_t InternTexturePath(const std::string& path) const;
+    const std::string& GetInternedTexturePath(uint32_t id) const;
+    size_t InternedTexturePathCount() const { return internedTexPaths_.size(); }
 
     // Clears all active runtime instances on level unload/reload while preserving global registry.
     // SRC: docs/re/RE-031-fx-and-particles.md §5
@@ -230,6 +274,13 @@ public:
                       float viewportH,
                       std::vector<RuntimeFxQuad>& outQuads,
                       float halfFovXRad = 0.65f) const;
+
+    // E11-03: Static world-space trace GPU cache API (CFXTraceClipObject on static geometry).
+    // StaticTraceRevision() increments ONLY when a static trace is added, removed, expires, or fades/animates.
+    // SRC: ChromeEngine2.c:188985-189130 (FUN_1017e920), 190085-190096 (FUN_101800e0), docs/re/E11-03-geometry-fx-physics-cpu-optimization.md §4.2
+    uint64_t StaticTraceRevision() const { return staticTraceRevision_; }
+    void CollectStaticTraceTriangles(std::vector<StaticFxTraceTriangle>& outTris) const;
+    size_t ActiveStaticTraceCount() const;
 
     // Collects active dynamic lights from running FX Sequences (CFXLightObject 0xA009)
     // SRC: ChromeEngine2.c:168090-168150, 172045-172220 (FUN_10161db0 / FUN_10156190)
@@ -398,6 +449,30 @@ private:
         FxTraceKind kind = FxTraceKind::Plain;
         bool isProjectedMeshTrace = false; // CFXTraceProjectedObject (0xA007) on skinned mesh
         bool clippedInAttachLocalSpace = false; // CFXTraceClipObject attached to moving object (ChromeEngine2.c:190160-190190)
+        // E11-03: Static world-space clipped trace cached in static GPU buffer (FUN_1017e920 / FUN_101800e0)
+        // SRC: ChromeEngine2.c:188985-189130, 190085-190096, docs/re/E11-03-geometry-fx-physics-cpu-optimization.md §3.2
+        bool isStaticWorldTrace = false;
+        float worldAabbMin[3] = {0.0f, 0.0f, 0.0f};
+        float worldAabbMax[3] = {0.0f, 0.0f, 0.0f};
+        uint8_t lastBakedAlphaBucket = 0xFFu; // curAlphaU8 >> 4 (16 discrete fade buckets, E11-03B)
+        uint16_t lastBakedTexFrame = 0u;
+        // Spatial deduplication parameters for CFXTraceProjectedObject (FUN_10181560: cos 20 deg, 5 cm)
+        // SRC: ChromeEngine2.c:190868-190872, 191020-191075
+        float dedupDir[3] = {0.0f, 0.0f, 1.0f};
+        float dedupPos[3] = {0.0f, 0.0f, 0.0f};
+        // Skinned / attached trace world-space vertex & AABB cache (FUN_10184900 / FUN_101849e0)
+        // SRC: ChromeEngine2.c:193367-193480, 190105, 192638
+        mutable uint64_t cachedPoseRevision = 0xFFFFFFFFFFFFFFFFull;
+        mutable std::vector<std::array<float, 9>> cachedSkinnedTriPos;
+        mutable float cachedWorldAabbMin[3] = {0.0f, 0.0f, 0.0f};
+        mutable float cachedWorldAabbMax[3] = {0.0f, 0.0f, 0.0f};
+        mutable bool hasCachedSkinnedPose = false;
+        mutable float cachedAttachOrigin[3] = {0.0f, 0.0f, 0.0f};
+        mutable float cachedAttachRight[3] = {1.0f, 0.0f, 0.0f};
+        mutable float cachedAttachUp[3] = {0.0f, 1.0f, 0.0f};
+        mutable float cachedAttachForward[3] = {0.0f, 0.0f, 1.0f};
+        mutable std::vector<std::array<float, 9>> cachedAttachedWorldTriPos;
+        mutable bool hasCachedAttachedWorld = false;
         float elapsedMs = 0.0f;
         float localPos[3] = {0.0f, 0.0f, 0.0f};
         float localRight[3] = {1.0f, 0.0f, 0.0f};
@@ -525,25 +600,31 @@ private:
     void ResolveTextureUv(const std::string& texName,
                           float animT,
                           float texRepeat,
-                          std::string& outFilePath,
+                          uint32_t& outTexPathId,
                           float& u1, float& v1, float& u2, float& v2) const;
 
     // Resolves exact frame index UV and total frame count for FXTexture (CFXLensFlareObject::Render).
     // SRC: ChromeEngine2.dll:0x1015CA9C-0x1015CB57, 0x1015CCC0-0x1015CCC8
     size_t ResolveTextureUvByFrame(const std::string& texName,
                                    size_t frameIndex,
-                                   std::string& outFilePath,
+                                   uint32_t& outTexPathId,
                                    float& u1, float& v1, float& u2, float& v2) const;
+    uint16_t ComputeTextureFrameIndex(const std::string& texName, float animT, float texRepeat) const;
 
     RuntimeFxRegistry* registry_ = nullptr;
     FxTextureDimResolver texDimResolver_;
     FxTransformResolver defaultTransformResolver_;
     FxElementVisibilityResolver elemVisibilityResolver_;
+    FxObjectFrameVisibilityResolver objectFrameVisibilityResolver_;
+    FxObjectPoseRevisionResolver objectPoseRevisionResolver_;
     FxSkinnedMeshCollector skinnedMeshCollector_;
     FxBoneSkinMatrixResolver boneSkinMatrixResolver_;
+    mutable std::vector<std::string> internedTexPaths_;
+    mutable std::unordered_map<std::string, uint32_t> texPathToId_;
     std::mt19937 rng_{0xC403E64u};
     int32_t nextId_ = 1;
     float lastLevelTimeMs_ = 0.0f;
+    uint64_t staticTraceRevision_ = 1u;
 
     std::vector<ActiveSequence> sequences_;
     std::vector<ActiveParticleSystem> particleSystems_;

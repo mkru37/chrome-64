@@ -377,7 +377,8 @@ struct RuntimeFxQuad {
     float uv[4][2] = {};          // (u1,v2), (u2,v2), (u2,v1), (u1,v1)
     uint32_t colorRgba = 0xFFFFFFFFu; // R | (G<<8) | (B<<16) | (A<<24)
     uint32_t textureId = 0;       // optional cached GPU texture handle
-    std::string textureFilePath;  // resolved texture path from FXTexture or FXTerrainTraceBegin
+    uint32_t fxTexPathId = 0u;    // E11-03B: Interned FX texture ID (0 => fallback to textureFilePath)
+    std::string textureFilePath;  // fallback path for non-interned external emitters (e.g. BrokenGlass)
     uint8_t drawPriority = static_cast<uint8_t>(FxDrawPriority::Sequences);
     uint8_t blendMode = static_cast<uint8_t>(FxBlendMode::Mix);
     uint8_t flags = 0;            // kFxQuadFlag*

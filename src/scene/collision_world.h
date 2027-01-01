@@ -76,6 +76,11 @@ struct RuntimeCollisionWorld {
     std::vector<std::vector<uint32_t>> cells;
     std::vector<uint32_t> large_instances;
 
+    // Reused main-thread scratch buffers to avoid per-query heap allocations in physics loops.
+    // SRC: docs/re/E11-03-geometry-fx-physics-cpu-optimization.md §3.1
+    mutable std::vector<uint32_t> scratchCandidates_;
+    mutable std::vector<int32_t> scratchOctreeStack_;
+
     void Clear();
 
     uint32_t AddCollisionMesh(level::Runtime3daCollisionData&& data);

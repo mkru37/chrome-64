@@ -16,19 +16,39 @@
 
 namespace chrome::renderer {
 
+// E11-03: GeoMipMap terrain index range for one (LOD 0..5, neighbor stitch mask 0..15) pattern
+// SRC: ChromeEngine2.c:32042-32495, 32765-32870 (CMipMapTerrainBlock)
+struct TerrainLodIndexRange {
+    uint32_t first_index = 0;
+    uint32_t index_count = 0;
+};
+
 struct TerrainSectorRange {
     uint32_t sector_x = 0;
     uint32_t sector_z = 0;
-    uint32_t first_index = 0;
+    uint32_t first_index = 0;       // Default LOD0 index range (used with vertex_offset = base_vertex)
     uint32_t index_count = 0;
+    int32_t base_vertex = 0;        // z0 * width + x0 (used with lod_patterns[lod][mask])
+    bool supports_lod = false;      // true iff sector spans full 32x32 quads
+    float center[3] = {0.0f, 0.0f, 0.0f};
     float aabb_min[3] = {0.0f, 0.0f, 0.0f};
     float aabb_max[3] = {0.0f, 0.0f, 0.0f};
+    // Squared screen-space error distance thresholds for LOD 0..5 (FUN_1002c910:32765-32870)
+    float lod_error_sq[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 };
 
 struct BuiltTerrainGeometry {
     std::vector<GpuVertex3D> vertices;
     std::vector<uint32_t> indices;
     std::vector<TerrainSectorRange> sectors; // 16x16 sectors of 32x32 quads
+    uint32_t sectors_x = 0;
+    uint32_t sectors_z = 0;
+    float sector_world_width = 0.0f;
+    // SRC: ChromeEngine2.c:35026 (FUN_10031490 CTerrain ctor: *(this+0x1c) = 0x41000000 = 8.0f)
+    float height_error_param = 8.0f;
+    // 6 LOD levels x 16 neighbor stitch masks (bit0=-X, bit1=+X, bit2=-Z, bit3=+Z; LOD5 = 2 tris)
+    // SRC: ChromeEngine2.c:32215-32620 (CMipMapTerrainBlock)
+    TerrainLodIndexRange lod_patterns[6][16]{};
     float height_scale_applied = 1.0f;
     float world_min_y = 0.0f;
     float world_max_y = 0.0f;
@@ -52,6 +72,24 @@ bool BuildTerrainGeometry(const chrome::level::RuntimeHeightMap& heightMap,
                           BuiltTerrainGeometry& outGeo,
                           std::string& outError);
 
+// Recomputes per-sector GeoMipMap squared error thresholds lod_error_sq[6] for a new error parameter.
+// SRC: ChromeEngine2.c:32042-32054 (FUN_1002b890/b8b0), 32765-32870 (FUN_1002c910), 34957-34964 (FUN_10030e40)
+void RecalcTerrainSectorErrors(const chrome::level::RuntimeHeightMap& heightMap,
+                               const chrome::level::RuntimeTerrainDescriptor& desc,
+                               float heightErrorParam,
+                               std::vector<TerrainSectorRange>& sectors);
+
+// Selects per-sector LOD (0..5) with 4-way neighbor relaxation (|lod[A]-lod[B]| <= 1) and 4-bit stitch mask.
+// SRC: ChromeEngine2.c:35261-35470 (FUN_10031b80 / FUN_10031db0), 21062 (FOV error scale), 21104-21107 (minLod)
+void SelectTerrainSectorLods(const std::vector<TerrainSectorRange>& sectors,
+                             uint32_t sectorsX,
+                             uint32_t sectorsZ,
+                             const float camPos[3],
+                             float proj00,
+                             uint32_t minLod,
+                             std::vector<uint8_t>& outLods,
+                             std::vector<uint8_t>& outMasks);
+
 // Builds CTerrain infinite horizon plane: 4 outer strips at Y=0 extending from [0..sizeX]x[0..sizeZ]
 // out to +-outerExtent (1000000 cm) plus base quad at Y=-1 under the heightmap.
 // SRC: ChromeEngine2.c:33620-34470 (FUN_1002f160 CTerrain::RenderHorizon, FUN_1002f1a0)
@@ -60,14 +98,33 @@ bool BuildTerrainHorizonGeometry(const chrome::level::RuntimeTerrainDescriptor& 
                                  std::vector<uint32_t>& outIndices,
                                  float outerExtent = 1000000.0f);
 
+// Counts distinct LOD levels encoded via _0, _1, ... suffixes on type==1 elements in a .3da mesh.
+// SRC: ChromeEngine2.c:26340-26380 (CMesh::CreateTree +0x268 = maxChar - '0' + 1)
+uint32_t Count3daLodLevels(const chrome::level::Runtime3daMesh& mesh);
+
 // Builds renderable submeshes from a .3da mesh, optionally applying baked lightmap geometry & remapped UVs.
 // Set bakeElementRestTransform=false for keyframe-animated objects (doors, gates) whose element matrices are updated per frame.
+// requestedLod selects _<requestedLod> element variants when available (fallback to highest <= requestedLod).
 bool Build3daSubmeshes(const chrome::level::Runtime3daMesh& mesh,
                        const chrome::level::RuntimeLightmapFile* optionalLmap,
                        RuntimeLightmapAtlas* optionalAtlas,
                        std::vector<BuiltSubmesh>& outSubmeshes,
                        std::string& outError,
-                       bool bakeElementRestTransform = true);
+                       bool bakeElementRestTransform = true,
+                       int32_t requestedLod = 0);
+
+// Transforms source vertices by a 4x4 column-major world matrix (for Spatial Static Batching) and appends to dst.
+// When bakeVertexDiffuseUv1 is true, writes treeShade into uv1.x and 1.0f into uv1.y for bit-9 shader modulation.
+// SRC: ChromeEngine2.c:49495 (param_64 tree shade), Data/Materials/Templates/_Grass.mtt:23-24, scripts/build_shaders_spv.py:717-725
+void AppendTransformedVerticesForBatch(const std::vector<GpuVertex3D>& srcVerts,
+                                       const std::vector<uint32_t>& srcIndices,
+                                       const float worldMatrix[16],
+                                       bool bakeVertexDiffuseUv1,
+                                       float treeShade,
+                                       std::vector<GpuVertex3D>& dstVerts,
+                                       std::vector<uint32_t>& dstIndices,
+                                       float inOutAabbMin[3],
+                                       float inOutAabbMax[3]);
 
 // 2-bone Q15 Linear Blend Skinning on CPU for skinned .3da surfaces (type == 2)
 // SRC: ChromeEngine2.c:287993-288010, RE-015
@@ -75,6 +132,16 @@ void SkinSurfaceCpu(const chrome::level::Runtime3daSurface& surface,
                     const std::vector<std::array<float, 16>>& boneSkinPalette,
                     std::vector<float>& outPositions,
                     std::vector<float>& outNormals);
+
+// Single-pass 2-bone Q15 LBS directly into mapped GPU vertex buffer with simultaneous AABB computation
+// and fast 1-bone path (weights[1] == 0). Eliminates intermediate pos/norm/workingVerts copies.
+// SRC: ChromeEngine2.c:29554, 29605, 287993-288010 (RE-015 Q15 LBS), docs/re/E11-03B-combat-cpu-fx-ode-skinning.md §3.3
+void SkinSurfaceToGpuVerticesDirect(const chrome::level::Runtime3daSurface& surface,
+                                    const std::vector<GpuVertex3D>& baseVertices,
+                                    const std::vector<std::array<float, 16>>& boneSkinPalette,
+                                    GpuVertex3D* outMappedVerts,
+                                    float outAabbMin[3],
+                                    float outAabbMax[3]);
 
 // Computes whole-object local AABB (center, half-extents, max axis extent) across all built submeshes.
 // For unbaked rigid-animated elements (type == 1 with has_rest_transform), applies element rest_matrix
@@ -181,7 +248,8 @@ inline bool ShouldCullObjectByCameraFrustum(const float worldCenter[3],
                                             float camVertRadiusScale,
                                             bool meshCullSizeEnable,
                                             float meshCullSizePx,
-                                            bool dynamicShadowsActive) {
+                                            bool dynamicShadowsActive,
+                                            bool* outCulledByCameraFrustum = nullptr) {
     const float dx = worldCenter[0] - camPos[0];
     const float dy = worldCenter[1] - camPos[1];
     const float dz = worldCenter[2] - camPos[2];
@@ -213,9 +281,14 @@ inline bool ShouldCullObjectByCameraFrustum(const float worldCenter[3],
         }
     }
 
+    const bool cameraCulled = culledByFar || culledByDistSize || culledByFrustum;
+    if (outCulledByCameraFrustum != nullptr) {
+        *outCulledByCameraFrustum = cameraCulled;
+    }
+
     // Keep dynamic shadow casters within sun shadow ortho radius (kShadowRadius=6000 + 1800 ahead = 7800 cm)
     const bool inShadowRange = dynamicShadowsActive && (dist <= 8000.0f + objRadius);
-    return (culledByFar || culledByDistSize || culledByFrustum) && !inShadowRange;
+    return cameraCulled && !inShadowRange;
 }
 
 } // namespace chrome::renderer

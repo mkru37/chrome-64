@@ -215,9 +215,10 @@ public:
     float EllipsoidHeightChrome() const { return capsuleHeightChrome_; }
     float FootOffsetChrome() const { return footOffsetChrome_; }
 
-    // ControlObject mass for gravity scaling co->mass / 115.0f (default 115.0f = 1.0x gravity)
-    // SRC: ChromeEngine2.c:114596-114626 (FUN_100f9fd0)
-    void SetControlObjectMass(float mass) { coMass_ = (mass > 0.0f) ? mass : 115.0f; }
+    // ControlObject mass for gravity mode (0 -> gravityMode=0) and gravity scaling co->mass / 115.0f
+    // SRC: ChromeEngine2.dll:0x100F54FD-0x100F5527 (CODEGravityWalk::Update dBodySetGravityMode(body, co->mass != 0.0f)),
+    //      ChromeEngine2.c:114596-114626 (FUN_100f9fd0)
+    void SetControlObjectMass(float mass);
     float ControlObjectMass() const { return coMass_; }
 
     // ControlObject.SetPhysicsActive(bool) guard for DisableUntilInputImpulse / EnableAfterInputImpulse

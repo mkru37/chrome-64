@@ -96,6 +96,11 @@ struct VulkanDrawItem {
     uint8_t pass_index = 0;
     uint32_t first_index = 0;
     uint32_t index_count = 0; // 0 => full mesh index count
+    int32_t vertex_offset = 0; // E11-03: Passed as vertexOffset to vkCmdDrawIndexed (terrain GeoMipMap sector base_vertex)
+    // E11-03: Optional per-CSM-cascade index range (e.g. GeoMipMap terrain sectors; 0 => use first_index/index_count)
+    // SRC: ChromeEngine2.c:35261-35470 (FUN_10031db0), 21104-21107 (DAT_104187d0 minLod), docs/re/E11-03-geometry-fx-physics-cpu-optimization.md §3.3
+    uint32_t shadow_cascade_first_index[4] = {0u, 0u, 0u, 0u};
+    uint32_t shadow_cascade_index_count[4] = {0u, 0u, 0u, 0u};
     // QA-052: Frustum & distance culling metadata
     // SRC: ChromeEngine2.c:272599-272645 (FUN_10203020/FUN_102030f0), 20209-20246 (FUN_1001a8e0), 46314 (FUN_10046250)
     bool has_custom_bounds = false;
@@ -166,6 +171,14 @@ struct VulkanFramePerfStats {
     uint32_t meshUploads = 0;
     uint32_t texUploads = 0;
     uint32_t waitIdleCalls = 0;
+    // Etap 11.2: Shadow pipeline & local shadow cache telemetry
+    // SRC: ChromeEngine2.c:311579-311775 (FUN_10238020/10238280 CShadowMapMgr), docs/re/E11-02-shadow-pipeline-optimization.md §3.4
+    uint32_t shadowDrawsOpaque = 0;
+    uint32_t shadowDrawsAlphaTest = 0;
+    uint64_t shadowTris = 0;
+    uint32_t shadowCulledSmall = 0;
+    uint32_t localShadowCacheHits = 0;
+    uint32_t localShadowCacheMisses = 0;
 };
 
 // Global lighting style selectable via --lighting=static|dynamic or F11 hotkey.
@@ -228,13 +241,31 @@ public:
                            std::string& outError);
 
     // Updates vertices of a dynamic mesh uploaded via UploadDynamicMesh.
+    // Pass computeAabb=false for FX buffers whose draw items carry explicit custom_aabb_min/max.
+    // SRC: docs/re/E11-03B-combat-cpu-fx-ode-skinning.md §3.3
     bool UpdateMeshVertices(uint32_t meshHandle,
-                            const std::vector<GpuVertex3D>& vertices);
+                            const std::vector<GpuVertex3D>& vertices,
+                            bool computeAabb = true);
+
+    // Zero-copy direct write into the active double-buffered HOST_VISIBLE VB slot for single-pass CPU skinning.
+    // SRC: docs/re/E11-03B-combat-cpu-fx-ode-skinning.md §3.3 & §5.3
+    bool BeginDynamicMeshVertexWrite(uint32_t meshHandle,
+                                     GpuVertex3D*& outMappedVerts,
+                                     uint32_t& outVertexCapacity);
+    void EndDynamicMeshVertexWrite(uint32_t meshHandle,
+                                   size_t writtenVertexCount,
+                                   bool hasAabb,
+                                   const float aabbMin[3],
+                                   const float aabbMax[3]);
 
     // Frees GPU memory for a previously uploaded mesh, texture, or material binding (handle 0 is built-in and ignored).
     void ReleaseMesh(uint32_t meshHandle);
     void ReleaseTexture(uint32_t texHandle);
     void ReleaseMaterialBinding(uint32_t bindingHandle);
+    // Returns true iff bindingHandle points to a live, non-released Vulkan descriptor set.
+    // SRC: ChromeEngine2.c:292397-292460 (FUN_10225650 CMaterialMgr::ReleaseMaterial),
+    //      ChromeEngine2.c:316410-316451 (FUN_1023e0a0 CTextureMgr::ReleaseTexture)
+    bool IsMaterialBindingValid(uint32_t bindingHandle) const;
 
     bool CreateMaterialBinding(uint32_t albedoTex,
                                uint32_t detailTex,
@@ -326,9 +357,19 @@ public:
     const VulkanFramePerfStats& LastFramePerfStats() const { return framePerf_; }
     void SetMeshCullSize(float px) { meshCullSizePx_ = px; }
     float MeshCullSize() const { return meshCullSizePx_; }
-    void SetLightingMode(LightingMode mode) { lightingMode_ = mode; }
+    void SetLightingMode(LightingMode mode) {
+        if (mode != lightingMode_) {
+            lightingMode_ = mode;
+            InvalidateLocalShadowCache();
+        }
+    }
     LightingMode GetLightingMode() const { return lightingMode_; }
-    void SetGraphicsParams(const GraphicsEnhancementParams& params) { gfxParams_ = params; }
+    void SetGraphicsParams(const GraphicsEnhancementParams& params) {
+        if (params.enableLocalShadows != gfxParams_.enableLocalShadows) {
+            InvalidateLocalShadowCache();
+        }
+        gfxParams_ = params;
+    }
     const GraphicsEnhancementParams& GetGraphicsParams() const { return gfxParams_; }
     GraphicsEnhancementParams& MutableGraphicsParams() { return gfxParams_; }
     // Sets native swapchain-pixel 2D overlay quads (ReShade-style F11 Graphics Studio) drawn on top of all HUD/3D.
@@ -391,6 +432,9 @@ private:
         uint32_t vertex_count = 0;
         uint32_t index_count = 0;
         bool is_dynamic = false;
+        // Incremented in UploadMesh, UploadDynamicMesh & UpdateMeshVertices to detect skinned/ragdoll shadow changes
+        // SRC: docs/re/E11-02-shadow-pipeline-optimization.md §3.3
+        uint64_t vertex_revision = 0u;
         float aabb_min[3] = {0.0f, 0.0f, 0.0f};
         float aabb_max[3] = {0.0f, 0.0f, 0.0f};
         bool has_aabb = false;
@@ -478,21 +522,57 @@ private:
                                uint32_t* outNextVertex = nullptr);
     void FillGraphicsParamsUbo(GpuSceneUniforms& ubo, bool dynamicMode) const;
     void RecordHud2DBatches(VkCommandBuffer cmd, const std::vector<HudBatch>& batches);
-    struct LocalShadowSlotInfo {
-        uint32_t light_index = 0;
-        uint32_t slot_index = 0;
-        bool is_omni = false;
-        float pos[3] = {0.0f, 0.0f, 0.0f};
-        float range = 0.0f;
+    // Etap 11.2: Shared shadow caster entry collected once per frame & split into opaque vs alpha-test lists
+    // SRC: ChromeEngine2.c:311579-311775 (FUN_10238020/10238280 CShadowMapMgr), 323909-324007 (FUN_102486a0 DrawMultiPass),
+    //      docs/re/E11-02-shadow-pipeline-optimization.md §3.3 & §4.1
+    struct ShadowCasterEntry {
+        const VulkanDrawItem* item = nullptr;
+        uint32_t idx_count = 0u;
+        uint32_t mesh_handle = 0u;
+        uint32_t material_binding = 0u; // Resolved frame binding for animated alpha-test materials
+        bool has_aabb = false;
+        bool is_terrain = false;
+        float wc[3] = {0.0f, 0.0f, 0.0f};
+        float wh[3] = {0.0f, 0.0f, 0.0f};
+        float world_max_extent = 0.0f; // 2.0f * max(wh[0], wh[1], wh[2])
+        float world_radius = 0.0f;     // sqrt(wh[0]^2 + wh[1]^2 + wh[2]^2)
     };
 
+    struct LocalShadowSlotInfo {
+        uint32_t light_index = 0u;
+        uint32_t slot_index = 0u;
+        bool is_omni = false;
+        bool matched_cached_projection = false;
+        float pos[3] = {0.0f, 0.0f, 0.0f};
+        float dir[3] = {0.0f, 0.0f, -1.0f}; // Normalized spot direction
+        float range = 0.0f;
+        float near_plane = 0.0f;
+    };
+
+    struct LocalShadowCacheSlot {
+        bool valid = false;
+        bool is_omni = false;
+        float pos[3] = {0.0f, 0.0f, 0.0f};
+        float dir[3] = {0.0f, 0.0f, -1.0f};
+        float range = 0.0f;
+        float near_plane = 0.0f;
+        uint64_t casters_hash = 0u;
+        uint32_t caster_count = 0u;
+        uint64_t last_used_frame = 0u;
+    };
+
+    void InvalidateLocalShadowCache();
+    void PrepareDynamicShadowUniforms(GpuSceneUniforms& ubo,
+                                      float outCascadeTexelWorld[kSunShadowCascadeCount],
+                                      std::vector<LocalShadowSlotInfo>& outLocalSlots);
+    void CollectShadowCasters(const GpuSceneUniforms& uniforms,
+                              const std::vector<VulkanDrawItem>& drawItems);
     void RecordShadowPass(VkCommandBuffer cmd,
                           const GpuSceneUniforms& uniforms,
-                          const std::vector<VulkanDrawItem>& drawItems);
+                          const float cascadeTexelWorld[kSunShadowCascadeCount]);
     void RecordLocalShadowPass(VkCommandBuffer cmd,
                                const GpuSceneUniforms& uniforms,
-                               const std::vector<LocalShadowSlotInfo>& localSlots,
-                               const std::vector<VulkanDrawItem>& drawItems);
+                               const std::vector<LocalShadowSlotInfo>& localSlots);
     void RecordOffscreenPass(VkCommandBuffer cmd,
                              const GpuSceneUniforms& uniforms,
                              const std::vector<VulkanDrawItem>& drawItems,
@@ -548,9 +628,15 @@ private:
     GpuImage localShadowDepth_{};
     VkSampler shadowSampler_ = nullptr;
     VkRenderPass shadowRenderPass_ = nullptr;
+    VkRenderPass localShadowRenderPass_ = nullptr; // LOAD_OP_LOAD + selective vkCmdClearAttachments for sticky cache (E11-02)
     VkFramebuffer shadowFramebuffer_ = nullptr;
     VkFramebuffer localShadowFramebuffer_ = nullptr;
-    VkPipeline shadowPipeline_ = nullptr;
+    VkPipeline shadowOpaquePipeline_ = nullptr;    // Depth-only, no FS, position-only VS (E11-02)
+    VkPipeline shadowAlphaTestPipeline_ = nullptr; // Alpha-test VS+FS for foliage/fences (E11-02)
+    uint64_t nextMeshRevision_ = 1u;
+    LocalShadowCacheSlot localShadowCache_[kMaxLocalShadowLights]{};
+    std::vector<ShadowCasterEntry> shadowOpaqueCasters_;
+    std::vector<ShadowCasterEntry> shadowAlphaTestCasters_;
 
     // Etap 10.2 & 10.3 Post-Processing (HDR Bloom Pyramid + Half-Res GTAO & SSGI)
     static constexpr uint32_t kBloomMipCount = 4u;

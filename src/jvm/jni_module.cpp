@@ -356,10 +356,18 @@ void JNICALL JniModuleSetPhysicsLastUpdateTime(JNIEnv*, jobject thiz, jfloat t) 
     }
 }
 
-jboolean JNICALL JniModuleTerrainRecalcErrors(JNIEnv*, jobject, jfloat) {
-    CHROME_STUB("Module::Terrain_RecalcErrors");
-    // SRC: JavaChromeGame/ChromeModule.java:260 (RE-009 / RE-024)
-    // Returning JNI_FALSE means "no terrain error" per Module.java javadoc.
+jboolean JNICALL JniModuleTerrainRecalcErrors(JNIEnv*, jobject thiz, jfloat errParam) {
+    // SRC: ChromeEngine2.c:32765-32870 (FUN_1002c910 CMipMapTerrainBlock error recalc),
+    //      34957-34964 (FUN_10030e40 Module JNI registration), 36162 (s_Terrain_RecalcErrors),
+    //      JavaChromeGame/ChromeModule.java:260 (RE-009 / RE-024 / E11-03)
+    if (auto* b = RuntimeJniBridge::ActiveInstance()) {
+        if (auto* mod = b->FindModule(b->ReadThisIdFromJava(thiz))) {
+            if (errParam > 0.0f) {
+                mod->terrainHeightErrorParam = errParam;
+            }
+            mod->terrainErrorsDirty = true;
+        }
+    }
     return JNI_FALSE;
 }
 void JNICALL JniModuleSetMeshCullSize(JNIEnv*, jobject thiz, jfloat sz) {
@@ -383,6 +391,12 @@ void JNICALL JniModuleAddControlObject(JNIEnv*, jobject thiz, jobject coObj) {
     if (std::find(mod->controlObjectIds.begin(), mod->controlObjectIds.end(), coHandle) == mod->controlObjectIds.end()) {
         mod->controlObjectIds.push_back(coHandle);
     }
+    if (auto* mo = b->FindMeshObject(coHandle); mo && !mo->isStaticMapMesh) {
+        if (std::find(mod->dynamicMeshObjectIds.begin(), mod->dynamicMeshObjectIds.end(), coHandle) ==
+            mod->dynamicMeshObjectIds.end()) {
+            mod->dynamicMeshObjectIds.push_back(coHandle);
+        }
+    }
     if (auto* co = b->FindControlObject(coHandle)) {
         co->ownerModuleHandle = mod->handleId;
     }
@@ -396,6 +410,10 @@ void JNICALL JniModuleRemoveControlObject(JNIEnv*, jobject thiz, jobject coObj) 
     const uint32_t coHandle = b->ReadThisIdFromJava(coObj);
     auto& ids = mod->controlObjectIds;
     ids.erase(std::remove(ids.begin(), ids.end(), coHandle), ids.end());
+    auto& dmIds = mod->dynamicMeshObjectIds;
+    dmIds.erase(std::remove(dmIds.begin(), dmIds.end(), coHandle), dmIds.end());
+    auto& bipIds = mod->activeOdeBipedHandles;
+    bipIds.erase(std::remove(bipIds.begin(), bipIds.end(), coHandle), bipIds.end());
     if (auto* co = b->FindControlObject(coHandle)) {
         if (co->ownerModuleHandle == mod->handleId) {
             co->ownerModuleHandle = 0;

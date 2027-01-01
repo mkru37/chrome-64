@@ -384,6 +384,20 @@ bool CGame::Tick() {
         perfWindow_.sumWaitIdle += vkp.waitIdleCalls;
         perfWindow_.sumMeshUploads += vkp.meshUploads;
         perfWindow_.sumControlObjects += sp.controlObjectCount;
+        // Etap 11.2: Shadow pipeline & local shadow cache telemetry
+        // SRC: docs/re/E11-02-shadow-pipeline-optimization.md §3.4
+        perfWindow_.sumShadowDrawsOpaque += vkp.shadowDrawsOpaque;
+        perfWindow_.sumShadowDrawsAlphaTest += vkp.shadowDrawsAlphaTest;
+        perfWindow_.sumShadowTris += vkp.shadowTris;
+        perfWindow_.sumShadowCulledSmall += vkp.shadowCulledSmall;
+        perfWindow_.sumLocalShadowHits += vkp.localShadowCacheHits;
+        perfWindow_.sumLocalShadowMisses += vkp.localShadowCacheMisses;
+        // E11-03: CPU physics throttling, static FX cache & GeoMipMap terrain LOD telemetry
+        // SRC: docs/re/E11-03-geometry-fx-physics-cpu-optimization.md §4.3.3
+        perfWindow_.sumFxStaticTris += scp.fxStaticTris;
+        perfWindow_.sumTerrainLodAvg += static_cast<double>(scp.terrainLodAvg);
+        perfWindow_.sumPhysActive += sp.physActiveCount;
+        perfWindow_.sumPhysSteps += sp.physStepCount;
 
         const double winSec = std::chrono::duration<double>(tAfterRender - perfWindow_.windowStart).count();
         if (winSec >= 2.0 && perfWindow_.frames > 0u) {
@@ -419,10 +433,10 @@ bool CGame::Tick() {
                 perfWindow_.sumVkWaitMs * invN);
             chrome::diag::LogLine("Perf", line1);
 
-            char line2[384] = {};
-            std::snprintf(
+            char line2[512] = {};
+            int len2 = std::snprintf(
                 line2, sizeof(line2),
-                "draws3d=%.0f tris3d=%.1fk pipeSw=%.0f hudDraws=%.0f | dyn=%.0f skinUpd=%.1f grassQ=%.0f fxQ=%.0f | vbUpd=%.1f (%.0fKB/f) meshUp=%llu waitIdle=%llu | co=%.0f",
+                "draws3d=%.0f tris3d=%.1fk pipeSw=%.0f hudDraws=%.0f | dyn=%.0f skinUpd=%.1f grassQ=%.0f fxQ=%.0f fxStTri=%.0f | vbUpd=%.1f (%.0fKB/f) meshUp=%llu waitIdle=%llu | co=%.0f physAct=%.0f physStep=%.1f terrLod=%.2f",
                 static_cast<double>(perfWindow_.sumDraws3D) * invN,
                 static_cast<double>(perfWindow_.sumTris3D) * invN * 0.001,
                 static_cast<double>(perfWindow_.sumPipeSw) * invN,
@@ -431,11 +445,31 @@ bool CGame::Tick() {
                 static_cast<double>(perfWindow_.sumSkinnedUpd) * invN,
                 static_cast<double>(perfWindow_.sumGrassQuads) * invN,
                 static_cast<double>(perfWindow_.sumFxQuads) * invN,
+                static_cast<double>(perfWindow_.sumFxStaticTris) * invN,
                 static_cast<double>(perfWindow_.sumVbUpd) * invN,
                 static_cast<double>(perfWindow_.sumVbBytes) * invN / 1024.0,
                 static_cast<unsigned long long>(perfWindow_.sumMeshUploads),
                 static_cast<unsigned long long>(perfWindow_.sumWaitIdle),
-                static_cast<double>(perfWindow_.sumControlObjects) * invN);
+                static_cast<double>(perfWindow_.sumControlObjects) * invN,
+                static_cast<double>(perfWindow_.sumPhysActive) * invN,
+                static_cast<double>(perfWindow_.sumPhysSteps) * invN,
+                perfWindow_.sumTerrainLodAvg * invN);
+            const uint64_t totalShadowActivity =
+                perfWindow_.sumShadowDrawsOpaque + perfWindow_.sumShadowDrawsAlphaTest +
+                perfWindow_.sumLocalShadowHits + perfWindow_.sumLocalShadowMisses;
+            if (totalShadowActivity > 0u && len2 > 0 && static_cast<size_t>(len2) < sizeof(line2)) {
+                // SRC: docs/re/E11-02-shadow-pipeline-optimization.md §3.4
+                const uint64_t totalLocalSlots = perfWindow_.sumLocalShadowHits + perfWindow_.sumLocalShadowMisses;
+                std::snprintf(
+                    line2 + len2, sizeof(line2) - static_cast<size_t>(len2),
+                    " | shd(op=%.0f at=%.0f tri=%.1fk cull=%.0f locHit=%.1f/%.1f)",
+                    static_cast<double>(perfWindow_.sumShadowDrawsOpaque) * invN,
+                    static_cast<double>(perfWindow_.sumShadowDrawsAlphaTest) * invN,
+                    static_cast<double>(perfWindow_.sumShadowTris) * invN * 0.001,
+                    static_cast<double>(perfWindow_.sumShadowCulledSmall) * invN,
+                    static_cast<double>(perfWindow_.sumLocalShadowHits) * invN,
+                    static_cast<double>(totalLocalSlots) * invN);
+            }
             chrome::diag::LogLine("Perf", line2);
 
             perfWindow_ = PerfWindowAccumulator{};

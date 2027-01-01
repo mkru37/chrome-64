@@ -1063,6 +1063,8 @@ bool RuntimeJniBridge::ResolveFxAttachmentTransform(uint32_t objHandle,
     outTransform.pos[1] = m[13];
     outTransform.pos[2] = m[14];
     outTransform.alwaysOnTop = RuntimeControlObject::HasAlwaysOnTopFlag(co->flags);
+    const auto* moStaticCheck = FindMeshObject(objHandle);
+    outTransform.isStatic = (moStaticCheck != nullptr && moStaticCheck->isStaticMapMesh);
     outTransform.valid = true;
     return true;
 }
@@ -1131,6 +1133,37 @@ chrome::fx::RuntimeFxManager* RuntimeJniBridge::EnsureModuleFxManager(RuntimeMod
             }
             const auto* co = FindControlObject(objH);
             return co && !co->deletedInEngine && IsControlObjectActiveForRender(*co);
+        });
+
+        // Check per-frame camera visibility matching CControlObject::IsVisibleInCurrentFrame (FUN_10058c50).
+        // Dynamic MeshObjects are stamped in SyncDynamicMeshes; static .map MeshObjects (rendered via static batch)
+        // and non-mesh ControlObjects bypass SyncDynamicMeshes, so they pass here and rely on frustum culling in CollectQuads.
+        // SRC: ChromeEngine2.c:55313-55317 (FUN_10058c50: *(obj+0x280) == *(mod+0x344)), 190101, 192500
+        const uint32_t modHandleForFx = mod.handleId;
+        mod.fxManager->SetObjectFrameVisibilityResolver([this, modHandleForFx](uint32_t objH) -> bool {
+            const auto* m = FindModule(modHandleForFx);
+            const auto* co = FindControlObject(objH);
+            if (!m || !co || co->deletedInEngine) return false;
+            if (const auto* mo = FindMeshObject(objH)) {
+                if (!mo->isStaticMapMesh && !mo->meshPath.empty()) {
+                    return mo->lastVisibleFrameId == m->currentRenderFrameId;
+                }
+            }
+            return true;
+        });
+
+        // Monotonic pose revision for CFXTraceProjectedObject vertex cache (FUN_10184900 / FUN_101849e0)
+        // SRC: ChromeEngine2.c:193367-193480, docs/re/E11-03B-combat-cpu-fx-ode-skinning.md §5.1
+        mod.fxManager->SetObjectPoseRevisionResolver([this](uint32_t objH) -> uint64_t {
+            if (const auto* mo = FindMeshObject(objH)) {
+                return static_cast<uint64_t>(mo->anim.animRevision) ^
+                       (static_cast<uint64_t>(mo->moviePoseRevision) << 24u) ^
+                       (static_cast<uint64_t>(mo->worldTransformRevision) << 44u);
+            }
+            if (const auto* co = FindControlObject(objH)) {
+                return static_cast<uint64_t>(co->worldTransformRevision) << 44u;
+            }
+            return 0u;
         });
 
         // Resolve live world-space bone skinning matrix M_elemWorld * M_inv_bind for CFXTraceProjectedObject (0xA007)

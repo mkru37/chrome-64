@@ -934,6 +934,219 @@ bool Load3daMemory(const uint8_t* data, size_t size, Runtime3daMesh& outMesh, st
         }
     }
 
+    // Compute whole-mesh local-space AABB across renderable elements (type 1 rigid / type 2 skinned)
+    // SRC: ChromeEngine2.c:55460-55515 (FUN_10058e50 CControlObject::GetWorldAABB)
+    {
+        float mMin[3] = {
+            std::numeric_limits<float>::max(),
+            std::numeric_limits<float>::max(),
+            std::numeric_limits<float>::max()
+        };
+        float mMax[3] = {
+            std::numeric_limits<float>::lowest(),
+            std::numeric_limits<float>::lowest(),
+            std::numeric_limits<float>::lowest()
+        };
+        bool anyEl = false;
+        for (const auto& el : outMesh.elements) {
+            if (el.type != 1u && el.type != 2u) continue;
+            if (!std::isfinite(el.bbox_min[0]) || !std::isfinite(el.bbox_max[0]) ||
+                el.bbox_min[0] > el.bbox_max[0]) {
+                continue;
+            }
+            if (el.type == 1u && el.has_rest_transform) {
+                const float* m = el.rest_matrix;
+                const float lc[3] = {
+                    0.5f * (el.bbox_min[0] + el.bbox_max[0]),
+                    0.5f * (el.bbox_min[1] + el.bbox_max[1]),
+                    0.5f * (el.bbox_min[2] + el.bbox_max[2])
+                };
+                const float lh[3] = {
+                    0.5f * (el.bbox_max[0] - el.bbox_min[0]),
+                    0.5f * (el.bbox_max[1] - el.bbox_min[1]),
+                    0.5f * (el.bbox_max[2] - el.bbox_min[2])
+                };
+                const float wc[3] = {
+                    m[0] * lc[0] + m[4] * lc[1] + m[8]  * lc[2] + m[12],
+                    m[1] * lc[0] + m[5] * lc[1] + m[9]  * lc[2] + m[13],
+                    m[2] * lc[0] + m[6] * lc[1] + m[10] * lc[2] + m[14]
+                };
+                const float wh[3] = {
+                    std::fabs(m[0]) * lh[0] + std::fabs(m[4]) * lh[1] + std::fabs(m[8])  * lh[2],
+                    std::fabs(m[1]) * lh[0] + std::fabs(m[5]) * lh[1] + std::fabs(m[9])  * lh[2],
+                    std::fabs(m[2]) * lh[0] + std::fabs(m[6]) * lh[1] + std::fabs(m[10]) * lh[2]
+                };
+                for (int c = 0; c < 3; ++c) {
+                    mMin[c] = std::min(mMin[c], wc[c] - wh[c]);
+                    mMax[c] = std::max(mMax[c], wc[c] + wh[c]);
+                }
+            } else {
+                for (int c = 0; c < 3; ++c) {
+                    mMin[c] = std::min(mMin[c], el.bbox_min[c]);
+                    mMax[c] = std::max(mMax[c], el.bbox_max[c]);
+                }
+            }
+            anyEl = true;
+        }
+        if (anyEl) {
+            outMesh.has_local_aabb = true;
+            std::memcpy(outMesh.local_aabb_min, mMin, sizeof(mMin));
+            std::memcpy(outMesh.local_aabb_max, mMax, sizeof(mMax));
+        }
+    }
+
+    // Compute CModelObject+0x2AC (CMeshObject+0x5D0) coarse bounding box in element[0] local space
+    // SRC: ChromeEngine2.c:26743-26855 (FUN_100237b0: skip type==2 and non-Portal type==3, require diagSq>=0.01,
+    //      transform each element bbox by Inv(elem[0].restMat) * elem[i].restMat into coarseMin/Max)
+    if (!outMesh.elements.empty()) {
+        float invRoot[16] = {
+            1.0f, 0.0f, 0.0f, 0.0f,
+            0.0f, 1.0f, 0.0f, 0.0f,
+            0.0f, 0.0f, 1.0f, 0.0f,
+            0.0f, 0.0f, 0.0f, 1.0f
+        };
+        bool rootInvValid = true;
+        if (outMesh.elements[0].has_rest_transform) {
+            const float* m = outMesh.elements[0].rest_matrix;
+            const float a00 = m[0], a01 = m[4], a02 = m[8];
+            const float a10 = m[1], a11 = m[5], a12 = m[9];
+            const float a20 = m[2], a21 = m[6], a22 = m[10];
+            const float c00 = a11 * a22 - a12 * a21;
+            const float c01 = a12 * a20 - a10 * a22;
+            const float c02 = a10 * a21 - a11 * a20;
+            const float det = a00 * c00 + a01 * c01 + a02 * c02;
+            if (std::fabs(det) > 1e-10f) {
+                const float invDet = 1.0f / det;
+                invRoot[0] = c00 * invDet;
+                invRoot[4] = (a02 * a21 - a01 * a22) * invDet;
+                invRoot[8] = (a01 * a12 - a02 * a11) * invDet;
+                invRoot[1] = c01 * invDet;
+                invRoot[5] = (a00 * a22 - a02 * a20) * invDet;
+                invRoot[9] = (a02 * a10 - a00 * a12) * invDet;
+                invRoot[2] = c02 * invDet;
+                invRoot[6] = (a01 * a20 - a00 * a21) * invDet;
+                invRoot[10] = (a00 * a11 - a01 * a10) * invDet;
+                invRoot[12] = -(invRoot[0] * m[12] + invRoot[4] * m[13] + invRoot[8]  * m[14]);
+                invRoot[13] = -(invRoot[1] * m[12] + invRoot[5] * m[13] + invRoot[9]  * m[14]);
+                invRoot[14] = -(invRoot[2] * m[12] + invRoot[6] * m[13] + invRoot[10] * m[14]);
+            } else {
+                rootInvValid = false;
+            }
+        }
+
+        if (rootInvValid) {
+            float cMin[3] = {
+                std::numeric_limits<float>::max(),
+                std::numeric_limits<float>::max(),
+                std::numeric_limits<float>::max()
+            };
+            float cMax[3] = {
+                std::numeric_limits<float>::lowest(),
+                std::numeric_limits<float>::lowest(),
+                std::numeric_limits<float>::lowest()
+            };
+            bool anyCoarse = false;
+            for (size_t ei = 0; ei < outMesh.elements.size(); ++ei) {
+                const auto& el = outMesh.elements[ei];
+                // SRC: ChromeEngine2.c:26402-26425, 26589-26618 (FUN_10023170 CMesh::CreateTree includes only LOD0 _0 elements)
+                if (el.name.size() >= 2 && el.name[el.name.size() - 2] == '_' &&
+                    el.name.back() >= '1' && el.name.back() <= '9') {
+                    continue;
+                }
+                // SRC: ChromeEngine2.c:26743-26748 (skip type==2; skip type==3 unless name contains "Portal")
+                if (el.type == 2u) continue;
+                if (el.type == 3u && el.name.find("Portal") == std::string::npos) continue;
+                if (!std::isfinite(el.bbox_min[0]) || !std::isfinite(el.bbox_max[0]) ||
+                    el.bbox_min[0] > el.bbox_max[0] || el.bbox_min[1] > el.bbox_max[1] || el.bbox_min[2] > el.bbox_max[2]) {
+                    continue;
+                }
+                const float dx = el.bbox_max[0] - el.bbox_min[0];
+                const float dy = el.bbox_max[1] - el.bbox_min[1];
+                const float dz = el.bbox_max[2] - el.bbox_min[2];
+                // SRC: ChromeEngine2.c:26754 (0.01 <= dx*dx + dy*dy + dz*dz)
+                if (dx * dx + dy * dy + dz * dz < 0.01f) continue;
+
+                float relMat[16];
+                if (ei == 0) {
+                    relMat[0] = 1.0f; relMat[1] = 0.0f; relMat[2] = 0.0f; relMat[3] = 0.0f;
+                    relMat[4] = 0.0f; relMat[5] = 1.0f; relMat[6] = 0.0f; relMat[7] = 0.0f;
+                    relMat[8] = 0.0f; relMat[9] = 0.0f; relMat[10] = 1.0f; relMat[11] = 0.0f;
+                    relMat[12] = 0.0f; relMat[13] = 0.0f; relMat[14] = 0.0f; relMat[15] = 1.0f;
+                } else {
+                    MulMat4(invRoot, el.rest_matrix, relMat);
+                }
+
+                const float lc[3] = {
+                    0.5f * (el.bbox_min[0] + el.bbox_max[0]),
+                    0.5f * (el.bbox_min[1] + el.bbox_max[1]),
+                    0.5f * (el.bbox_min[2] + el.bbox_max[2])
+                };
+                const float lh[3] = {
+                    0.5f * (el.bbox_max[0] - el.bbox_min[0]),
+                    0.5f * (el.bbox_max[1] - el.bbox_min[1]),
+                    0.5f * (el.bbox_max[2] - el.bbox_min[2])
+                };
+                const float wc[3] = {
+                    relMat[0] * lc[0] + relMat[4] * lc[1] + relMat[8]  * lc[2] + relMat[12],
+                    relMat[1] * lc[0] + relMat[5] * lc[1] + relMat[9]  * lc[2] + relMat[13],
+                    relMat[2] * lc[0] + relMat[6] * lc[1] + relMat[10] * lc[2] + relMat[14]
+                };
+                const float wh[3] = {
+                    std::fabs(relMat[0]) * lh[0] + std::fabs(relMat[4]) * lh[1] + std::fabs(relMat[8])  * lh[2],
+                    std::fabs(relMat[1]) * lh[0] + std::fabs(relMat[5]) * lh[1] + std::fabs(relMat[9])  * lh[2],
+                    std::fabs(relMat[2]) * lh[0] + std::fabs(relMat[6]) * lh[1] + std::fabs(relMat[10]) * lh[2]
+                };
+                for (int c = 0; c < 3; ++c) {
+                    cMin[c] = std::min(cMin[c], wc[c] - wh[c]);
+                    cMax[c] = std::max(cMax[c], wc[c] + wh[c]);
+                }
+                anyCoarse = true;
+            }
+            if (anyCoarse) {
+                outMesh.has_coarse_box = true;
+                std::memcpy(outMesh.coarse_box_min, cMin, sizeof(cMin));
+                std::memcpy(outMesh.coarse_box_max, cMax, sizeof(cMax));
+                // Compute CModelObject+0x270 (CMeshObject+0x594) = FUN_10024040(elem[0].rest_matrix, coarse_box)
+                // SRC: ChromeEngine2.c:26869-26873 (FUN_100237b0), 27014-27050 (FUN_10024040)
+                if (outMesh.elements[0].has_rest_transform) {
+                    const float* rm = outMesh.elements[0].rest_matrix;
+                    const float cc[3] = {
+                        0.5f * (cMin[0] + cMax[0]),
+                        0.5f * (cMin[1] + cMax[1]),
+                        0.5f * (cMin[2] + cMax[2])
+                    };
+                    const float ch[3] = {
+                        cMax[0] - cc[0],
+                        cMax[1] - cc[1],
+                        cMax[2] - cc[2]
+                    };
+                    const float ec[3] = {
+                        rm[0] * cc[0] + rm[4] * cc[1] + rm[8]  * cc[2] + rm[12],
+                        rm[1] * cc[0] + rm[5] * cc[1] + rm[9]  * cc[2] + rm[13],
+                        rm[2] * cc[0] + rm[6] * cc[1] + rm[10] * cc[2] + rm[14]
+                    };
+                    const float eh[3] = {
+                        std::fabs(rm[0]) * ch[0] + std::fabs(rm[4]) * ch[1] + std::fabs(rm[8])  * ch[2],
+                        std::fabs(rm[1]) * ch[0] + std::fabs(rm[5]) * ch[1] + std::fabs(rm[9])  * ch[2],
+                        std::fabs(rm[2]) * ch[0] + std::fabs(rm[6]) * ch[1] + std::fabs(rm[10]) * ch[2]
+                    };
+                    for (int c = 0; c < 3; ++c) {
+                        outMesh.extents_box_min[c] = ec[c] - eh[c];
+                        outMesh.extents_box_max[c] = ec[c] + eh[c];
+                    }
+                } else {
+                    std::memcpy(outMesh.extents_box_min, cMin, sizeof(cMin));
+                    std::memcpy(outMesh.extents_box_max, cMax, sizeof(cMax));
+                }
+                // SRC: ChromeEngine2.c:26883-26886 (FUN_100237b0: CMesh+0x264 = length(extents_box_max - extents_box_min))
+                const float ex = outMesh.extents_box_max[0] - outMesh.extents_box_min[0];
+                const float ey = outMesh.extents_box_max[1] - outMesh.extents_box_min[1];
+                const float ez = outMesh.extents_box_max[2] - outMesh.extents_box_min[2];
+                outMesh.mesh_size = std::sqrt(ex * ex + ey * ey + ez * ez);
+            }
+        }
+    }
+
     return true;
 }
 

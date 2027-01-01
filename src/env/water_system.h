@@ -61,6 +61,10 @@ public:
     // SRC: ChromeEngine2.c:38456-38464, 38610-38625, 38810-38960
     WaterCameraEval EvaluateCamera(float camY, float elapsedTimeSec);
 
+    // Clears submerged state silently when outdoor/water is not visible from an indoor portal sector
+    // SRC: Original/ChromeEngine2.dll:0x1001A414-0x1001A465 (CLevel::Render calls SetCamUnderwater(0) twice when !bOutdoorVisible)
+    void ClearUnderwaterState();
+
     // Builds subdivided water surface mesh at Y = waterLevel + 8 outer ocean quads out to +-outerExtent
     // SRC: Original/Data/materials/Templates/_Water.mtt:421-445, ChromeEngine2.c:38000-38025 (FUN_10037d20),
     //      ChromeEngine2.dll:0x10038A53-0x10038B85 & 0x102A0A04 (outer extent = 1000000.0f)
